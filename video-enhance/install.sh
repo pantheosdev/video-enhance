@@ -1,0 +1,248 @@
+#!/bin/bash
+# One-time setup for the video enhancer on a Mac.
+# Run it from Terminal:   bash install.sh
+# It is safe to run again: finished steps are skipped.
+
+set -u
+
+INSTALL_DIR="${INSTALL_DIR:-$HOME/video-enhance}"
+TOOLS="$INSTALL_DIR/tools"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Official downloads, pinned to exact versions, with their SHA-256 checksums
+ESR_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-macos.zip"
+ESR_SHA="e0ad05580abfeb25f8d8fb55aaf7bedf552c375b5b4d9bd3c8d59764d2cc333a"
+RIFE_URL="https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-macos.zip"
+RIFE_SHA="4a63a1f3c9c715773c57d2ee51df1b315ed20cd6c63103e45c483ecc4400b595"
+CF_REPO="https://github.com/sczhou/CodeFormer.git"
+CF_COMMIT="b33cc7d639d6545bfcccc7e0bc6ae51f24e79c2b"
+CF_REL="https://github.com/sczhou/CodeFormer/releases/download/v0.1.0"
+W_CODEFORMER="1009e537e0c2a07d4cabce6355f53cb66767cd4b4297ec7a4a64ca4b8a5684b7"
+W_DETECT="6d1de9c2944f2ccddca5f5e010ea5ae64a39845a86311af6fdf30841b0a5a16d"
+W_PARSE="3d558d8d0e42c20224f13cf5a29c79eba2d59913419f945545d8cf7b72920de2"
+# Backup upscaler (PyTorch), used only if the main one can't reach the graphics chip
+BACKUP_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
+W_BACKUP="49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb"
+
+bold() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+ok()   { printf '   ✅ %s\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+die()  { printf '\n❌ %s\n' "$1" >&2; [ -n "${2:-}" ] && printf '   %s\n' "$2" >&2; exit 1; }
+
+sha_of() { shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
+
+# download URL FILE SHA  — skips if the file is already there and correct
+download() {
+  local url="$1" file="$2" sha="$3"
+  if [ -f "$file" ] && [ "$(sha_of "$file")" = "$sha" ]; then
+    ok "$(basename "$file") already downloaded"
+    return 0
+  fi
+  info "Downloading $(basename "$file")…"
+  curl -fL --retry 3 --retry-delay 3 --progress-bar -o "$file.part" "$url" \
+    || die "Could not download $(basename "$file")." "Check the internet connection and run install.sh again."
+  [ "$(sha_of "$file.part")" = "$sha" ] \
+    || { rm -f "$file.part"; die "The download of $(basename "$file") was damaged or changed." "Run install.sh again. If it keeps failing, the file on GitHub may have changed."; }
+  mv "$file.part" "$file"
+  ok "$(basename "$file") downloaded and checked"
+}
+
+# ---------------------------------------------------------------------------
+bold "Video enhancer setup"
+info "Installs into: $INSTALL_DIR"
+
+[ "$(uname -s)" = "Darwin" ] || die "This setup is for macOS only."
+ARCH="$(uname -m)"
+if [ "$ARCH" != "arm64" ]; then
+  info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
+fi
+for f in enhance.py face_repair.py upscale_torch.py enhance.sh; do
+  [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
+done
+FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
+if [ "${FREE_GB:-0}" -lt 6 ]; then
+  die "Only ${FREE_GB} GB of free disk space." "The tools need about 3 GB, plus room to work on videos. Free up space and try again."
+fi
+
+# --- 1. Homebrew -------------------------------------------------------------
+bold "Step 1 of 6: Homebrew (the Mac's free app installer for Terminal tools)"
+if ! command -v brew >/dev/null 2>&1; then
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [ -x "$b" ] && eval "$("$b" shellenv)" && break
+  done
+fi
+if ! command -v brew >/dev/null 2>&1; then
+  info "Homebrew isn't installed yet. Its official installer will run now."
+  info "It will ask for your Mac password (typing won't show on screen) and may ask you to press Return."
+  printf '   Press Return to continue, or Control-C to stop… '
+  read -r _
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
+    || die "Homebrew didn't install." "Scroll up to see why, fix it, then run install.sh again."
+  for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
+    [ -x "$b" ] && eval "$("$b" shellenv)" && break
+  done
+  command -v brew >/dev/null 2>&1 || die "Homebrew was installed but Terminal can't find it yet." "Close Terminal, open it again, and run install.sh again."
+  # Make brew available in new Terminal windows too (this is what Homebrew's own installer tells you to do)
+  BREW_BIN="$(command -v brew)"
+  if ! grep -qs 'brew shellenv' "$HOME/.zprofile"; then
+    printf '\neval "$(%s shellenv)"\n' "$BREW_BIN" >> "$HOME/.zprofile"
+  fi
+fi
+ok "Homebrew ready ($(brew --version | head -1))"
+BREW_PREFIX="$(brew --prefix)"
+
+# --- 2. ffmpeg, Python, git --------------------------------------------------
+bold "Step 2 of 6: ffmpeg (video tool) and Python"
+for pkg in ffmpeg python@3.12 git; do
+  if [ "$pkg" = git ] && command -v git >/dev/null 2>&1; then
+    ok "git already installed"
+  elif brew list --versions "$pkg" >/dev/null 2>&1; then
+    ok "$pkg already installed"
+  else
+    info "Installing $pkg (this can take a while)…"
+    brew install "$pkg" || die "Could not install $pkg." "Run 'brew doctor' to see what's wrong, then run install.sh again."
+    ok "$pkg installed"
+  fi
+done
+PY="$BREW_PREFIX/opt/python@3.12/bin/python3.12"
+[ -x "$PY" ] || die "Python 3.12 not found at $PY." "Run: brew reinstall python@3.12   then run install.sh again."
+command -v ffmpeg >/dev/null || die "ffmpeg isn't available." "Run: brew reinstall ffmpeg"
+for flt in bwdif idet hqdn3d deband cas loudnorm afftdn; do
+  ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}' | grep -qx "$flt" \
+    || die "Your ffmpeg is missing the '$flt' filter." "Run: brew upgrade ffmpeg"
+done
+ok "ffmpeg has everything needed ($(ffmpeg -version | head -1 | awk '{print $3}'))"
+
+mkdir -p "$TOOLS/downloads" || die "Can't create $TOOLS."
+
+# --- 3. Real-ESRGAN (AI upscaler) --------------------------------------------
+bold "Step 3 of 6: AI upscaler (Real-ESRGAN)"
+download "$ESR_URL" "$TOOLS/downloads/realesrgan-macos.zip" "$ESR_SHA"
+if [ ! -x "$TOOLS/realesrgan/realesrgan-ncnn-vulkan" ] || [ ! -f "$TOOLS/realesrgan/models/realesrgan-x4plus.param" ]; then
+  rm -rf "$TOOLS/realesrgan" && mkdir -p "$TOOLS/realesrgan"
+  unzip -q -o "$TOOLS/downloads/realesrgan-macos.zip" "realesrgan-ncnn-vulkan" "models/*" -d "$TOOLS/realesrgan" \
+    || die "Could not unpack the upscaler."
+fi
+ok "Upscaler unpacked"
+
+# --- 4. RIFE (smoother motion) -----------------------------------------------
+bold "Step 4 of 6: AI motion smoothing (RIFE)"
+download "$RIFE_URL" "$TOOLS/downloads/rife-macos.zip" "$RIFE_SHA"
+if [ ! -x "$TOOLS/rife/rife-ncnn-vulkan" ] || [ ! -f "$TOOLS/rife/rife-v4.6/flownet.param" ]; then
+  rm -rf "$TOOLS/rife" "$TOOLS/rife-unpack" && mkdir -p "$TOOLS/rife"
+  unzip -q -o "$TOOLS/downloads/rife-macos.zip" "rife-ncnn-vulkan-20221029-macos/rife-ncnn-vulkan" \
+    "rife-ncnn-vulkan-20221029-macos/rife-v4.6/*" "rife-ncnn-vulkan-20221029-macos/LICENSE" -d "$TOOLS/rife-unpack" \
+    || die "Could not unpack the motion tool."
+  mv "$TOOLS/rife-unpack/rife-ncnn-vulkan-20221029-macos/"* "$TOOLS/rife/" && rm -rf "$TOOLS/rife-unpack"
+fi
+ok "Motion tool unpacked"
+
+# These come from GitHub, not the App Store. Downloads made by curl normally have no
+# "quarantine" flag, but clear it anyway so macOS doesn't block them.
+chmod +x "$TOOLS/realesrgan/realesrgan-ncnn-vulkan" "$TOOLS/rife/rife-ncnn-vulkan"
+xattr -dr com.apple.quarantine "$TOOLS/realesrgan" "$TOOLS/rife" 2>/dev/null || true
+
+# --- 5. Face repair (CodeFormer) ----------------------------------------------
+bold "Step 5 of 6: AI face repair (CodeFormer)"
+CF="$TOOLS/CodeFormer"
+if [ ! -d "$CF/.git" ]; then
+  rm -rf "$CF"
+  info "Downloading CodeFormer code…"
+  git clone -q "$CF_REPO" "$CF" || die "Could not download CodeFormer." "Check the internet connection and run install.sh again."
+fi
+git -C "$CF" checkout -q "$CF_COMMIT" 2>/dev/null \
+  || { git -C "$CF" fetch -q origin && git -C "$CF" checkout -q "$CF_COMMIT"; } \
+  || die "Could not get the tested version of CodeFormer."
+ok "CodeFormer code ready"
+mkdir -p "$CF/weights/CodeFormer" "$CF/weights/facelib"
+download "$CF_REL/codeformer.pth" "$CF/weights/CodeFormer/codeformer.pth" "$W_CODEFORMER"
+download "$CF_REL/detection_Resnet50_Final.pth" "$CF/weights/facelib/detection_Resnet50_Final.pth" "$W_DETECT"
+download "$CF_REL/parsing_parsenet.pth" "$CF/weights/facelib/parsing_parsenet.pth" "$W_PARSE"
+mkdir -p "$TOOLS/backup"
+download "$BACKUP_URL" "$TOOLS/backup/RealESRGAN_x2plus.pth" "$W_BACKUP"
+
+# --- 6. Python packages and the scripts ---------------------------------------
+bold "Step 6 of 6: Python packages (PyTorch for the Mac graphics chip) and the scripts"
+VENV="$INSTALL_DIR/venv"
+if [ ! -x "$VENV/bin/python" ]; then
+  "$PY" -m venv "$VENV" || die "Could not create the Python environment."
+fi
+"$VENV/bin/python" -m pip install -q --upgrade pip || die "Could not update pip." "Check the internet connection and run install.sh again."
+info "Installing PyTorch and helpers (a large download)…"
+"$VENV/bin/python" -m pip install -q --upgrade \
+  "torch>=2.2" "torchvision>=0.17" "numpy>=1.24" "opencv-python-headless>=4.8" "pillow>=10" \
+  "pyyaml>=6" "requests>=2.28" "tqdm>=4.60" "scipy>=1.10" \
+  || die "Could not install the Python packages." "Check the internet connection and run install.sh again."
+ok "Python packages installed"
+
+for f in enhance.py face_repair.py upscale_torch.py enhance.sh README.md; do
+  if [ -f "$HERE/$f" ] && [ "$HERE" != "$INSTALL_DIR" ]; then
+    cp "$HERE/$f" "$INSTALL_DIR/$f"
+  fi
+done
+chmod +x "$INSTALL_DIR/enhance.sh" "$INSTALL_DIR/enhance.py"
+
+# The 'enhance-video' command (a link in Homebrew's command folder, which is already on your PATH)
+ln -sf "$INSTALL_DIR/enhance.sh" "$BREW_PREFIX/bin/enhance-video" 2>/dev/null \
+  && ok "Command 'enhance-video' added" \
+  || info "Couldn't add the 'enhance-video' command. You can still run: $INSTALL_DIR/enhance.sh"
+
+# --- Self-test -----------------------------------------------------------------
+bold "Checking that everything works…"
+T="$(mktemp -d)"
+trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/in" "$T/up" "$T/mid"
+ffmpeg -v error -f lavfi -i testsrc2=s=64x48 -frames:v 2 "$T/in/%08d.png" || die "ffmpeg test failed."
+
+ESR_BACKUP=0
+if "$TOOLS/realesrgan/realesrgan-ncnn-vulkan" -i "$T/in" -o "$T/up" -n realesr-animevideov3-x2 -s 2 \
+     -m "$TOOLS/realesrgan/models" -f png >"$T/esr.log" 2>&1 && [ -f "$T/up/00000002.png" ]; then
+  ok "AI upscaler runs on this Mac"
+elif grep -qiE "vkCreateInstance|invalid gpu|vkCreateDevice|no vulkan" "$T/esr.log"; then
+  ESR_BACKUP=1
+  info "The main AI upscaler can't reach the graphics chip here, so the backup upscaler will be used (slower)."
+else
+  tail -5 "$T/esr.log"
+  die "The AI upscaler didn't run." "If macOS said it can't check the app for malware: open System Settings > Privacy & Security, click 'Open Anyway', then run install.sh again."
+fi
+
+if "$TOOLS/rife/rife-ncnn-vulkan" -i "$T/in" -o "$T/mid" -m "$TOOLS/rife/rife-v4.6" -n 4 -f %08d.png >"$T/rife.log" 2>&1 \
+     && [ -f "$T/mid/00000004.png" ]; then
+  ok "AI motion smoothing runs on this Mac"
+else
+  tail -5 "$T/rife.log"
+  die "The motion tool didn't run." "If macOS said it can't check the app for malware: open System Settings > Privacy & Security, click 'Open Anyway', then run install.sh again."
+fi
+
+GPU="$("$VENV/bin/python" -c 'import torch; print("yes" if torch.backends.mps.is_available() else "no")' 2>/dev/null)" \
+  || die "PyTorch didn't load." "Run install.sh again."
+if [ "$GPU" = "yes" ]; then
+  ok "Face repair can use the Mac's graphics chip"
+else
+  info "Face repair will use the processor (slower), because PyTorch can't see the graphics chip."
+fi
+"$VENV/bin/python" - "$CF" <<'PY' || die "Face repair didn't load." "Run install.sh again."
+import os, sys, types
+repo = sys.argv[1]
+sys.path.insert(0, repo)
+pkg = types.ModuleType("basicsr"); pkg.__path__ = [os.path.join(repo, "basicsr")]; sys.modules["basicsr"] = pkg
+import basicsr.archs.codeformer_arch
+from facelib.utils.face_restoration_helper import FaceRestoreHelper
+PY
+ok "Face repair loads"
+
+rm -rf "$T/up" && mkdir -p "$T/up"
+if "$VENV/bin/python" "$INSTALL_DIR/upscale_torch.py" "$T/in" "$T/up" --codeformer-dir "$CF" \
+     --weights "$TOOLS/backup/RealESRGAN_x2plus.pth" >"$T/backup.log" 2>&1 && [ -f "$T/up/00000002.png" ]; then
+  ok "Backup upscaler runs"
+elif [ "$ESR_BACKUP" = 1 ]; then
+  tail -5 "$T/backup.log"
+  die "Neither upscaler could run." "Run install.sh again. If it fails again, send the lines above to Claude."
+else
+  info "The backup upscaler didn't run, but it isn't needed on this Mac."
+fi
+
+bold "All set ✅"
+info "To try it, type:   enhance-video --preview "
+info "then drag a video file onto this window and press Return."
+info "Full instructions: $INSTALL_DIR/README.md"
