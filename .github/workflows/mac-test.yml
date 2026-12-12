@@ -26,7 +26,7 @@ jobs:
       - name: Speed check of each AI part (4 frames)
         run: |
           T=~/video-enhance/tools; PY=~/video-enhance/venv/bin/python; B="$RUNNER_TEMP/bench"
-          mkdir -p "$B/in"
+          mkdir -p "$B/in" "$B/x4" "$B/x2" "$B/bk" "$B/rife"
           ffmpeg -v error -i "$RUNNER_TEMP/test clip.mp4" -frames:v 4 -start_number 1 "$B/in/%08d.png"
           t() { local s rc; s=$(date +%s); "$@" > "$B/last.log" 2>&1 && rc=0 || rc=$?; echo "  $(( $(date +%s) - s ))s rc=$rc"; tail -2 "$B/last.log"; }
           echo "Real-ESRGAN x4plus on GPU (ncnn):"; t $T/realesrgan/realesrgan-ncnn-vulkan -i "$B/in" -o "$B/x4" -n realesrgan-x4plus -s 4 -m $T/realesrgan/models -f png
