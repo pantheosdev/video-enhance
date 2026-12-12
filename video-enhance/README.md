@@ -75,7 +75,7 @@ To see every option: `enhance-video --help`
 | "macOS cannot verify…" or the upscaler won't run | Open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**. Then run `install.sh` again. |
 | `Not enough free disk space` | Free up space. Or add `--chunk-seconds 4` to use less temporary space. |
 | It says "switching to the backup upscaler" | It still works, just slower. The main upscaler couldn't reach the graphics chip. Restart the Mac and try again. |
-| Face repair fails or is very slow | Add `--no-faces`, or run `install.sh` again. |
+| Face repair fails, or says it is "using the processor" and is very slow | Add `--no-faces`, or run `install.sh` again. |
 | Faces look fake or "too perfect" | Use `--face-fidelity 0.9`. |
 | The picture looks plastic or painted | Use `--ai-mix 0.75`, or add `--grain 3`. |
 | Colours look wrong | Add `--no-color`. |

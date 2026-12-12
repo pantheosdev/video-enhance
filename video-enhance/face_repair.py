@@ -106,10 +106,15 @@ def main():
     faces_total = 0
     start = time.time()
 
+    if device.type == "cpu":
+        print("      faces: using the processor, which is slow (often a minute or more per frame"
+              " with several faces). Add --no-faces to skip face repair.", flush=True)
+
     def progress(i):
-        if i % 25 == 0 or i == len(frames):
-            rate = i / max(time.time() - start, 1e-6)
-            print(f"\r      faces: frame {i}/{len(frames)} ({rate:.1f} frames/s)   ", end="", flush=True)
+        if i % 5 == 0 or i == len(frames):
+            took = max(time.time() - start, 1e-6)
+            speed = f"{i / took:.1f} frames/s" if i / took >= 0.5 else f"{took / i:.0f} s per frame"
+            print(f"\r      faces: frame {i}/{len(frames)} ({speed})   ", end="", flush=True)
 
     for i, path in enumerate(frames, 1):
         img = cv2.imread(path, cv2.IMREAD_COLOR)

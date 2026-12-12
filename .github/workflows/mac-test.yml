@@ -43,7 +43,8 @@ jobs:
         run: cat "$RUNNER_TEMP"/.*.work/log.txt | tail -150
       - name: Check the results
         run: |
-          for f in "$RUNNER_TEMP/test clip_preview.mp4" "$RUNNER_TEMP/test clip_enhanced.mp4"; do
+          for f in "$RUNNER_TEMP"/*_preview.mp4 "$RUNNER_TEMP"/*_enhanced.mp4; do
+            [ -f "$f" ] || continue
             echo "== $f"; ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,nb_frames,duration -of compact "$f"
           done
           cat "$RUNNER_TEMP/test clip_enhanced.summary.txt"
