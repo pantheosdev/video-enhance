@@ -20,7 +20,7 @@ jobs:
           ffmpeg -v error -y -loop 1 -framerate 15 -i "$IMG" \
             -f lavfi -i testsrc2=s=320x240:r=15 \
             -f lavfi -i "sine=f=60:r=44100" -f lavfi -i "anoisesrc=r=44100:a=0.02" \
-            -filter_complex "[0:v]scale=320:240:force_original_aspect_ratio=increase,crop=320:240,trim=duration=2,setpts=PTS-STARTPTS[a];[1:v]trim=duration=1,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0,format=yuv420p[v];[2:a][3:a]amix=inputs=2,volume=0.3,atrim=duration=3[au]" \
+            -filter_complex "[0:v]scale=320:240:force_original_aspect_ratio=increase,crop=320:240,setsar=1,format=yuv420p,trim=duration=2,setpts=PTS-STARTPTS[a];[1:v]setsar=1,format=yuv420p,trim=duration=1,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0,format=yuv420p[v];[2:a][3:a]amix=inputs=2,volume=0.3,atrim=duration=3[au]" \
             -map "[v]" -map "[au]" -c:v libx264 -crf 30 -c:a aac -t 3 "$RUNNER_TEMP/test clip.mp4"
           ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate -of compact "$RUNNER_TEMP/test clip.mp4"
       - name: Preview (2 seconds)
