@@ -308,8 +308,9 @@ def main():
         done = i + 1
         if done % 5 == 0 or done == n_fr:
             took = max(time.time() - start2, 1e-6)
-            speed = f"{done / took:.1f} frames/s" if done / took >= 0.5 else f"{took / done:.0f} s per frame"
-            print(f"\r      faces: frame {done}/{n_fr} ({speed})   ", end="", flush=True)
+            speed = (f" ({done / took:.1f} frames/s)" if done / took >= 0.5 else f" ({took / done:.0f} s per frame)") \
+                if took >= 2 else ""
+            print(f"\r      faces: frame {done}/{n_fr}{speed}   ", end="", flush=True)
     print(f"\r      faces: repaired {faces_total} faces in {with_faces} of {n_fr} frames      ")
 
     # ---- hand open tracks to the next batch
