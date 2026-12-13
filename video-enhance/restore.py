@@ -102,6 +102,7 @@ def main():
     ap.add_argument("--weights", help="SCUNet weights; leave out to skip AI clean-up")
     ap.add_argument("--strength", type=float, default=1.0, help="0-1, how much of the AI clean-up to use")
     ap.add_argument("--tone", help="JSON brightness curve worked out by enhance.py")
+    ap.add_argument("--tone-list", help="JSON file: one curve (or null) per frame, in frame order")
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--tile", type=int, default=768)
     args = ap.parse_args()
@@ -118,6 +119,12 @@ def main():
     frames = sorted(glob.glob(os.path.join(args.indir, "*.png")))
     if not frames:
         fail(f"No frames found in {args.indir}")
+    tones = None
+    if args.tone_list:
+        with open(args.tone_list) as f:
+            tones = json.load(f)
+        if len(tones) != len(frames):
+            fail(f"Brightness list has {len(tones)} entries for {len(frames)} frames")
     os.makedirs(args.outdir, exist_ok=True)
 
     net = None
@@ -159,9 +166,10 @@ def main():
                 y = run_tiled(torch, net, x, args.tile, 32).clamp_(0, 1)
             y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
             rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y
-        if tone:
-            rgb = apply_tone(np, rgb, tone)
-            cb = tone.get("chroma_blur", 0)
+        t = tones[i - 1] if tones is not None else tone
+        if t:
+            rgb = apply_tone(np, rgb, t)
+            cb = t.get("chroma_blur", 0)
             if cb > 0:
                 # Lifted night footage has blotchy colour noise; soften colour only, not detail
                 ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)

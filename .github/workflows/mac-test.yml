@@ -53,6 +53,20 @@ jobs:
           cp moving.mp4 moving_cpu.mp4
           time ENHANCE_RIFE_CPU=1 enhance-video --model lanczos --cleanup off --scale 2 moving_cpu.mp4
           ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/motion.py" moving_cpu_enhanced.mp4
+      - name: Camera that skips frames (gaps filled at the right moment, no stop-and-jump)
+        run: |
+          mkdir -p "$RUNNER_TEMP/gap" && cd "$RUNNER_TEMP/gap"
+          ffmpeg -v error -y -f lavfi -i "testsrc2=s=640x360:r=15:d=6" -vf "select='not(eq(mod(n\,5)\,1))*not(eq(mod(n\,5)\,2))'" -fps_mode vfr -c:v libx264 -pix_fmt yuv420p skipped.mp4
+          time enhance-video --model lanczos --cleanup off --scale 2 skipped.mp4 | tee run.txt
+          grep "camera skipped" run.txt
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/dropped.py" skipped_enhanced.mp4
+      - name: Lights switched off halfway (bright part left alone, dark part lifted)
+        run: |
+          mkdir -p "$RUNNER_TEMP/lights" && cd "$RUNNER_TEMP/lights"
+          ffmpeg -v error -y -f lavfi -i "testsrc2=s=640x360:r=15:d=12" -filter_complex "[0]split[a][b];[a]trim=0:6,setpts=PTS-STARTPTS[x];[b]trim=6:12,setpts=PTS-STARTPTS,lutyuv=y='16+(val-16)*0.12':u='128+(val-128)*0.3':v='128+(val-128)*0.3'[y];[x][y]concat=n=2:v=1[o]" -map "[o]" -c:v libx264 -pix_fmt yuv420p lights.mp4
+          time enhance-video --model lanczos --cleanup off --scale 2 lights.mp4 | tee run.txt
+          grep "lighting changes" run.txt
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/light_parts.py" lights.mp4 lights_enhanced.mp4 2 9
       - name: Video upscaler (--model video) on a tiny clip (this runner has no usable graphics chip for it)
         continue-on-error: true
         run: |

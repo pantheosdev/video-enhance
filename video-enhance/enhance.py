@@ -580,6 +580,101 @@ def analyse_audio(src, astream, window):
 
 # ----------------------------------------------------------------- planning
 
+def light_phases(src, a, vs, base, bwdif_mode, whole):
+    """Splits the video where the lighting really changes (a lamp switched on or off, a
+    camera going from day to night) and measures each part, so each gets its own
+    brightness setting. Someone walking past the camera isn't a lighting change: the
+    split looks at the brighter part of the picture (walls, lights), and only at changes
+    that last. Returns None when the lighting stays the same."""
+    np = np_mod()
+    fps = min(float(base), 15.0)
+    w, h = 96, 54
+    vf = [f for f in (a.get("head_vf"), f"bwdif=mode=send_frame:parity={a['parity']}:deint=all" if bwdif_mode else None,
+                      SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f]
+    vf += [f"fps={fps:.4f}", f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area",
+           "format=rgb24"]
+    cmd = ["ffmpeg", "-v", "error"] + whole["in"] + ["-i", str(src), "-map", "0:v:0", "-vf", ",".join(vf),
+                                                     "-f", "rawvideo", "-"]
+    log("\n$ " + " ".join(cmd))
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    wts = np.array([0.2126, 0.7152, 0.0722], np.float32)
+    lvl = []
+    size = w * h * 3
+    while True:
+        buf = proc.stdout.read(size)
+        if len(buf) < size:
+            break
+        lum = np.frombuffer(buf, np.uint8).reshape(-1, 3).astype(np.float32) @ wts / 255.0
+        lvl.append(float(np.percentile(lum, 80)))
+    proc.wait()
+    n = len(lvl)
+    hold, short = int(round(fps * 1.5)), fps * 4.0
+    if n < short * 2:
+        return None
+    v = np.log(np.array(lvl) + 0.02)
+    T = math.log(1.8)
+    cuts, start, i = [], 0, int(fps)
+    while i < n - hold:
+        ref = float(np.median(v[max(start, i - int(fps * 3)):i]))
+        d = v[i:i + hold] - ref
+        if np.all(d > T) or np.all(d < -T):
+            lo = max(start + 1, i - int(fps))
+            j = lo + int(np.argmax(np.abs(np.diff(v[lo - 1:i + 1]))))   # the biggest jump nearby
+            cuts.append(j)
+            start, i = j, j + int(fps)
+            continue
+        i += 1
+    if not cuts:
+        return None
+    parts = [[s, e] for s, e in zip([0] + cuts, cuts + [n])]
+    # Parts too short to be a real lighting change (a flash, the camera settling) join
+    # the neighbour that looks most like them
+    while len(parts) > 1:
+        lens = [e - s for s, e in parts]
+        k = int(np.argmin(lens))
+        if lens[k] >= short:
+            break
+        med = [float(np.median(v[s:e])) for s, e in parts]
+        nb = [x for x in (k - 1, k + 1) if 0 <= x < len(parts)]
+        t = min(nb, key=lambda x: abs(med[x] - med[k]))
+        s0, e0 = min(parts[k][0], parts[t][0]), max(parts[k][1], parts[t][1])
+        parts[min(k, t)] = [s0, e0]
+        del parts[max(k, t)]
+    if len(parts) < 2:
+        return None
+    # Measure each part the same way the whole video is measured
+    out = []
+    t0w = whole["start"]
+    for s, e in parts:
+        t0, t1 = t0w + s / fps, t0w + e / fps
+        times = [t0 + (t1 - t0) * (k + 0.5) / 8 for k in range(8)]
+        fw, fh = a["size"]
+        sh = even(320 * fh / fw)
+        probe = ",".join(vf[:-3])
+        rgb_vf = (f"{probe + ',' if probe else ''}scale=320:{sh}:in_color_matrix={a['matrix']}"
+                  f":in_range={a['range']}:flags=area,format=rgb24")
+        rgbs = grab_frames(src, times, rgb_vf, "rgb24", 320, sh, whole)
+        if not rgbs:
+            return None
+        lum = np.stack(rgbs).astype(np.float32) @ wts / 255.0
+        lo, mid, hi = (float(x) for x in np.percentile(lum, [0.5, 50, 99.8]))
+        out.append({"t0": round(t0, 3), "t1": round(t1, 3), "l_lo": lo, "l_mid": mid, "l_hi": hi})
+    out[0]["t0"], out[-1]["t1"] = -1e9, 1e9
+    return out
+
+
+def phase_tones(plan, slots, base, start):
+    """The brightness setting for each frame slot (None: leave as it is)."""
+    ph = plan.get("tone_phases")
+    if not ph:
+        return [plan.get("tone")] * len(slots)
+    res = []
+    for sl in slots:
+        t = start + sl / float(base)
+        res.append(next((p["tone"] for p in ph if p["t0"] <= t < p["t1"]), ph[-1]["tone"]))
+    return res
+
+
 def build_plan(src, info, args, window):
     vstreams = [s for s in info["streams"] if s.get("codec_type") == "video"
                 and not (s.get("disposition") or {}).get("attached_pic")]
@@ -678,6 +773,20 @@ def build_plan(src, info, args, window):
     strength, clean_level = cleanup_plan(a, args, w, h)
     plan["cleanup"] = {"strength": strength, "level": clean_level}
     tone = None if args.no_color else tone_plan(a, cleaned=bool(strength) and strength >= 1.0)
+    plan["tone_phases"] = None
+    if not args.no_color:
+        phases = light_phases(src, a, vs, base, bwdif_mode, whole)
+        if phases:
+            for ph in phases:
+                ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in ("l_lo", "l_mid", "l_hi")}),
+                                       cleaned=bool(strength) and strength >= 1.0)
+            lit = [ph for ph in phases if ph["tone"]]
+            if lit and len(lit) < len(phases) or len({json.dumps(ph["tone"]) for ph in lit}) > 1:
+                plan["tone_phases"] = phases
+                # for the choices below that only ask "is anything lifted": the darkest part
+                tone = min(lit, key=lambda ph: ph["l_mid"])["tone"]
+            elif not lit:
+                tone = None
     plan["tone"] = tone
     deblock = None
     # The AI clean-up removes blocks far better than the old filter, which only blurs them
@@ -698,6 +807,12 @@ def build_plan(src, info, args, window):
         notes.append("non-square pixels → fixed aspect ratio")
     pre.append(f"fps={base}")
     pre.append("setpts=N/FRAME_RATE/TB")
+    # What decides which picture lands in each frame slot, to find frames the camera dropped
+    # (cheap cameras skip frames in low light and repeat the last one instead). Not for
+    # interlaced video, whose frames are rebuilt from fields and never repeat exactly.
+    plan["slot_filters"] = None if bwdif_mode else ",".join(
+        [f for f in (a.get("head_vf"), SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f]
+        + [f"fps={base}", "setpts=N/FRAME_RATE/TB"])
     plan["stab_detect"] = None
     if args.stabilize:
         if have_filter("vidstabdetect") and have_filter("vidstabtransform"):
@@ -806,6 +921,61 @@ def build_plan(src, info, args, window):
 
 # ----------------------------------------------------------------- processing
 
+def repeated_frames(src, window, plan, n_frames):
+    """A '1' for every frame slot that only repeats the picture before it, a '0' for a
+    real new picture; None if it can't be worked out exactly."""
+    if not plan.get("slot_filters"):
+        return None
+    np = np_mod()
+    w, h = 128, 72
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{window['start']:.3f}", "-i", str(src)]
+    if window["limited"]:
+        cmd += ["-t", f"{window['dur']:.3f}"]
+    cmd += ["-map", "0:v:0", "-vf", plan["slot_filters"] + f",scale={w}:{h}:flags=area,format=gray",
+            "-f", "rawvideo", "-"]
+    log("\n$ " + " ".join(cmd))
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    flags, prev = [], None
+    size = w * h
+    while True:
+        buf = p.stdout.read(size)
+        if len(buf) < size:
+            break
+        cur = np.frombuffer(buf, np.uint8)
+        flags.append("1" if prev is not None and np.array_equal(cur, prev) else "0")
+        prev = cur
+    p.wait()
+    if len(flags) != n_frames:
+        log(f"repeated frames: counted {len(flags)} slots but the video has {n_frames}; not used")
+        return None
+    return "".join(flags)
+
+
+def compact_frames(d, keep):
+    """Keep only the frames at the given 0-based places and number them 1, 2, 3…"""
+    files = sorted(d.glob("*.png"))
+    keep_set = set(keep)
+    for i, f in enumerate(files):
+        if i not in keep_set:
+            f.unlink()
+    for j, i in enumerate(keep, 1):
+        files[i].rename(d / f"{j:08d}.png")
+
+
+def expand_frames(d, pos, total):
+    """The opposite of compact_frames: fill every slot again, repeating the last picture."""
+    files = sorted(d.glob("*.png"))
+    full = d.with_name(d.name + "_full")
+    shutil.rmtree(full, ignore_errors=True)
+    full.mkdir()
+    j = 0
+    for slot in range(total):
+        while j + 1 < len(pos) and pos[j + 1] <= slot:
+            j += 1
+        link_or_copy(files[j], full / f"{slot + 1:08d}.png")
+    return full
+
+
 def scene_cuts(prep, fps, n_frames):
     out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-i", prep, "-vf",
                     "scale=256:-2,select='gt(scene,0.32)',metadata=print", "-f", "null", "-"],
@@ -827,7 +997,7 @@ def frame_count(path):
         raise Stop("Could not count the frames of the cleaned-up video.")
 
 
-def chunk_list(n, fps, ratio, cuts, seconds):
+def chunk_list(n, fps, ratio, cuts, seconds, repeats=None):
     q = Fraction(ratio).denominator
     L = max(q, int(float(fps) * seconds) // q * q)
     chunks = []
@@ -835,6 +1005,15 @@ def chunk_list(n, fps, ratio, cuts, seconds):
     a = 0
     while a < n:
         b = min(a + L, n)
+        if repeats:
+            # Start the next part on a real picture, not on one the camera only repeated,
+            # so the in-between frames across the join come from the right two pictures
+            c = b
+            while c < n and repeats[c] == "1" and c - b < L:
+                c += q
+            if c < n and repeats[c] == "0":
+                b = c
+            b = min(b, n)
         inner = [c - a for c in cuts if a < c < b]
         overlap = b < n and b not in cutset
         chunks.append({"start": a, "end": b, "cuts": inner, "overlap": overlap})
@@ -909,15 +1088,23 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu")):
     return None
 
 
-def restore(indir, outdir, plan):
-    """AI clean-up (SCUNet) and the night brightness curve, before upscaling."""
+def restore(indir, outdir, plan, tones=None):
+    """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
+    tones: one brightness setting per frame, when the lighting changes in the video."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     c = plan["cleanup"]
     args = [RESTORE_SCRIPT, indir, outdir]
     if c["strength"]:
         args += ["--weights", SCUNET_WEIGHTS, "--strength", f"{c['strength']:.2f}"]
-    if plan["tone"]:
+    if tones is not None and len({json.dumps(t) for t in tones}) > 1:
+        tl = outdir.parent / "tones.json"
+        tl.write_text(json.dumps(tones))
+        args += ["--tone-list", tl]
+    elif tones is not None:
+        if tones and tones[0]:
+            args += ["--tone", json.dumps(tones[0])]
+    elif plan["tone"]:
         args += ["--tone", json.dumps(plan["tone"])]
     dev = torch_step(args, "clean-up", outdir, n, ("cpu",) if FALLBACK["restore_cpu"] else ("auto", "cpu"))
     if dev is None:
@@ -1044,10 +1231,69 @@ def frames_filter(src, dst, vf, what):
          "-vf", vf + ",format=rgb24", "-compression_level", "1", "-start_number", "1", dst / "%08d.png"], what)
 
 
-def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir):
-    """Make extra in-between frames with RIFE, never across a scene change."""
+def link_or_copy(a, b):
+    try:
+        os.link(a, b)        # RIFE only reads regular files (not symlinks), so use hard links
+    except OSError:
+        shutil.copyfile(a, b)
+
+
+def rife_run(indir, numframe, workdir):
+    """Runs RIFE on a folder of frames numbered from 1 and returns its output frames
+    (numframe of them, evenly spaced from the first frame towards the last)."""
+    segout = workdir / "seg_out"
+    for d in (segout, workdir / "seg_pad", workdir / "seg_cut"):
+        shutil.rmtree(d, ignore_errors=True)
+    segout.mkdir()
+    # Give RIFE a frame whose sides are multiples of 64 (edges stretched to fill),
+    # then cut its frames back to the real size
+    first = sorted(indir.glob("*.png"))[0]
+    W, H = png_size(first)
+    PW, PH = -(-W // RIFE_STEP) * RIFE_STEP, -(-H // RIFE_STEP) * RIFE_STEP
+    padded = (PW, PH) != (W, H)
+    rife_in = indir
+    if padded:
+        rife_in = workdir / "seg_pad"
+        fill = f"pad={PW}:{PH}:0:0"
+        if PW > W or PH > H:
+            fill += f",fillborders=right={PW - W}:bottom={PH - H}:mode=smear"
+        frames_filter(indir, rife_in, fill, "Preparing frames for in-between frames")
+    cmd = [RIFE_BIN, "-i", rife_in, "-o", segout, "-m", RIFE_MODEL, "-n", numframe, "-f", "%08d.png"]
+    out = run(cmd + (["-g", "-1"] if FALLBACK["rife"] else []), "Making in-between frames (RIFE)", check=False)
+    got = sorted(segout.glob("*.png"))
+    if len(got) < numframe and not FALLBACK["rife"] and gpu_problem(out):
+        FALLBACK["rife"] = True
+        say("      motion: the graphics chip isn't available to it, using the processor instead (slower)…")
+        shutil.rmtree(segout, ignore_errors=True)
+        segout.mkdir()
+        out = run(cmd + ["-g", "-1"], "Making in-between frames (RIFE, processor)", check=False)
+        got = sorted(segout.glob("*.png"))
+    if len(got) < numframe:
+        raise Stop("Making in-between frames stopped early.\n--- last lines ---\n"
+                   + "\n".join(out.strip().splitlines()[-8:]))
+    if padded:
+        cut = workdir / "seg_cut"
+        frames_filter(segout, cut, f"crop={W}:{H}:0:0", "Trimming in-between frames")
+        got = sorted(cut.glob("*.png"))
+    return got
+
+
+def steps_per_gap(ratio, gap):
+    """How finely the time between two real frames `gap` slots apart is divided."""
+    r = Fraction(ratio)
+    return gap * (r.numerator if r.numerator <= 12 else 2 * math.ceil(r))
+
+
+def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None):
+    """Make extra in-between frames with RIFE, never across a scene change.
+    pos: the place (frame slot in this part) of each picture in framedir. Slots with no
+    picture are frames the camera dropped: they are made from the real frames on either
+    side, at the right moment, so motion stays even instead of stopping and jumping."""
     outdir.mkdir(parents=True, exist_ok=True)
     files = sorted(framedir.glob("*.png"))
+    if pos is None:
+        pos = list(range(len(files)))
+    ratio = Fraction(ratio)
     n = chunk["end"] - chunk["start"]
     a0 = chunk["start"]
     bounds = [0] + chunk["cuts"] + [n]
@@ -1061,62 +1307,91 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir):
         M = j1 - j0
         if M <= 0:
             continue
-        seg_files = files[s:e + (1 if use_overlap else 0)]
+        top = e + (1 if use_overlap else 0)
+        idx = [i for i, p in enumerate(pos) if s <= p < top]
+        seg_files = [files[i] for i in idx]
+        seg_pos = [pos[i] - s for i in idx]
+        if not seg_files:
+            continue
         if len(seg_files) == 1:
             for _ in range(M):
                 k += 1
                 shutil.copyfile(seg_files[0], outdir / f"{k:08d}.png")
             continue
         segin = workdir / "seg_in"
-        segout = workdir / "seg_out"
-        for d in (segin, segout):
-            shutil.rmtree(d, ignore_errors=True)
-            d.mkdir()
-        for i, f in enumerate(seg_files, 1):
-            # RIFE only reads regular files (not symlinks), so use hard links
-            try:
-                os.link(f, segin / f"{i:08d}.png")
-            except OSError:
-                shutil.copyfile(f, segin / f"{i:08d}.png")
-        Mr = max(M, int(round(len(seg_files) * ratio)))
-        # Give RIFE a frame whose sides are multiples of 64 (edges stretched to fill),
-        # then cut its frames back to the real size
-        W, H = png_size(seg_files[0])
-        PW, PH = -(-W // RIFE_STEP) * RIFE_STEP, -(-H // RIFE_STEP) * RIFE_STEP
-        padded = (PW, PH) != (W, H)
-        rife_in = segin
-        if padded:
-            rife_in = workdir / "seg_pad"
-            shutil.rmtree(rife_in, ignore_errors=True)
-            fill = f"pad={PW}:{PH}:0:0"
-            if PW > W or PH > H:
-                fill += f",fillborders=right={PW - W}:bottom={PH - H}:mode=smear"
-            frames_filter(segin, rife_in, fill, "Preparing frames for in-between frames")
-        cmd = [RIFE_BIN, "-i", rife_in, "-o", segout, "-m", RIFE_MODEL, "-n", Mr, "-f", "%08d.png"]
-        out = run(cmd + (["-g", "-1"] if FALLBACK["rife"] else []), "Making in-between frames (RIFE)", check=False)
-        got = sorted(segout.glob("*.png"))
-        if len(got) < min(M, Mr) and not FALLBACK["rife"] and gpu_problem(out):
-            FALLBACK["rife"] = True
-            say("      motion: the graphics chip isn't available to it, using the processor instead (slower)…")
-            shutil.rmtree(segout, ignore_errors=True)
-            segout.mkdir()
-            out = run(cmd + ["-g", "-1"], "Making in-between frames (RIFE, processor)", check=False)
-            got = sorted(segout.glob("*.png"))
-        if len(got) < min(M, Mr):
-            raise Stop("Making in-between frames stopped early.\n--- last lines ---\n"
-                       + "\n".join(out.strip().splitlines()[-8:]))
-        if padded:
-            cut = workdir / "seg_cut"
-            shutil.rmtree(cut, ignore_errors=True)
-            frames_filter(segout, cut, f"crop={W}:{H}:0:0", "Trimming in-between frames")
-            got = sorted(cut.glob("*.png"))
-        for i in range(M):
-            k += 1
-            if i < len(got):
-                os.replace(got[i], outdir / f"{k:08d}.png")
-            else:  # rounding left us one short: repeat the last frame
-                shutil.copyfile(outdir / f"{k - 1:08d}.png", outdir / f"{k:08d}.png")
-        for d in (segin, segout, workdir / "seg_pad", workdir / "seg_cut"):
+        shutil.rmtree(segin, ignore_errors=True)
+        segin.mkdir()
+        if seg_pos == list(range(top - s)):
+            # Every frame is there: one even run through the whole stretch
+            for i, f in enumerate(seg_files, 1):
+                link_or_copy(f, segin / f"{i:08d}.png")
+            Mr = max(M, int(round(len(seg_files) * ratio)))
+            got = rife_run(segin, Mr, workdir)
+            for i in range(M):
+                k += 1
+                if i < len(got):
+                    os.replace(got[i], outdir / f"{k:08d}.png")
+                else:  # rounding left us one short: repeat the last frame
+                    shutil.copyfile(outdir / f"{k - 1:08d}.png", outdir / f"{k:08d}.png")
+        else:
+            # Some frames were dropped by the camera. Work out, for every output frame, the
+            # two real frames around its moment and how far between them it lies.
+            plan_out = []          # ("file", f) or ("mid", ia, ib, m, K)
+            for i in range(M):
+                p = Fraction(j0 + i) / ratio - (a0 + s)
+                ia = max([t for t, q in enumerate(seg_pos) if q <= p], default=0)
+                if seg_pos[ia] >= p or ia == len(seg_pos) - 1:
+                    plan_out.append(("file", seg_files[ia]))
+                    continue
+                ib = ia + 1
+                gap = seg_pos[ib] - seg_pos[ia]
+                if gap / float(base_fps) > 1.0:
+                    # The camera froze for over a second: too much happens in between to
+                    # make up honestly, so the last real picture is held instead
+                    plan_out.append(("file", seg_files[ia]))
+                    continue
+                K = steps_per_gap(ratio, gap)
+                m = int(round((p - seg_pos[ia]) / gap * K))
+                if m <= 0:
+                    plan_out.append(("file", seg_files[ia]))
+                elif m >= K:
+                    plan_out.append(("file", seg_files[ib]))
+                else:
+                    plan_out.append(("mid", ia, ib, m, K))
+            made = {}
+            for K in sorted({x[4] for x in plan_out if x[0] == "mid"}):
+                pairs = sorted({(x[1], x[2]) for x in plan_out if x[0] == "mid" and x[4] == K})
+                order, where = [], {}
+                for ia, ib in pairs:      # one row of frames; pairs that follow on share a frame
+                    if not order or order[-1] != ia:
+                        order.append(ia)
+                    where[(ia, ib)] = len(order) - 1
+                    order.append(ib)
+                shutil.rmtree(segin, ignore_errors=True)
+                segin.mkdir()
+                for i, t in enumerate(order, 1):
+                    link_or_copy(seg_files[t], segin / f"{i:08d}.png")
+                # RIFE spreads its n input frames over all its outputs, so asking for n*K
+                # puts output w*K+m exactly m/K of the way from input w to input w+1
+                got = rife_run(segin, len(order) * K, workdir)
+                keep = workdir / f"seg_made_{K}"
+                shutil.rmtree(keep, ignore_errors=True)
+                keep.mkdir()
+                for (ia, ib), w in where.items():
+                    for m in range(1, K):
+                        g = got[w * K + m]
+                        dst = keep / f"{ia}_{ib}_{m}.png"
+                        os.replace(g, dst)
+                        made[(ia, ib, m, K)] = dst
+            for x in plan_out:
+                k += 1
+                if x[0] == "file":
+                    link_or_copy(x[1], outdir / f"{k:08d}.png")
+                else:
+                    link_or_copy(made[x[1:]], outdir / f"{k:08d}.png")
+            for d in workdir.glob("seg_made_*"):
+                shutil.rmtree(d, ignore_errors=True)
+        for d in (segin, workdir / "seg_out", workdir / "seg_pad", workdir / "seg_cut"):
             shutil.rmtree(d, ignore_errors=True)
     return k
 
@@ -1311,7 +1586,15 @@ def enhance_one(src, args):
         step(f"AI clean-up of compression and noise: {cl['level']} (noise {a['noise']:.1f}{squeeze})")
     else:
         step(f"noise level {a['noise']:.1f}{squeeze} → clean-up: {plan['denoise']}")
-    if plan.get("tone"):
+    if plan.get("tone_phases"):
+        ph = plan["tone_phases"]
+        step(f"lighting changes {len(ph) - 1} time(s) → each part gets its own brightness setting:")
+        for x in ph:
+            p0, p1 = max(x["t0"], 0.0), min(x["t1"], float(window.get("full_dur") or window["dur"]))
+            t = x["tone"]
+            say(f"      {fmt_time(p0)}–{fmt_time(p1)}: "
+                + (f"lifted (middle grey {t['mid_before']:.2f} → {t['mid_after']:.2f})" if t else "left as it is"))
+    elif plan.get("tone"):
         t = plan["tone"]
         step(f"dark video → brightness lifted (middle grey {t['mid_before']:.2f} → {t['mid_after']:.2f}),"
              " one steady setting for the whole clip")
@@ -1373,9 +1656,18 @@ def enhance_one(src, args):
     if n_frames < 1:
         raise Stop("The cleaned-up video has no frames.")
 
+    if "repeats" not in state:
+        state["repeats"] = repeated_frames(src, window, plan, n_frames)
+        if state["repeats"]:
+            r = state["repeats"].count("1")
+            if r:
+                say(f"      the camera skipped {r} of {n_frames} frames"
+                    + ("; in-between frames will fill those gaps" if plan["interp"] else ""))
+        save_state()
+    repeats = state.get("repeats")
     if "chunks" not in state:
         cuts = scene_cuts(prep, base, n_frames)
-        state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds)
+        state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds, repeats)
         state["n_frames"] = n_frames
         save_state()
     chunks = state["chunks"]
@@ -1416,8 +1708,23 @@ def enhance_one(src, args):
         extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
                 deep=need_restore and a.get("bits", 8) > 8)   # only restore.py reads 16-bit frames
         cur = tmp / "in"
+        # Frames the camera only repeated: left out of the AI work (they'd cost time and
+        # come out the same), and rebuilt at the end
+        pos = None
+        if repeats and plan["ai_model"] != "realbasicvsr":
+            pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
+            if len(pos) == count:
+                pos = None
+            else:
+                compact_frames(cur, pos)
+        real_n = n if pos is None else sum(1 for q in pos if q < n)
         if need_restore:
-            restore(cur, tmp / "clean", plan)
+            tones = None
+            if plan.get("tone_phases"):
+                slots = ([ch["start"] + q for q in pos] if pos is not None
+                         else [ch["start"] - head + i for i in range(count + head + tail)])
+                tones = phase_tones(plan, slots, base, window["start"])
+            restore(cur, tmp / "clean", plan, tones)
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "clean"
         if plan["ai_model"] == "realbasicvsr":
@@ -1443,17 +1750,27 @@ def enhance_one(src, args):
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "sized"
         if plan["faces"]:
-            fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=n,
+            fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                        src_short=min(plan["src_size"]))
             if anchor is not None:
                 shutil.rmtree(anchor, ignore_errors=True)
             state.setdefault("face_stats_by_part", {})[str(ci)] = fs
+        if plan["ai_model"] == "realbasicvsr" and repeats and plan["interp"]:
+            pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
+            if len(pos) == count:
+                pos = None
+            else:
+                compact_frames(cur, pos)
         if plan["interp"]:
-            m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp)
+            m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos)
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "interp"
         else:
             m = n
+            if pos is not None:
+                full = expand_frames(cur, pos, n)
+                shutil.rmtree(cur, ignore_errors=True)
+                cur = full
         encode(cur, m, out_fps, plan["post_filters"], args.crf, cfile)
         shutil.rmtree(tmp, ignore_errors=True)
         state.setdefault("frames_out", {})[str(ci)] = m
@@ -1563,7 +1880,8 @@ def write_summary(src, out, info, plan, state, loud, window, took):
     if plan["denoise"] != "off":
         done.append(f"{plan['denoise']} noise clean-up")
     if plan.get("tone"):
-        done.append("night brightness lift" if plan["tone"]["mid_before"] < 0.18 else "brightness lift")
+        done.append("brightness lift in the dark parts" if plan.get("tone_phases") else
+                    "night brightness lift" if plan["tone"]["mid_before"] < 0.18 else "brightness lift")
     done += plan["color"]
     if plan["audio"] and plan["audio"]["clean"]:
         if plan["audio"]["hum"]:
