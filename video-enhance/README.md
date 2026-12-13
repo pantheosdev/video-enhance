@@ -4,13 +4,15 @@ Makes old videos look and sound better, with one command. It's free and runs on 
 
 What it does, automatically:
 
-- **Picture clean-up:** removes noise and blocky compression, fixes interlacing lines, fixes stretched pictures, evens out brightness, contrast and faded or tinted colours.
-- **AI upscaling:** makes the picture bigger and sharper, up to Full HD (1080p), with Real-ESRGAN.
-- **AI face repair:** makes faces clearer, with CodeFormer. It's set to stay close to the real face.
-- **Smoother motion:** adds AI in-between frames to jerky low-frame-rate video, with RIFE.
+- **AI clean-up (SCUNet):** removes blocky compression, speckles and noise before anything is made bigger. This matters most for security and doorbell camera footage, which is squeezed very hard.
+- **Night brightness lift:** dark clips get one steady, natural brightness setting for the whole clip. It keeps blacks dark, eases bright spots instead of blowing them out, tones colours down as it brightens, and uses the same setting for every frame so the brightness doesn't pump.
+- **AI upscaling (Real-ESRGAN):** makes small video bigger and sharper on the Mac's graphics chip. A second, video-based upscaler (RealBasicVSR, `--model video`) uses several neighbouring frames together; it is much slower, so try it on a preview first.
+- **AI face repair (CodeFormer):** makes faces clearer. It is set to stay close to the real face. It skips faces too small to repair honestly, gives small faces a lighter touch, and follows each face from frame to frame so the repair fades in and out instead of flickering.
+- **Smoother motion:** adds AI in-between frames to jerky low-frame-rate video, with RIFE (7.5 fps camera video becomes 30 fps). These frames are made up by the AI. If the video may be needed as evidence, keep the original too, or use `--fps keep`.
+- **Other fixes:** interlacing lines, stretched pictures, faded or tinted colours, and optional shake removal (`--stabilize`).
 - **Better sound:** removes hum and hiss and sets a steady volume.
 
-It measures each video first and only does what that video needs. At the end it shows a before/after table.
+It measures each video first (brightness, noise, how hard it was compressed) and only does what that video needs. At the end it shows a before/after table.
 
 ## Set it up (once)
 
@@ -20,7 +22,7 @@ It measures each video first and only does what that video needs. At the end it 
 4. Drag the file **install.sh** from the folder onto the Terminal window.
 5. Press **Return**.
 6. If it asks for your Mac password, type it and press **Return**. Nothing shows on screen while you type. That's normal.
-7. Wait until it says **All set ✅**. It downloads about 2–3 GB.
+7. Wait until it says **All set ✅**. It downloads about 3 GB.
 
 If you see an error, read the line under ❌. It says what to do. Running `install.sh` again is always safe.
 
@@ -40,7 +42,7 @@ It makes a 10-second test called `yourvideo_preview.mp4`, next to the original. 
 
 The result is saved next to the original as `yourvideo_enhanced.mp4`. Your original is never changed. A short report is saved as `yourvideo_enhanced.summary.txt`.
 
-Keep the Mac plugged in. The AI steps are slow, and the window shows how much time is left.
+Keep the Mac plugged in. The AI steps are slow, and the window shows how much time is left. As a rough guide, before the clean-up step was added, a 10-second security-camera preview took about 7½ minutes on a 14-inch MacBook Pro; the clean-up adds to that. Each run's summary shows the real time taken, so run a preview first.
 
 **To stop:** press **Control + C**. Run the same command again later and it carries on where it stopped.
 
@@ -54,12 +56,15 @@ Put options after `enhance-video` and before the video. For example: `enhance-vi
 | `--res 720`, `1440` or `2160` | Target size. The default is `1080` (Full HD). |
 | `--fps 60` | Very smooth motion (adds AI in-between frames). Also `30`, `25`, `24`, or `keep`. |
 | `--no-faces` | Turns face repair off. |
-| `--face-fidelity 0.5` | Stronger face repair. Higher numbers, up to `1`, keep faces closer to the original. Default `0.7`. |
+| `--face-fidelity 0.6` | Stronger face repair. Higher numbers, up to `1`, keep faces closer to the original. Default `0.8`. |
 | `--ai-mix 0.75` | Less "AI look": keeps some of the original texture. Default `1.0`. |
-| `--model fast` | Faster upscaler, a bit less detail. `--model anime` is for cartoons. |
-| `--denoise strong` | More noise clean-up. Also `light`, `medium`, `off`. Default is automatic. |
+| `--model video` | The video upscaler (RealBasicVSR): uses neighbouring frames, so detail can be steadier. Much slower, and it hasn't been timed on a Mac graphics chip yet. Try it with `--preview` first. |
+| `--model fast` | Fastest, but smoother and a bit "painted" on real footage. `--model anime` is for cartoons. |
+| `--cleanup full` | Strongest AI clean-up. Also `light` and `off`. Default is automatic. |
+| `--stabilize` | Removes camera shake. |
+| `--denoise strong` | Extra classic noise filter on top. Also `light`, `medium`, `off`. Default is automatic. |
 | `--grain 3` | Adds light film grain back, for a natural look. |
-| `--no-color` | Leaves brightness and colours as they are. |
+| `--no-color` | Leaves brightness and colours as they are (turns off the night lift too). |
 | `--keep-audio` | Leaves the sound as it is. |
 | `--out ~/Movies/new.mp4` | Choose where to save. |
 
@@ -76,7 +81,9 @@ To see every option: `enhance-video --help`
 | `Not enough free disk space` | Free up space. Or add `--chunk-seconds 4` to use less temporary space. |
 | It says "switching to the backup upscaler" | It still works, just slower. The main upscaler couldn't reach the graphics chip. Restart the Mac and try again. |
 | Face repair fails, or says it is "using the processor" and is very slow | Add `--no-faces`, or run `install.sh` again. |
-| Faces look fake or "too perfect" | Use `--face-fidelity 0.9`. |
+| Faces look fake or "too perfect" | Use `--face-fidelity 0.95`, or `--no-faces`. |
+| Night video looks too bright or too dark | Add `--no-color` to keep the original brightness. |
+| It's too slow | Use `--model fast` and `--res 720`. |
 | The picture looks plastic or painted | Use `--ai-mix 0.75`, or add `--grain 3`. |
 | Colours look wrong | Add `--no-color`. |
 | Anything else | Each error ends with "Full details:" and a file path. Send me that file and I'll help. |
@@ -86,7 +93,20 @@ To see every option: `enhance-video --help`
 - The video goes out as MP4 (H.264), so it plays on any phone, Mac, PC or TV.
 - Temporary files go in a hidden folder next to the output and are deleted at the end.
 - Everything is installed in the folder `video-enhance` in your home folder.
-- **Licences:** Real-ESRGAN (BSD-3) and RIFE (MIT) are free to use. CodeFormer's licence (S-Lab 1.0) allows **non-commercial use only**. Family and personal videos are fine. If you'll sell or use the results for business, add `--no-faces`.
+- **Licences:** SCUNet (Apache-2.0), RealBasicVSR (Apache-2.0), Real-ESRGAN (BSD-3) and RIFE (MIT) are free to use. CodeFormer's licence (S-Lab 1.0) allows **non-commercial use only**. Family and personal videos are fine. If you'll sell or use the results for business, add `--no-faces`.
+
+## Update to a new version
+
+1. Open **Terminal**.
+2. Copy this line, paste it, and press **Return**:
+
+```
+cd ~/Downloads && curl -L -o video-enhance.zip https://github.com/pantheosdev/video-enhance/archive/refs/heads/main.zip && unzip -oq video-enhance.zip && bash video-enhance-main/video-enhance/install.sh
+```
+
+3. Wait until it says **All set ✅**.
+
+Your videos and settings aren't touched. Running it again is always safe.
 
 ## Remove it
 

@@ -23,6 +23,12 @@ W_PARSE="3d558d8d0e42c20224f13cf5a29c79eba2d59913419f945545d8cf7b72920de2"
 # Backup upscaler (PyTorch), used only if the main one can't reach the graphics chip
 BACKUP_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
 W_BACKUP="49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb"
+# AI clean-up of compression and noise (SCUNet, Apache-2.0)
+SCUNET_URL="https://github.com/cszn/KAIR/releases/download/v1.0/scunet_color_real_psnr.pth"
+W_SCUNET="fa78899ba2caec9d235a900e91d96c689da71c42029230c2028b00f09f809c2e"
+# Video upscaler that uses neighbouring frames (RealBasicVSR, Apache-2.0), from OpenMMLab's model store
+VSR_URL="https://download.openmmlab.com/mmediting/restorers/real_basicvsr/realbasicvsr_c64b20_1x30x8_lr5e-5_150k_reds_20211104-52f77c2c.pth"
+W_VSR="52f77c2c835aaa3fe675b3959b2f85010a6c6f63f77f7e279394646e55a4e376"
 
 bold() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 ok()   { printf '   ✅ %s\n' "$*"; }
@@ -47,6 +53,24 @@ download() {
   ok "$(basename "$file") downloaded and checked"
 }
 
+# Same as download, but a failure only skips this optional part
+download_optional() {
+  local url="$1" file="$2" sha="$3"
+  if [ -f "$file" ] && [ "$(sha_of "$file")" = "$sha" ]; then
+    ok "$(basename "$file") already downloaded"
+    return 0
+  fi
+  info "Downloading $(basename "$file")…"
+  if curl -fL --retry 3 --retry-delay 3 --progress-bar -o "$file.part" "$url" \
+       && [ "$(sha_of "$file.part")" = "$sha" ]; then
+    mv "$file.part" "$file"
+    ok "$(basename "$file") downloaded and checked"
+    return 0
+  fi
+  rm -f "$file.part"
+  return 1
+}
+
 # ---------------------------------------------------------------------------
 bold "Video enhancer setup"
 info "Installs into: $INSTALL_DIR"
@@ -56,7 +80,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
 fi
-for f in enhance.py face_repair.py upscale_torch.py enhance.sh; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py enhance.sh; do
   [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
 done
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
@@ -143,7 +167,7 @@ chmod +x "$TOOLS/realesrgan/realesrgan-ncnn-vulkan" "$TOOLS/rife/rife-ncnn-vulka
 xattr -dr com.apple.quarantine "$TOOLS/realesrgan" "$TOOLS/rife" 2>/dev/null || true
 
 # --- 5. Face repair (CodeFormer) ----------------------------------------------
-bold "Step 5 of 6: AI face repair (CodeFormer)"
+bold "Step 5 of 6: AI face repair, clean-up and video upscaler models"
 CF="$TOOLS/CodeFormer"
 if [ ! -d "$CF/.git" ]; then
   rm -rf "$CF"
@@ -160,6 +184,12 @@ download "$CF_REL/detection_Resnet50_Final.pth" "$CF/weights/facelib/detection_R
 download "$CF_REL/parsing_parsenet.pth" "$CF/weights/facelib/parsing_parsenet.pth" "$W_PARSE"
 mkdir -p "$TOOLS/backup"
 download "$BACKUP_URL" "$TOOLS/backup/RealESRGAN_x2plus.pth" "$W_BACKUP"
+mkdir -p "$TOOLS/restore"
+download "$SCUNET_URL" "$TOOLS/restore/scunet_color_real_psnr.pth" "$W_SCUNET"
+if ! download_optional "$VSR_URL" "$TOOLS/restore/RealBasicVSR_x4.pth" "$W_VSR"; then
+  info "Couldn't download the video upscaler. Everything else works; the photo upscaler will be used."
+  info "To try again later, run install.sh again."
+fi
 
 # --- 6. Python packages and the scripts ---------------------------------------
 bold "Step 6 of 6: Python packages (PyTorch for the Mac graphics chip) and the scripts"
@@ -169,13 +199,15 @@ if [ ! -x "$VENV/bin/python" ]; then
 fi
 "$VENV/bin/python" -m pip install -q --upgrade pip || die "Could not update pip." "Check the internet connection and run install.sh again."
 info "Installing PyTorch and helpers (a large download)…"
-"$VENV/bin/python" -m pip install -q --upgrade \
-  "torch>=2.2" "torchvision>=0.17" "numpy>=1.24" "opencv-python-headless>=4.8" "pillow>=10" \
-  "pyyaml>=6" "requests>=2.28" "tqdm>=4.60" "scipy>=1.10" \
+# No --upgrade: a rerun keeps the versions that already work, and the upper limits
+# stop a future major release from breaking things.
+"$VENV/bin/python" -m pip install -q \
+  "torch>=2.2,<3" "torchvision>=0.17,<1" "numpy>=1.24,<3" "opencv-python-headless>=4.8,<5" "pillow>=10,<13" \
+  "pyyaml>=6,<7" "requests>=2.28,<3" "tqdm>=4.60,<5" "scipy>=1.10,<2" "einops>=0.6,<1" \
   || die "Could not install the Python packages." "Check the internet connection and run install.sh again."
 ok "Python packages installed"
 
-for f in enhance.py face_repair.py upscale_torch.py enhance.sh README.md; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py enhance.sh README.md; do
   if [ -f "$HERE/$f" ] && [ "$HERE" != "$INSTALL_DIR" ]; then
     cp "$HERE/$f" "$INSTALL_DIR/$f"
   fi
@@ -240,6 +272,28 @@ elif [ "$ESR_BACKUP" = 1 ]; then
   die "Neither upscaler could run." "Run install.sh again. If it fails again, send the lines above to Claude."
 else
   info "The backup upscaler didn't run, but it isn't needed on this Mac."
+fi
+
+rm -rf "$T/cl" && mkdir -p "$T/cl"
+if "$VENV/bin/python" "$INSTALL_DIR/restore.py" "$T/in" "$T/cl" --weights "$TOOLS/restore/scunet_color_real_psnr.pth" \
+     --tone '{"black":0.0,"white":0.5,"k":3,"sat":0.9,"chroma_blur":1.5}' >"$T/restore.log" 2>&1 \
+     && [ -f "$T/cl/00000002.png" ]; then
+  ok "AI clean-up runs"
+else
+  tail -5 "$T/restore.log"
+  die "The AI clean-up didn't run." "Run install.sh again. If it fails again, send the lines above to Claude."
+fi
+
+if [ -f "$TOOLS/restore/RealBasicVSR_x4.pth" ]; then
+  mkdir -p "$T/vin" "$T/vout"
+  ffmpeg -v error -f lavfi -i testsrc2=s=96x64 -frames:v 3 "$T/vin/%08d.png" || die "ffmpeg test failed."
+  if "$VENV/bin/python" "$INSTALL_DIR/upscale_vsr.py" "$T/vin" "$T/vout" \
+       --weights "$TOOLS/restore/RealBasicVSR_x4.pth" >"$T/vsr.log" 2>&1 && [ -f "$T/vout/00000003.png" ]; then
+    ok "Video upscaler runs"
+  else
+    tail -5 "$T/vsr.log"
+    info "The video upscaler didn't run here, so the photo upscaler will be used instead."
+  fi
 fi
 
 bold "All set ✅"

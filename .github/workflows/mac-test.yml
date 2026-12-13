@@ -6,56 +6,52 @@ on:
 jobs:
   mac:
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v4
       - name: Machine
         run: sw_vers; uname -m; sysctl -n machdep.cpu.brand_string; sysctl -n hw.memsize; df -h ~
       - name: Install (same command the user runs)
         run: bash video-enhance/install.sh < /dev/null
-      - name: Make a short test clip with a face, a scene cut, hum and hiss
+      - name: Make camera-like test clips (night and day, low-bitrate HEVC, 7.5 fps)
         run: |
-          IMG=~/video-enhance/tools/CodeFormer/inputs/whole_imgs/00.jpg
-          ls -la "$IMG"
-          ffmpeg -v error -y -loop 1 -framerate 15 -i "$IMG" \
-            -f lavfi -i testsrc2=s=320x240:r=15 \
-            -f lavfi -i "sine=f=60:r=44100" -f lavfi -i "anoisesrc=r=44100:a=0.02" \
-            -filter_complex "[0:v]scale=320:240:force_original_aspect_ratio=increase,crop=320:240,setsar=1,format=yuv420p,trim=duration=2,setpts=PTS-STARTPTS[a];[1:v]setsar=1,format=yuv420p,trim=duration=1,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0,format=yuv420p[v];[2:a][3:a]amix=inputs=2,volume=0.3,atrim=duration=3[au]" \
-            -map "[v]" -map "[au]" -c:v libx264 -crf 30 -c:a aac -t 3 "$RUNNER_TEMP/test clip.mp4"
-          ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate -of compact "$RUNNER_TEMP/test clip.mp4"
-      - name: Speed check of each AI part (4 frames)
+          mkdir -p "$RUNNER_TEMP/t/clean_a" && cd "$RUNNER_TEMP/t"
+          bash "$GITHUB_WORKSPACE/tests/mk_clips.sh" ~/video-enhance/tools/CodeFormer/inputs/whole_imgs/02.png a
+          ffmpeg -v error -y -i dark_a.mp4 -f lavfi -i "anoisesrc=r=8000:a=0.01" -shortest -map 0:v -map 1:a -c:v copy -c:a aac "night cam.mp4"
+          ffmpeg -v error -y -i hevc_a.mp4 -f lavfi -i "sine=f=60:r=8000" -shortest -map 0:v -map 1:a -c:v copy -c:a aac "day cam.mp4"
+          for f in "night cam.mp4" "day cam.mp4"; do ffprobe -v error -show_entries format=bit_rate:stream=codec_name,width,height,r_frame_rate -of compact "$f"; done
+      - name: Night clip, default settings
+        run: cd "$RUNNER_TEMP/t" && time enhance-video "night cam.mp4"
+      - name: Day clip, default settings
+        run: cd "$RUNNER_TEMP/t" && time enhance-video "day cam.mp4"
+      - name: Video upscaler (--model video) on a tiny clip (this runner has no usable graphics chip for it)
         run: |
-          T=~/video-enhance/tools; PY=~/video-enhance/venv/bin/python; B="$RUNNER_TEMP/bench"
-          mkdir -p "$B/in" "$B/x4" "$B/x2" "$B/bk" "$B/rife"
-          ffmpeg -v error -i "$RUNNER_TEMP/test clip.mp4" -frames:v 4 -start_number 1 "$B/in/%08d.png"
-          t() { local s rc; s=$(date +%s); "$@" > "$B/last.log" 2>&1 && rc=0 || rc=$?; echo "  $(( $(date +%s) - s ))s rc=$rc"; tail -2 "$B/last.log"; }
-          echo "Real-ESRGAN x4plus on GPU (ncnn):"; t $T/realesrgan/realesrgan-ncnn-vulkan -i "$B/in" -o "$B/x4" -n realesrgan-x4plus -s 4 -m $T/realesrgan/models -f png
-          echo "Real-ESRGAN fast x2 on GPU (ncnn):"; t $T/realesrgan/realesrgan-ncnn-vulkan -i "$B/in" -o "$B/x2" -n realesr-animevideov3-x2 -s 2 -m $T/realesrgan/models -f png
-          echo "Backup upscaler x2 (PyTorch, processor):"; t $PY ~/video-enhance/upscale_torch.py "$B/in" "$B/bk" --codeformer-dir $T/CodeFormer --weights $T/backup/RealESRGAN_x2plus.pth
-          echo "RIFE 4 -> 8 frames on GPU:"; t $T/rife/rife-ncnn-vulkan -i "$B/in" -o "$B/rife" -m $T/rife/rife-v4.6 -n 8 -f %08d.png
-          mkdir -p "$B/f"; ffmpeg -v error -start_number 1 -i "$B/x4/%08d.png" -vf scale=1440:1080 -start_number 1 "$B/f/%08d.png"
-          echo "Face repair on 4 frames at 1440x1080 (processor):"; t $PY ~/video-enhance/face_repair.py "$B/f" --codeformer-dir $T/CodeFormer --device cpu
-          ls "$B"/*/ | head -40
-      - name: Full run (fast upscaler, 720p, faces and motion on)
-        run: enhance-video --model fast --res 720 "$RUNNER_TEMP/test clip.mp4"
+          cd "$RUNNER_TEMP/t" && ffmpeg -v error -y -i "day cam.mp4" -vf scale=216:114 -frames:v 6 -an tiny.mp4
+          time enhance-video --model video --no-faces --cleanup off --fps keep --res 480 tiny.mp4
+          grep -i "video AI upscale" tiny_enhanced.summary.txt
+      - name: Night clip, stabilise, no faces, 720p, fast
+        run: cd "$RUNNER_TEMP/t" && time enhance-video --model fast --stabilize --no-faces --res 720 --chunk-seconds 1 --out "$RUNNER_TEMP/t/night stab.mp4" "night cam.mp4"
+      - name: 2010-style clips (interlaced DVD, dark old phone, tiny web video)
+        run: |
+          mkdir -p "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
+          bash "$GITHUB_WORKSPACE/tests/mk_old.sh" ~/video-enhance/tools/CodeFormer/inputs/whole_imgs/02.png 2>&1 | grep -v underflow || true
+          for f in old_dvd.mpg old_phone.mp4 old_web.mp4; do echo "== $f"; enhance-video --dry-run "$f" | grep "•"; done
+          ffmpeg -v error -y -i old_dvd.mpg -t 1 -c copy dvd1.mpg
+          time enhance-video --model fast --fps keep --res 720 dvd1.mpg
+          ffprobe -v error -show_entries stream=width,height,r_frame_rate,nb_frames -of compact dvd1_enhanced.mp4
+          cat dvd1_enhanced.summary.txt
       - name: Show the work log if something failed
         if: failure()
-        run: cat "$RUNNER_TEMP"/.*.work/log.txt | tail -150
+        run: tail -150 "$RUNNER_TEMP"/t/.*.work/log.txt "$RUNNER_TEMP"/old/.*.work/log.txt || true
       - name: Check the results
         run: |
-          for f in "$RUNNER_TEMP"/*_preview.mp4 "$RUNNER_TEMP"/*_enhanced.mp4; do
-            [ -f "$f" ] || continue
+          cd "$RUNNER_TEMP/t"
+          for f in *enhanced.mp4 "night stab.mp4"; do
             echo "== $f"; ffprobe -v error -show_entries stream=codec_type,width,height,r_frame_rate,nb_frames,duration -of compact "$f"
           done
-          cat "$RUNNER_TEMP/test clip_enhanced.summary.txt"
-      - name: Save logs and outputs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: results
-          retention-days: 3
-          include-hidden-files: true
-          path: |
-            ${{ runner.temp }}/*.mp4
-            ${{ runner.temp }}/*.txt
-            ${{ runner.temp }}/.*.work/log.txt
+          for f in *.summary.txt; do echo "== $f"; cat "$f"; done
+      - name: Before and after crops
+        run: |
+          cd "$RUNNER_TEMP/t"; PY=~/video-enhance/venv/bin/python
+          $PY "$GITHUB_WORKSPACE/tests/sheet.py" night 0.66 clean_a/0006.png "night cam.mp4" "night cam_enhanced.mp4" "night stab.mp4"
+          $PY "$GITHUB_WORKSPACE/tests/sheet.py" day 0.66 clean_a/0006.png "day cam.mp4" "day cam_enhanced.mp4"

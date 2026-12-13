@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Picture restoration for a folder of video frames, before upscaling.
+
+Called by enhance.py. Reads the PNG frames in IN_DIR and writes the same
+names to OUT_DIR. Two things happen, in this order:
+
+1. AI clean-up (optional): SCUNet removes compression speckles, blocks and
+   sensor noise while keeping real detail.
+2. Brightness (optional): one steady curve for the whole clip that lifts dark
+   footage without crushing blacks or blowing out lights. It is worked out by
+   enhance.py from the whole clip, so it never changes from frame to frame.
+
+Usage:
+  python restore.py IN_DIR OUT_DIR [--weights scunet.pth --strength 1.0]
+                    [--tone '{"black":0.03,"white":0.9,"k":6,"sat":1.0}']
+"""
+import argparse
+import glob
+import json
+import os
+import sys
+import time
+
+
+def fail(msg):
+    print(f"\n[restore] {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def pick_device(torch, wanted):
+    if wanted == "cpu":
+        return torch.device("cpu")
+    if wanted in ("auto", "mps") and getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        try:
+            torch.zeros(1, device="mps") + 1
+            return torch.device("mps")
+        except Exception:
+            pass
+    if wanted in ("auto", "cuda") and torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def apply_tone(np, rgb, t):
+    """rgb: float32 HxWx3 in 0..1. Lifts brightness by one fixed curve on luminance and
+    keeps each pixel's colour; very bright colours are eased toward white instead of clipping."""
+    b, w, k, sat = t["black"], t["white"], t["k"], t.get("sat", 1.0)
+    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    top = float(t.get("top", 1.0))
+    span = max(w - b, 1e-3)
+    x = np.clip((lum - b) / span, 0.0, None)
+    xmax = max((1.0 - b) / span, 1.0 + 1e-3)
+    xc = np.minimum(x, 1.0)
+    y = (np.log1p(k * xc) / np.log1p(k)) if k > 1e-3 else xc
+    y = y * top
+    # Above the scene's usual brightest point (lamps, headlights): a gentle shoulder up to
+    # pure white, so lights keep some shape instead of turning into flat white blobs
+    over = x > 1.0
+    if over.any() and top < 1.0:
+        y[over] = top + (1.0 - top) * np.minimum((x[over] - 1.0) / (xmax - 1.0), 1.0)
+    ratio = y / np.maximum(lum, 1e-4)
+    # Lift the colour less than the brightness: a dark face lifted 5x with its colour
+    # lifted 5x too looks sunburnt. Colour grows by the square root (about 2.2x for a 5x lift),
+    # close to how the same scene looks when it was lit properly.
+    cgain = np.where(ratio > 1.0, np.power(np.maximum(ratio, 1e-4), 0.5), ratio)
+    out = y[..., None] + (rgb - lum[..., None]) * (cgain * sat)[..., None]
+    # Keep colours inside the range by easing them toward grey, not by clipping
+    peak = out.max(axis=2)
+    hot = peak > 1.0
+    if hot.any():
+        yy = y[hot][:, None]
+        c = (1.0 - yy) / np.maximum(peak[hot][:, None] - yy, 1e-4)
+        out[hot] = yy + (out[hot] - yy) * np.clip(c, 0.0, 1.0)
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def run_tiled(torch, net, x, tile, pad):
+    """x: 1x3xHxW. Runs net on overlapping tiles so big frames fit in memory."""
+    _, _, h, w = x.shape
+    if max(h, w) <= tile:
+        return net(x)
+    out = torch.zeros_like(x)
+    weight = torch.zeros_like(x[:, :1])
+    step = tile - 2 * pad
+    for y0 in range(0, h, step):
+        for x0 in range(0, w, step):
+            ya, xa = max(y0 - pad, 0), max(x0 - pad, 0)
+            yb, xb = min(y0 + step + pad, h), min(x0 + step + pad, w)
+            o = net(x[:, :, ya:yb, xa:xb])
+            # use only the middle of each tile, so tile edges never show
+            iy0, ix0 = y0 - ya, x0 - xa
+            iy1, ix1 = iy0 + min(step, h - y0), ix0 + min(step, w - x0)
+            out[:, :, y0:y0 + iy1 - iy0, x0:x0 + ix1 - ix0] += o[:, :, iy0:iy1, ix0:ix1]
+            weight[:, :, y0:y0 + iy1 - iy0, x0:x0 + ix1 - ix0] += 1
+    return out / weight.clamp(min=1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("indir")
+    ap.add_argument("outdir")
+    ap.add_argument("--weights", help="SCUNet weights; leave out to skip AI clean-up")
+    ap.add_argument("--strength", type=float, default=1.0, help="0-1, how much of the AI clean-up to use")
+    ap.add_argument("--tone", help="JSON brightness curve worked out by enhance.py")
+    ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
+    ap.add_argument("--tile", type=int, default=768)
+    args = ap.parse_args()
+
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    try:
+        import cv2
+        import numpy as np
+        import torch
+    except ImportError as e:
+        fail(f"A Python package is missing ({e.name}). Run install.sh again.")
+
+    tone = json.loads(args.tone) if args.tone else None
+    frames = sorted(glob.glob(os.path.join(args.indir, "*.png")))
+    if not frames:
+        fail(f"No frames found in {args.indir}")
+    os.makedirs(args.outdir, exist_ok=True)
+
+    net = None
+    device = torch.device("cpu")
+    if args.weights:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            from restore_arch import SCUNet
+        except ImportError as e:
+            fail(f"A Python package is missing ({e.name}). Run install.sh again.")
+        if not os.path.isfile(args.weights):
+            fail(f"Missing model file {args.weights}. Run install.sh again.")
+        device = pick_device(torch, args.device)
+        net = SCUNet(in_nc=3, config=[4, 4, 4, 4, 4, 4, 4], dim=64)
+        net.load_state_dict(torch.load(args.weights, map_location="cpu", weights_only=True), strict=True)
+        net = net.eval().to(device)
+        if device.type == "cpu":
+            torch.set_num_threads(max(1, os.cpu_count() or 1))
+            print("      clean-up: using the processor (slower)", flush=True)
+    s = min(max(args.strength, 0.0), 1.0)
+
+    start = time.time()
+    done = 0
+    for i, path in enumerate(frames, 1):
+        dst = os.path.join(args.outdir, os.path.basename(path))
+        if os.path.exists(dst):
+            continue
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        if img is None:
+            fail(f"Could not read frame {path}")
+        rgb = img[:, :, ::-1].astype(np.float32) / 255.0
+        # Clean first, then brighten: cleaning a dark picture and then lifting it keeps
+        # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
+        if net is not None:
+            x = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).unsqueeze(0).to(device)
+            with torch.no_grad():
+                y = run_tiled(torch, net, x, args.tile, 32).clamp_(0, 1)
+            y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
+            rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y
+        if tone:
+            rgb = apply_tone(np, rgb, tone)
+            cb = tone.get("chroma_blur", 0)
+            if cb > 0:
+                # Lifted night footage has blotchy colour noise; soften colour only, not detail
+                ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
+                ycc[..., 1:] = cv2.GaussianBlur(ycc[..., 1:], (0, 0), cb)
+                rgb = np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
+        out = (np.clip(rgb, 0, 1) * 255.0 + 0.5).astype(np.uint8)[:, :, ::-1]
+        ok, buf = cv2.imencode(".png", out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if not ok:
+            fail(f"Could not write frame {dst}")
+        with open(dst + ".part", "wb") as f:
+            f.write(buf.tobytes())
+        os.replace(dst + ".part", dst)
+        done += 1
+        if net is not None and (i % 5 == 0 or i == len(frames)):
+            took = max(time.time() - start, 1e-6)
+            speed = f"{done / took:.1f} frames/s" if done / took >= 0.5 else f"{took / done:.1f} s per frame"
+            print(f"\r      clean-up: frame {i}/{len(frames)} ({speed})   ", end="", flush=True)
+    if net is not None:
+        print(f"\r      clean-up: {len(frames)} frames ({device.type})                 ", flush=True)
+
+
+if __name__ == "__main__":
+    main()

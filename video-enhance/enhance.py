@@ -17,7 +17,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-VERSION = "1.0"
+VERSION = "2.0"
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
 ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
@@ -28,8 +28,14 @@ CODEFORMER = TOOLS / "CodeFormer"
 FACE_SCRIPT = HERE / "face_repair.py"
 BACKUP_SCRIPT = HERE / "upscale_torch.py"
 BACKUP_WEIGHTS = TOOLS / "backup" / "RealESRGAN_x2plus.pth"
+RESTORE_SCRIPT = HERE / "restore.py"
+VSR_SCRIPT = HERE / "upscale_vsr.py"
+SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
+VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
+VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
-FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": False}
+FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": False, "vsr": False,
+            "restore_cpu": False}
 
 STANDARD_RATES = [Fraction(x) for x in ("12", "15", "24000/1001", "24", "25", "30000/1001", "30",
                                          "48", "50", "60000/1001", "60")]
@@ -58,12 +64,12 @@ def log(text):
             f.write(text if text.endswith("\n") else text + "\n")
 
 
-def run(cmd, what, capture=False, check=True):
+def run(cmd, what, capture=False, check=True, cwd=None):
     """Run a tool. Output goes to the log; on failure show the last lines."""
     cmd = [str(c) for c in cmd]
     log("\n$ " + " ".join(cmd))
     p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if not capture else subprocess.PIPE,
-                       stdin=subprocess.DEVNULL)
+                       stdin=subprocess.DEVNULL, cwd=cwd)
     out = p.stdout.decode("utf-8", "replace")
     err = p.stderr.decode("utf-8", "replace") if capture else ""
     log(out[-20000:])
@@ -98,9 +104,10 @@ def frac(s, default="0"):
 
 
 def snap_rate(r):
-    for s in STANDARD_RATES:
-        if abs(float(r) - float(s)) / float(s) < 0.02:
-            return s
+    """The nearest standard rate (30 stays 30, 29.97 stays 29.97), if one is within 2%."""
+    best = min(STANDARD_RATES, key=lambda s: abs(float(r) - float(s)) / float(s))
+    if abs(float(r) - float(best)) / float(best) < 0.02:
+        return best
     return Fraction(r).limit_denominator(1001)
 
 
@@ -143,7 +150,7 @@ def grab_frames(src, times, vf, pix, w, h, window):
     """Grab single frames at the given times as numpy arrays."""
     np = np_mod()
     frames = []
-    chans = {"gray": 1, "yuv444p": 3}[pix]
+    chans = {"gray": 1, "yuv444p": 3, "rgb24": 3}[pix]
     for t in times:
         cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}"] + window["in"] + ["-i", src, "-frames:v", "1"]
         if vf:
@@ -153,7 +160,10 @@ def grab_frames(src, times, vf, pix, w, h, window):
         size = w * h * chans
         if len(p.stdout) >= size:
             a = np.frombuffer(p.stdout[:size], np.uint8)
-            frames.append(a.reshape(h, w) if chans == 1 else a.reshape(3, h, w))
+            if chans == 1:
+                frames.append(a.reshape(h, w))
+            else:
+                frames.append(a.reshape(h, w, 3) if pix == "rgb24" else a.reshape(3, h, w))
     return frames
 
 
@@ -173,6 +183,12 @@ def parse_idet(text):
     if not m:
         return 0, 0, 0
     return tuple(int(x) for x in m[-1])
+
+
+def odd_pixels(vs):
+    """True when the pixels are clearly not square (1% or more)."""
+    sar = frac((vs.get("sample_aspect_ratio") or "1:1").replace(":", "/"), "1")
+    return sar != 0 and abs(float(sar) - 1.0) > 0.01
 
 
 def analyse_video(src, info, vs, window, args):
@@ -222,7 +238,7 @@ def analyse_video(src, info, vs, window, args):
 
     # Sample frames (after deinterlacing, so field combing doesn't count as noise)
     deint = f"bwdif=mode=send_frame:parity={a['parity']}:deint=all," if interlaced else ""
-    sar_fix = "scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1," if frac(vs.get("sample_aspect_ratio", "1:1").replace(":", "/"), "1") not in (0, 1) else ""
+    sar_fix = "scale=w='trunc(iw*sar/2)*2':h=ih,setsar=1," if odd_pixels(vs) else ""
     probe_vf = (deint + sar_fix).rstrip(",")
     # Work out the frame size after that chain
     out, err = run(["ffmpeg", "-hide_banner", "-ss", f"{start + dur * 0.5:.3f}", "-i", src, "-frames:v", "1"]
@@ -275,8 +291,134 @@ def analyse_video(src, info, vs, window, args):
         m = re.findall(r"block mean:\s*([\d.]+)", out + err)
         if m:
             a["block"] = float(m[-1])
+    # Brightness on the same RGB picture the AI steps will see
+    rgb_vf = (f"{probe_vf + ',' if probe_vf else ''}scale=320:{sh}:in_color_matrix={a['matrix']}"
+              f":in_range={a['range']}:flags=area,format=rgb24")
+    rgbs = grab_frames(src, times, rgb_vf, "rgb24", 320, sh, window)
+    if rgbs:
+        lum = np.stack(rgbs).astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32) / 255.0
+        a["l_lo"], a["l_mid"], a["l_hi"] = (float(v) for v in np.percentile(lum, [0.5, 50, 99.8]))
+    else:
+        a.update(l_lo=0.05, l_mid=0.45, l_hi=0.95)
+
+    # How hard the video was squeezed: bits per pixel per frame. Phone and camera footage
+    # at a sensible size is about 0.1-0.3; cheap security cameras are often far lower.
+    a["codec"] = (vs.get("codec_name") or "?").lower()
+    br = 0
+    try:
+        br = int(vs.get("bit_rate") or 0)
+    except ValueError:
+        br = 0
+    if not br:
+        try:
+            br = int((info.get("format") or {}).get("bit_rate") or 0)
+        except ValueError:
+            br = 0
+        for st in info["streams"]:          # whole-file rate: take the sound off
+            if st.get("codec_type") == "audio":
+                try:
+                    br -= int(st.get("bit_rate") or 0)
+                except ValueError:
+                    pass
+    if br <= 0:                             # no rate stored: work it out from size and length
+        try:
+            fmt = info.get("format") or {}
+            br = int(int(fmt.get("size") or 0) * 8 / float(fmt.get("duration") or 0)) - 64000 * bool(
+                [s_ for s_ in info["streams"] if s_.get("codec_type") == "audio"])
+        except (ValueError, ZeroDivisionError):
+            br = 0
+    fps_f = float(frac(vs.get("avg_frame_rate"), "0")) or float(frac(vs.get("r_frame_rate"), "30"))
+    pixels = int(vs.get("width", 0) or 0) * int(vs.get("height", 0) or 0)
+    a["bpp"] = round(br / (pixels * fps_f), 4) if (br > 0 and pixels and fps_f) else None
     a["size"] = (fw, fh)
     return a
+
+
+def solve_lift(m, target):
+    """Strength k of the curve log(1+k*x)/log(1+k) that takes brightness m to target."""
+    if m <= 0 or m >= target:
+        return 0.0
+    lo, hi = 1e-6, 400.0
+    for _ in range(60):
+        k = (lo + hi) / 2
+        v = math.log1p(k * m) / math.log1p(k)
+        lo, hi = (k, hi) if v < target else (lo, k)
+    return (lo + hi) / 2
+
+
+def curve(x, k):
+    return math.log1p(k * x) / math.log1p(k) if k > 1e-3 else x
+
+
+def tone_plan(a, cleaned=False):
+    """One fixed brightness curve for the whole clip, or None if the clip isn't dark.
+    Aims for a natural night look: people and surroundings readable, blacks still
+    black, lights not blown out, colours not pushed, noise not blown up.
+    When the AI clean-up runs first, most of the noise is gone before the lift,
+    so a very dark clip may be lifted further."""
+    cap = 7.0 if cleaned else 4.5
+    lo, mid, hi = a["l_lo"], a["l_mid"], a["l_hi"]
+    if mid >= 0.35:
+        return None
+    black = min(max(lo * 0.6, 0.0), 0.08)    # soft: the darkest detail isn't cut to pure black
+    white = min(max(hi, black + 0.30), 1.0)
+    span = white - black
+    m = (mid - black) / span
+    # Night should still look like night: aim lower the darker it was. Between 0.25 and
+    # 0.35 the lift fades out, so a slightly darker clip never ends up brighter.
+    target = 0.32 if mid < 0.18 else 0.34
+    if mid > 0.25:
+        target = target + (mid - target) * min((mid - 0.25) / 0.10, 1.0)
+    target = max(target, mid)
+    top = 0.92 if white < 0.97 else 1.0     # the brightest part of the scene lands here, not at pure white
+    top = min(top, cap * span)              # a plain stretch mustn't multiply noise more than about 4.5x
+    # A dim indoor clip may go a little brighter than a night clip by stretching alone
+    allow = target if mid < 0.18 else max(target, 0.42)
+    if m * top >= target:                    # stretching alone is enough: no extra curve
+        k = 0.0
+        if m * top > allow:                  # too bright: lower the top instead of over-brightening
+            top = max(allow / max(m, 1e-3), 0.6)
+    else:
+        k = solve_lift(m, target / top)
+    # Cap the gain in the deepest shadows (curve slope x stretch x top) at about 4.5x,
+    # because past that the lift mostly shows noise.
+    def shadow_gain(kk):
+        return (kk / math.log1p(kk) if kk > 1e-3 else 1.0) * top / span
+    while k > 0.05 and shadow_gain(k) > cap:
+        k *= 0.9
+    mid_after = top * curve(min(m, 1.0), k)
+    if k < 0.3 and white > 0.97 and black < 0.01 and abs(mid_after - mid) < 0.02:
+        return None
+    gain = mid_after / max(mid, 1e-3)        # how much the middle tones were lifted overall
+    sat = 1.0          # colour is lifted less than brightness in restore.py itself
+    return {"black": round(black, 4), "white": round(white, 4), "k": round(k, 3), "top": round(top, 3),
+            "sat": round(sat, 3), "chroma_blur": 1.5 if gain > 2 else 0.0,
+            "mid_before": round(mid, 3), "mid_after": round(mid_after, 3)}
+
+
+# How much picture a codec gets out of each bit, compared with H.264
+CODEC_CREDIT = {"hevc": 1.8, "h265": 1.8, "av1": 2.0, "vp9": 1.6, "h264": 1.0,
+                "mpeg4": 0.7, "mpeg2video": 0.6, "mjpeg": 0.4, "mpeg1video": 0.5}
+
+
+def cleanup_plan(a, args, w, h):
+    """How much AI clean-up (compression speckles, blocks, noise) the source needs."""
+    if args.cleanup == "off":
+        return None, "off"
+    if args.cleanup in ("light", "full"):
+        return (0.6 if args.cleanup == "light" else 1.0), args.cleanup
+    bpp = a.get("bpp")
+    ebpp = bpp * CODEC_CREDIT.get(a.get("codec"), 1.0) if bpp is not None else None   # H.264-equivalent
+    small = max(w, h) <= 1000
+    dark = a["l_mid"] < 0.30
+    starved = ebpp is not None and ebpp < 0.06       # cheap security cameras live here
+    low = ebpp is not None and ebpp < (0.30 if small else 0.15)
+    if (starved or a["block"] >= 2.2 or a["noise"] >= 3.5 or (dark and ebpp is not None and ebpp < 0.12)
+            or (small and ebpp is not None and ebpp < 0.10)):
+        return 1.0, "full"
+    if low or a["noise"] >= 1.6 or dark:
+        return 0.6, "light"
+    return None, "off"
 
 
 def analyse_audio(src, astream, window):
@@ -335,7 +477,10 @@ def build_plan(src, info, args, window):
     astreams = [s for s in info["streams"] if s.get("codec_type") == "audio"]
 
     say("Measuring the video…")
-    a = analyse_video(src, info, vs, window, args)
+    # Measure the whole video even for a preview, so the preview looks like the full run will
+    whole = {"start": 0.0, "dur": float(window.get("full_dur") or window["dur"]), "limited": False,
+             "in": window["in"]}
+    a = analyse_video(src, info, vs, whole, args)
     plan = {"analysis": a, "notes": []}
     notes = plan["notes"]
 
@@ -381,10 +526,21 @@ def build_plan(src, info, args, window):
     s = max(s, 1.0)
     W, H = even(w * s), even(h * s)
     ai = None
+    model = args.model
+    if model == "auto":
+        # The photo upscaler runs on the Mac's graphics chip at a known speed. The video
+        # upscaler (RealBasicVSR) could not be timed on an Apple graphics chip yet, so it
+        # is opt-in until it has been.
+        model = "real"
+    elif model == "video" and max(w, h) > VSR_MAX_SIDE:
+        notes.append("big source, so the photo upscaler is used instead of the video one")
+        model = "real"
     if s > 1.05:
-        if args.model == "real":
+        if model == "video":
+            ai = ("realbasicvsr", 4)
+        elif model == "real":
             ai = ("realesrgan-x4plus", 4)
-        elif args.model == "anime":
+        elif model == "anime":
             ai = ("realesrgan-x4plus-anime", 4)
         else:
             f = 2 if s <= 2 else (3 if s <= 3 else 4)
@@ -403,8 +559,13 @@ def build_plan(src, info, args, window):
             notes.append("HDR video → converted to normal (SDR) colours")
         else:
             notes.append("HDR video, but this ffmpeg can't convert HDR; colours may look flat")
+    strength, clean_level = cleanup_plan(a, args, w, h)
+    plan["cleanup"] = {"strength": strength, "level": clean_level}
+    tone = None if args.no_color else tone_plan(a, cleaned=bool(strength) and strength >= 1.0)
+    plan["tone"] = tone
     deblock = None
-    if args.denoise != "off":
+    # The AI clean-up removes blocks far better than the old filter, which only blurs them
+    if args.denoise != "off" and not strength:
         # blockdetect: about 1.0-1.3 for clean video, 2-4 for blocky DVD/MPEG-2, far more for heavy JPEG
         if a["block"] >= 4.0:
             deblock = "deblock=filter=strong:block=8"
@@ -415,12 +576,21 @@ def build_plan(src, info, args, window):
         notes.append("compression blocks found → deblocking")
     if bwdif_mode:
         pre.append(f"bwdif=mode={bwdif_mode}:parity={a['parity']}:deint=all")
-    sar = frac((vs.get("sample_aspect_ratio") or "1:1").replace(":", "/"), "1")
-    if sar not in (0, 1):
+    if odd_pixels(vs):
         pre.append("scale=w='trunc(iw*sar/2)*2':h=ih:flags=lanczos,setsar=1")
         notes.append("non-square pixels → fixed aspect ratio")
     pre.append(f"fps={base}")
     pre.append("setpts=N/FRAME_RATE/TB")
+    plan["stab_detect"] = None
+    if args.stabilize:
+        if have_filter("vidstabdetect") and have_filter("vidstabtransform"):
+            # Two passes: measure the shake, then smooth the camera path. The file name is
+            # relative because these filters can't take paths with spaces or quotes.
+            plan["stab_detect"] = ",".join(pre + ["vidstabdetect=shakiness=6:accuracy=15:result=shake.trf"])
+            pre.append("vidstabtransform=input=shake.trf:smoothing=20:optzoom=1:interpol=bicubic")
+            notes.append("shaky camera → steadied")
+        else:
+            notes.append("steadying isn't available in this ffmpeg (needs vidstab); skipped")
     if a["vfr"]:
         notes.append(f"variable frame rate → made constant at {fmt_rate(base)} fps")
 
@@ -428,6 +598,9 @@ def build_plan(src, info, args, window):
     if level == "auto":
         n = a["noise"]
         level = "off" if n < 1.6 else "light" if n < 3.5 else "medium" if n < 7 else "strong"
+        if strength:
+            # The AI clean-up does this job; the old filter would only smear detail first
+            level = "off"
     dn = {"off": None, "light": "hqdn3d=1.5:1.2:3:3", "medium": "hqdn3d=3:2.5:5:4",
           "strong": "hqdn3d=5:4:7:6"}[level]
     if dn:
@@ -435,34 +608,39 @@ def build_plan(src, info, args, window):
     plan["denoise"] = level
 
     color_desc = []
+    colfx = []       # colour fixes; after the AI clean-up when that runs, so they don't boost speckles
     if not args.no_color:
         lo_t, hi_t = (16, 235) if a["range"] == "tv" else (0, 255)
         span = max(a["y_hi"] - a["y_lo"], 1)
         gain = min((hi_t - lo_t) / span, 1.25)
         exprs = {}
-        if gain > 1.04 or a["y_lo"] > lo_t + 10 or a["y_hi"] < hi_t - 12:
+        if not tone and (gain > 1.04 or a["y_lo"] > lo_t + 10 or a["y_hi"] < hi_t - 12):
             gain = max(gain, 1.0)
             new_lo = lo_t + max(0.0, (hi_t - lo_t) - gain * span) / 2
             exprs["y"] = f"clip((val-{a['y_lo']:.2f})*{gain:.4f}+{new_lo:.2f},{lo_t},{hi_t})"
             color_desc.append("levels")
         du, dv = a["u_off"], a["v_off"]
-        if a["chroma"] > 3 and math.hypot(du, dv) > 5:
+        # At night the colour of the light (street lamps) is part of the scene, so leave it
+        if not tone and a["chroma"] > 3 and math.hypot(du, dv) > 5:
             # Only part of the way, so real colours (sunsets, lamplight) aren't wiped out
             cu, cv = max(min(-du * 0.5, 8), -8), max(min(-dv * 0.5, 8), -8)
             exprs["u"] = f"clip(val{cu:+.2f},16,240)"
             exprs["v"] = f"clip(val{cv:+.2f},16,240)"
             color_desc.append("colour cast")
         if exprs:
-            pre.append("lutyuv=" + ":".join(f"{k}='{v}'" for k, v in exprs.items()))
-        if 3 < a["chroma"] < 12:
-            pre.append(f"eq=saturation={1.25 if a['chroma'] < 8 else 1.12}")
+            colfx.append("lutyuv=" + ":".join(f"{k}='{v}'" for k, v in exprs.items()))
+        if not tone and 3 < a["chroma"] < 12:
+            colfx.append(f"eq=saturation={1.25 if a['chroma'] < 8 else 1.12}")
             color_desc.append("faded colours")
     plan["color"] = color_desc
+    if not strength:
+        pre += colfx
+        colfx = []
     pre.append("format=yuv420p")
     plan["pre_filters"] = ",".join(pre)
 
     # --- finishing filters (after AI, on the final-size frames)
-    post = ["scale=out_color_matrix=bt709:out_range=tv:flags=lanczos", "format=yuv444p"]
+    post = ["scale=out_color_matrix=bt709:out_range=tv:flags=lanczos", "format=yuv444p"] + colfx
     if have_filter("deband"):
         post.append("deband=1thr=0.015:2thr=0.015:3thr=0.015:range=16:blur=1")
     if args.sharpen > 0:
@@ -588,6 +766,75 @@ def upscale_backup(indir, outdir, n):
     raise Stop(f"The backup upscaler failed. Details are in {LOG}.")
 
 
+def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu")):
+    """Run one of the PyTorch helpers, first on the graphics chip, then on the processor."""
+    for device in devices:
+        cmd = [sys.executable] + [str(c) for c in script_args] + ["--device", device]
+        log("\n$ " + " ".join(cmd))
+        with open(LOG, "a") as lf:
+            p = subprocess.run(cmd, stderr=lf, stdin=subprocess.DEVNULL)
+        if p.returncode == 0 and count_files(out_dir) == n:
+            return device
+        if device == "auto" and len(devices) > 1:
+            say(f"      {what}: the graphics chip had a problem, trying again on the processor (slower)…")
+    return None
+
+
+def restore(indir, outdir, plan):
+    """AI clean-up (SCUNet) and the night brightness curve, before upscaling."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    n = count_files(indir)
+    c = plan["cleanup"]
+    args = [RESTORE_SCRIPT, indir, outdir]
+    if c["strength"]:
+        args += ["--weights", SCUNET_WEIGHTS, "--strength", f"{c['strength']:.2f}"]
+    if plan["tone"]:
+        args += ["--tone", json.dumps(plan["tone"])]
+    dev = torch_step(args, "clean-up", outdir, n, ("cpu",) if FALLBACK["restore_cpu"] else ("auto", "cpu"))
+    if dev is None:
+        raise Stop(f"The AI clean-up failed. Details are in {LOG}.\n"
+                   "You can run again with --cleanup off to skip it.")
+    if dev == "cpu":
+        FALLBACK["restore_cpu"] = True
+
+
+VSR_CONTEXT = 4     # frames taken from the neighbouring parts, so each part starts with history
+
+
+def trim_frames(d, head, tail):
+    """Drop helper frames from both ends of a numbered frame folder and renumber from 1."""
+    if not head and not tail:
+        return
+    files = sorted(d.glob("*.png"))
+    keep = files[head:len(files) - tail]
+    for f in files[:head] + files[len(files) - tail:]:
+        f.unlink()
+    for i, f in enumerate(keep, 1):
+        f.rename(d / f"{i:08d}.png")
+
+
+def upscale_video(indir, outdir, head=0, tail=0):
+    """Multi-frame AI upscaling (RealBasicVSR). The first `head` and last `tail` frames
+    are only there to help their neighbours. Falls back to the photo upscaler."""
+    outdir.mkdir(parents=True, exist_ok=True)
+    n = count_files(indir) - head - tail
+    if not FALLBACK["vsr"]:
+        cmd = [sys.executable, str(VSR_SCRIPT), str(indir), str(outdir), "--weights", str(VSR_WEIGHTS),
+               "--device", "auto", "--context", str(VSR_CONTEXT), "--skip-head", str(head),
+               "--skip-tail", str(tail)]
+        log("\n$ " + " ".join(cmd))
+        with open(LOG, "a") as lf:
+            p = subprocess.run(cmd, stderr=lf, stdin=subprocess.DEVNULL)
+        if p.returncode == 0 and count_files(outdir) == n:
+            return
+        FALLBACK["vsr"] = True
+        say("      the video upscaler couldn't run here, so the photo upscaler is used instead…")
+        shutil.rmtree(outdir, ignore_errors=True)
+        outdir.mkdir(parents=True, exist_ok=True)
+    upscale(indir, outdir, "realesrgan-x4plus", 4)
+    trim_frames(outdir, head, tail)
+
+
 def resize(indir, outdir, W, H, mix_src=None, mix=1.0):
     outdir.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-start_number", "1", "-i", indir / "%08d.png"]
@@ -602,15 +849,31 @@ def resize(indir, outdir, W, H, mix_src=None, mix=1.0):
     run(cmd, "Resizing frames")
 
 
-def faces(framedir, args, workdir):
+def faces(framedir, args, workdir, src_scale):
     stats = workdir / "faces.json"
+    track_state = workdir / "faces_state.npz"      # follows faces from one chunk to the next
     base = [sys.executable, FACE_SCRIPT, framedir, "--codeformer-dir", CODEFORMER,
-            "--fidelity", f"{args.face_fidelity}", "--stats", stats]
+            "--fidelity", f"{args.face_fidelity}", "--stats", stats, "--src-scale", f"{src_scale:.4f}",
+            "--state", track_state]
     log("\n$ " + " ".join(map(str, base)))
+    # Face repair writes over the frames, so keep a copy: a retry must start from the
+    # untouched frames, or faces would be repaired twice
+    keep = Path(str(framedir) + "_before_faces")
+    shutil.rmtree(keep, ignore_errors=True)
+    shutil.copytree(framedir, keep)
+    saved_state = track_state.read_bytes() if track_state.exists() else None
     for device in ("auto", "cpu"):
+        if device == "cpu":
+            shutil.rmtree(framedir, ignore_errors=True)
+            shutil.copytree(keep, framedir)
+            if saved_state is not None:
+                track_state.write_bytes(saved_state)
+            else:
+                track_state.unlink(missing_ok=True)
         with open(LOG, "a") as lf:
             p = subprocess.run([str(c) for c in base + ["--device", device]], stderr=lf, stdin=subprocess.DEVNULL)
         if p.returncode == 0:
+            shutil.rmtree(keep, ignore_errors=True)
             try:
                 return json.loads(stats.read_text())
             except (OSError, ValueError):
@@ -755,13 +1018,15 @@ def enhance_one(src, args):
     else:
         window = {"start": 0.0, "dur": fmt_dur, "limited": False}
     window["in"] = []
+    window["full_dur"] = fmt_dur
 
     suffix = "_preview" if args.preview else "_enhanced"
     out = Path(args.out).expanduser() if args.out else src.with_name(src.stem + suffix + ".mp4")
     if out.resolve() == src.resolve():
         raise Stop("The output file would replace the original. Choose another name with --out.")
     out.parent.mkdir(parents=True, exist_ok=True)
-    work = out.parent / f".{out.stem}.work"
+    work = (out.parent / f".{out.stem}.work").resolve()
+    work_existed = work.exists()        # an interrupted job: a dry run must leave it alone
     work.mkdir(exist_ok=True)
     LOG = work / "log.txt"
     log(f"==== enhance {VERSION} {time.ctime()} ====\n{src}\nargs: {vars(args)}")
@@ -775,7 +1040,9 @@ def enhance_one(src, args):
     st = src.stat()
     key = {"v": VERSION, "src": str(src.resolve()), "size": st.st_size, "mtime": int(st.st_mtime),
            "start": window["start"], "dur": window["dur"],
-           "opts": {k: getattr(args, k) for k in ("res", "scale", "fps", "model", "no_faces", "face_fidelity",
+           "opts": {k: getattr(args, k) for k in ("res", "scale", "fps", "model", "cleanup", "stabilize", "no_faces",
+                                                   "keep_audio", "no_audio",
+                                                   "face_fidelity",
                                                    "ai_mix", "grain", "denoise", "no_color", "sharpen",
                                                    "chunk_seconds", "crf")}}
     state_file = work / "state.json"
@@ -788,6 +1055,9 @@ def enhance_one(src, args):
     if state and state.get("key") == key:
         plan = state["plan"]
         say("  Picking up where the last run stopped.")
+    elif args.dry_run:
+        plan = build_plan(str(src), info, args, window)
+        state = {"key": key, "plan": plan, "done": []}
     else:
         for p in work.iterdir():
             if p.name != "log.txt":
@@ -805,11 +1075,22 @@ def enhance_one(src, args):
     say("  Plan:")
     for n in plan["notes"]:
         step(n)
-    step(f"noise level {a['noise']:.1f} → clean-up: {plan['denoise']}")
+    cl = plan.get("cleanup") or {}
+    bpp = a.get("bpp")
+    squeeze = f", {bpp:.3f} bits per pixel" if bpp else ""
+    if cl.get("strength"):
+        step(f"AI clean-up of compression and noise: {cl['level']} (noise {a['noise']:.1f}{squeeze})")
+    else:
+        step(f"noise level {a['noise']:.1f}{squeeze} → clean-up: {plan['denoise']}")
+    if plan.get("tone"):
+        t = plan["tone"]
+        step(f"dark video → brightness lifted (middle grey {t['mid_before']:.2f} → {t['mid_after']:.2f}),"
+             " one steady setting for the whole clip")
     if plan["color"]:
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
-        step(f"AI upscale {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({plan['ai_model']})")
+        kind = "video AI upscale, uses neighbouring frames" if plan["ai_model"] == "realbasicvsr" else "AI upscale"
+        step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({plan['ai_model']})")
     else:
         step(f"no upscale needed ({W}×{H})")
     step("face repair: " + (f"on (fidelity {args.face_fidelity})" if plan["faces"] else "off"))
@@ -829,8 +1110,9 @@ def enhance_one(src, args):
         step("sound: " + ", ".join(bits))
     if args.dry_run:
         say("\n  (--dry-run: nothing was processed)")
-        if not args.keep_temp:
+        if not args.keep_temp and not work_existed:
             shutil.rmtree(work, ignore_errors=True)
+            LOG = None
         return
 
     check_tools(plan)
@@ -842,11 +1124,18 @@ def enhance_one(src, args):
         cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src]
         if window["limited"]:
             cmd += ["-t", f"{window['dur']:.3f}"]
+        if plan.get("stab_detect"):
+            det = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src.resolve()]
+            if window["limited"]:
+                det += ["-t", f"{window['dur']:.3f}"]
+            run(det + ["-map", "0:v:0", "-vf", plan["stab_detect"], "-f", "null", "-"],
+                "Measuring camera shake", cwd=work)
         cmd += ["-map", "0:v:0", "-vf", plan["pre_filters"], "-c:v", "ffv1", "-level", "3", "-g", "1",
-                "-slices", "4", "-an", "-sn", "-dn", prep]
+                "-slices", "4", "-an", "-sn", "-dn", prep.resolve()]
+        cmd[cmd.index(src)] = src.resolve()
         est = a["size"][0] * a["size"][1] * 0.9 * float(base) * window["dur"]
         disk_check(out.parent, est)
-        run(cmd, "Cleaning up the picture")
+        run(cmd, "Cleaning up the picture", cwd=work)
         (work / "prep.done").write_text("ok")
     n_frames = frame_count(prep)
     if n_frames < 1:
@@ -858,6 +1147,8 @@ def enhance_one(src, args):
         state["n_frames"] = n_frames
         state_file.write_text(json.dumps(state, indent=1))
     chunks = state["chunks"]
+    if state.get("vsr_fallback"):      # keep one upscaler look across a resumed job
+        FALLBACK["vsr"] = True
 
     # Rough temporary space for one chunk
     per = max(c["end"] - c["start"] for c in chunks) + 1
@@ -871,7 +1162,7 @@ def enhance_one(src, args):
     say(f"\n  Step 2 of 4: AI work on {len(chunks)} part(s) of about {args.chunk_seconds} s each…")
     t_ai = time.time()
     done_before = len(state["done"])
-    face_stats = {"frames": 0, "frames_with_faces": 0, "faces": 0}
+    face_stats = {"frames": 0, "frames_with_faces": 0, "faces": 0, "skipped_small": 0}
     for ci, ch in enumerate(chunks):
         cfile = work / f"chunk_{ci:05d}.mp4"
         if ci in state["done"] and cfile.exists():
@@ -883,10 +1174,24 @@ def enhance_one(src, args):
         tmp.mkdir()
         n = ch["end"] - ch["start"]
         count = n + (1 if (plan["interp"] and ch["overlap"]) else 0)
-        extract(prep, ch["start"], count, base, a["matrix"], a["range"], tmp / "in")
+        head = tail = 0
+        if plan["ai_model"] == "realbasicvsr":       # give the video upscaler history across part edges
+            head = min(VSR_CONTEXT, ch["start"])
+            tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
+        extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in")
         cur = tmp / "in"
-        if plan["ai_model"]:
+        if (plan.get("cleanup") or {}).get("strength") or plan.get("tone"):
+            restore(cur, tmp / "clean", plan)
+            shutil.rmtree(cur, ignore_errors=True)
+            cur = tmp / "clean"
+        if plan["ai_model"] == "realbasicvsr":
+            upscale_video(cur, tmp / "up", head, tail)
+            trim_frames(cur, head, tail)
+            if FALLBACK["vsr"] and not state.get("vsr_fallback"):
+                state["vsr_fallback"] = True
+        elif plan["ai_model"]:
             upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"])
+        if plan["ai_model"]:
             shutil.rmtree(tmp / "up_src", ignore_errors=True)
             resize(tmp / "up", tmp / "sized", W, H, mix_src=cur, mix=args.ai_mix)
             shutil.rmtree(tmp / "up", ignore_errors=True)
@@ -897,9 +1202,8 @@ def enhance_one(src, args):
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "sized"
         if plan["faces"]:
-            fs = faces(cur, args, work)
-            for k in face_stats:
-                face_stats[k] += fs.get(k, 0)
+            fs = faces(cur, args, work, W / plan["src_size"][0])
+            state.setdefault("face_stats_by_part", {})[str(ci)] = fs
         if plan["interp"]:
             m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp)
             shutil.rmtree(cur, ignore_errors=True)
@@ -916,6 +1220,9 @@ def enhance_one(src, args):
         avg = (time.time() - t_ai) / max(finished, 1)
         left = (len(chunks) - len(state["done"])) * avg
         say(f"      done in {fmt_time(took)}" + (f" · about {fmt_time(left)} left" if left > 1 else ""))
+    for fs in (state.get("face_stats_by_part") or {}).values():
+        for k in face_stats:
+            face_stats[k] += fs.get(k, 0)
     state["face_stats"] = face_stats if face_stats["frames"] else state.get("face_stats")
     state_file.write_text(json.dumps(state, indent=1))
 
@@ -946,13 +1253,14 @@ def enhance_one(src, args):
         cmd += ["-map", "1:a:0", "-c:a", "copy"]
     cmd += ["-map_metadata", "2" if audio else "1", "-c:v", "copy", "-shortest", "-movflags", "+faststart",
             "-video_track_timescale", str(timescale(out_fps)),
-            "-metadata", "comment=Enhanced with enhance.sh (Real-ESRGAN, RIFE, CodeFormer, ffmpeg)", tmp_out]
+            "-metadata", "comment=Enhanced with enhance.sh (SCUNet, RealBasicVSR, Real-ESRGAN, RIFE, CodeFormer, ffmpeg)", tmp_out]
     run(cmd, "Putting the video and sound together")
     os.replace(tmp_out, out)
 
     summary = write_summary(src, out, info, plan, state, loud, window, time.time() - t0)
     if not args.keep_temp:
         shutil.rmtree(work, ignore_errors=True)
+        LOG = None
     say(summary)
     say(f"\n✅ Saved: {out}")
 
@@ -970,7 +1278,7 @@ def write_summary(src, out, info, plan, state, loud, window, took):
 
     rows = [
         ("Picture size", f"{vs.get('width')}×{vs.get('height')}", f"{ov.get('width')}×{ov.get('height')}"),
-        ("Frames per second", fmt_rate(frac(vs.get("avg_frame_rate"), "0")), fmt_rate(frac(ov.get("avg_frame_rate"), "0"))),
+        ("Frames per second", fmt_rate(frac(vs.get("avg_frame_rate"), "0")), fmt_rate(Fraction(plan["out_fps"]))),   # the container's average can be a little off
         ("Interlaced", "yes" if a["interlaced"] else "no", "no"),
         ("Video codec", vs.get("codec_name", "?"), f"{ov.get('codec_name')} (CRF {state['key']['opts']['crf']})"),
         ("Length", fmt_time(window["dur"]), fmt_time(float(o["format"].get("duration") or 0))),
@@ -989,14 +1297,24 @@ def write_summary(src, out, info, plan, state, loud, window, took):
         lines.append(f"  {k:22}{b:>17}{c:>19}")
     lines.append("  " + "-" * 58)
     done = []
-    if plan["ai_model"]:
-        done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else f"AI upscale ({plan['ai_model']})")
+    cl = plan.get("cleanup") or {}
+    if cl.get("strength"):
+        done.append(f"AI compression and noise clean-up ({cl['level']})")
+    if plan["ai_model"] == "realbasicvsr" and not FALLBACK["vsr"]:
+        done.append("video AI upscale (RealBasicVSR)")
+    elif plan["ai_model"]:
+        done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else
+                    f"AI upscale ({'realesrgan-x4plus' if plan['ai_model'] == 'realbasicvsr' else plan['ai_model']})")
     if plan["faces"]:
-        done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames")
+        done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames"
+                    + (f" ({fstats['skipped_small']} too small to repair safely, left as they were)"
+                       if fstats.get("skipped_small") else ""))
     if plan["interp"]:
         done.append("AI in-between frames")
     if plan["denoise"] != "off":
         done.append(f"{plan['denoise']} noise clean-up")
+    if plan.get("tone"):
+        done.append("night brightness lift" if plan["tone"]["mid_before"] < 0.18 else "brightness lift")
     done += plan["color"]
     if plan["audio"] and plan["audio"]["clean"]:
         if plan["audio"]["hum"]:
@@ -1018,9 +1336,20 @@ def check_tools(plan):
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             raise Stop(f"{tool} is not installed. Run install.sh first.")
+    import importlib.util
+    torch_ok = importlib.util.find_spec("torch") is not None
+    if (plan.get("cleanup") or {}).get("strength") or plan.get("tone"):
+        need_file(RESTORE_SCRIPT)
+        if (plan.get("cleanup") or {}).get("strength"):
+            need_file(SCUNET_WEIGHTS, "Run install.sh again, or use --cleanup off.")
+        if not torch_ok or importlib.util.find_spec("einops") is None:
+            raise Stop("A Python package for the AI clean-up is missing. Run install.sh again.")
+    if plan["ai_model"] == "realbasicvsr":
+        need_file(VSR_SCRIPT)
+        need_file(VSR_WEIGHTS, "Run install.sh again, or use --model real.")
     if plan["ai_model"]:
         need_file(ESR_BIN)
-        need_file(ESR_MODELS / f"{plan['ai_model']}.param")
+        need_file(ESR_MODELS / f"{'realesrgan-x4plus' if plan['ai_model'] == 'realbasicvsr' else plan['ai_model']}.param")
     if plan["interp"]:
         need_file(RIFE_BIN)
         need_file(RIFE_MODEL / "flownet.param")
@@ -1028,8 +1357,7 @@ def check_tools(plan):
         need_file(FACE_SCRIPT)
         need_file(CODEFORMER / "weights" / "CodeFormer" / "codeformer.pth",
                   "Run install.sh again, or use --no-faces.")
-        import importlib.util
-        if importlib.util.find_spec("torch") is None:
+        if not torch_ok:
             raise Stop("PyTorch (needed for face repair) is missing. Run install.sh again, or use --no-faces.")
 
 
@@ -1052,16 +1380,23 @@ def parse_args(argv):
     p.add_argument("--scale", type=float, choices=[2, 3, 4], help="make it exactly 2, 3 or 4 times bigger instead")
     p.add_argument("--fps", choices=["auto", "keep", "24", "25", "30", "50", "60"], default="auto",
                    help="frame rate: auto (default), keep, or a number. Higher than the source adds AI in-between frames")
-    p.add_argument("--model", choices=["real", "fast", "anime"], default="real",
-                   help="upscaler: real (best for camera footage, default), fast, or anime (cartoons)")
+    p.add_argument("--model", choices=["auto", "video", "real", "fast", "anime"], default="auto",
+                   help="upscaler: auto (default, same as real), real (photo upscaler on the graphics chip), "
+                        "video (RealBasicVSR, uses neighbouring frames; much slower, try it on a preview first), "
+                        "fast (fastest, smoother 'painted' look), or anime (cartoons)")
+    p.add_argument("--cleanup", choices=["auto", "off", "light", "full"], default="auto",
+                   help="AI removal of compression speckles, blocks and noise before upscaling (default auto)")
     p.add_argument("--ai-mix", type=float, default=1.0,
                    help="1.0 = all AI detail (default). Lower, like 0.75, keeps more of the original look")
     p.add_argument("--no-faces", action="store_true", help="turn face repair off")
-    p.add_argument("--face-fidelity", type=float, default=0.7,
-                   help="0 to 1. Higher keeps faces closer to the original (default 0.7). Lower = stronger repair")
+    p.add_argument("--face-fidelity", type=float, default=0.8,
+                   help="0 to 1. Higher keeps faces closer to the original (default 0.8). Lower = stronger repair")
     p.add_argument("--denoise", choices=["auto", "off", "light", "medium", "strong"], default="auto",
                    help="noise clean-up (default auto)")
-    p.add_argument("--no-color", action="store_true", help="don't change brightness, contrast or colour")
+    p.add_argument("--no-color", action="store_true",
+                   help="don't change brightness, contrast or colour (also turns off the night brightness lift)")
+    p.add_argument("--stabilize", action="store_true",
+                   help="steady a shaky hand-held camera (not needed for fixed cameras)")
     p.add_argument("--sharpen", type=float, default=0.3, help="0 to 1, default 0.3")
     p.add_argument("--grain", type=float, default=0, help="add light film grain, 0 to 10 (default 0)")
     p.add_argument("--keep-audio", action="store_true", help="don't clean the sound")

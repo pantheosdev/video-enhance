@@ -4,8 +4,13 @@
 Called by enhance.py. Works on the PNG frames in a folder, in place.
 Frames with no usable face are left untouched.
 
+Faces are followed from frame to frame. A face is repaired only once it has been
+found in a few frames in a row, the repair fades in and out instead of switching
+on and off, it gets lighter for smaller faces, and each face is steadied against
+its own repair in the frame before, so repaired faces don't flicker.
+
 Usage:
-  python face_repair.py FRAME_DIR --codeformer-dir DIR [--fidelity 0.7]
+  python face_repair.py FRAME_DIR --codeformer-dir DIR [--fidelity 0.8]
 """
 import argparse
 import glob
@@ -52,12 +57,26 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("frames")
     ap.add_argument("--codeformer-dir", required=True)
-    ap.add_argument("--fidelity", type=float, default=0.7,
-                    help="0 = strongest repair, 1 = closest to the original face (default 0.7)")
-    ap.add_argument("--blend", type=float, default=0.85,
-                    help="how much of the repaired face to use (0-1, default 0.85)")
+    ap.add_argument("--fidelity", type=float, default=0.8,
+                    help="0 = strongest repair, 1 = closest to the original face (default 0.8)")
+    ap.add_argument("--blend", type=float, default=0.7,
+                    help="how much of the repaired face to use (0-1, default 0.7)")
     ap.add_argument("--min-eye-px", type=float, default=14,
                     help="skip faces whose eyes are closer than this many pixels (too small to repair well)")
+    ap.add_argument("--src-scale", type=float, default=1.0,
+                    help="how many times bigger these frames are than the original video")
+    ap.add_argument("--min-src-eye-px", type=float, default=12,
+                    help="no repair for faces whose eyes were closer than this in the ORIGINAL video: there is "
+                         "too little real detail, so repair would invent a face")
+    ap.add_argument("--full-src-eye-px", type=float, default=32,
+                    help="faces this size or bigger in the original get the full repair; smaller ones get "
+                         "a lighter, more faithful repair that fades out smoothly with size")
+    ap.add_argument("--min-track", type=int, default=3,
+                    help="a face must be found in this many frames in a row before it is repaired "
+                         "(stops one-frame false detections, and lets repair fade in and out)")
+    ap.add_argument("--state", help="file that carries face tracks from one batch of frames to the next")
+    ap.add_argument("--min-score", type=float, default=0.93,
+                    help="how sure the detector must be that it's a face (0-1)")
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--stats", help="write a small JSON report here")
     args = ap.parse_args()
@@ -91,7 +110,7 @@ def main():
 
     net = ARCH_REGISTRY.get("CodeFormer")(dim_embd=512, codebook_size=1024, n_head=8, n_layers=9,
                                          connect_list=["32", "64", "128", "256"]).to(device)
-    ckpt = torch.load(weights, map_location="cpu")
+    ckpt = torch.load(weights, map_location="cpu", weights_only=True)
     net.load_state_dict(ckpt["params_ema"])
     net.eval()
 
@@ -101,94 +120,195 @@ def main():
 
     w = min(max(args.fidelity, 0.0), 1.0)
     blend = min(max(args.blend, 0.0), 1.0)
-    prev_landmarks = []          # landmarks from the previous frame, to steady small jitter
-    with_faces = 0
-    faces_total = 0
-    start = time.time()
+    src_scale = max(args.src_scale, 1e-3)
+    ramp_n = max(args.min_track, 1)
 
     if device.type == "cpu":
         print("      faces: using the processor, which is slow (often a minute or more per frame"
               " with several faces). Add --no-faces to skip face repair.", flush=True)
 
-    def progress(i):
-        if i % 5 == 0 or i == len(frames):
-            took = max(time.time() - start, 1e-6)
-            speed = f"{i / took:.1f} frames/s" if i / took >= 0.5 else f"{took / i:.0f} s per frame"
-            print(f"\r      faces: frame {i}/{len(frames)} ({speed})   ", end="", flush=True)
+    # ---- carried over from the previous batch of frames
+    carried = []
+    if args.state and os.path.isfile(args.state):
+        try:
+            st = np.load(args.state, allow_pickle=False)
+            for k in range(int(st["n"])):
+                carried.append({"lm": st[f"lm{k}"], "len": int(st[f"len{k}"]),
+                                "in": st[f"in{k}"], "out": st[f"out{k}"]})
+        except Exception:
+            carried = []
 
+    def size_of(img):
+        h0, w0 = img.shape[:2]
+        return (512.0 / min(h0, w0)) if min(h0, w0) < 512 else 1.0
+
+    def prepare(img, scale):
+        helper.clean_all()
+        helper.is_gray = is_gray(img, threshold=10)
+        helper.input_img = img if scale == 1.0 else cv2.resize(img, (0, 0), fx=scale, fy=scale,
+                                                                 interpolation=cv2.INTER_LINEAR)
+
+    # ---- pass 1: find faces in every frame
+    dets = []
     for i, path in enumerate(frames, 1):
         img = cv2.imread(path, cv2.IMREAD_COLOR)
         if img is None:
             fail(f"Could not read frame {path}")
-        h0, w0 = img.shape[:2]
-        helper.clean_all()
-        # Same as helper.read_image(), without its console messages
-        helper.input_img = img
-        helper.is_gray = is_gray(img, threshold=10)
-        scale = 1.0
-        if min(h0, w0) < 512:          # the helper works on at least 512 px
-            scale = 512.0 / min(h0, w0)
-            helper.input_img = cv2.resize(img, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
-        n = helper.get_face_landmarks_5(only_center_face=False, resize=640,
-                                        eye_dist_threshold=args.min_eye_px * scale)
-        if n == 0:
-            prev_landmarks = []
-            progress(i)
-            continue
+        scale = size_of(img)
+        prepare(img, scale)
+        helper.get_face_landmarks_5(only_center_face=False, resize=640, eye_dist_threshold=args.min_eye_px * scale)
+        dets.append([(np.asarray(lm, np.float32), float(d[4]), scale)
+                     for lm, d in zip(helper.all_landmarks_5, helper.det_faces) if float(d[4]) >= args.min_score])
+        if i % 10 == 0 or i == len(frames):
+            print(f"\r      faces: looking for faces {i}/{len(frames)}   ", end="", flush=True)
 
-        # Steady the face position between frames. Detector landmarks wobble by a
-        # pixel or two, which makes repaired faces shimmer. Small moves are damped;
-        # real movement passes through unchanged.
-        steadied = []
-        for lm in helper.all_landmarks_5:
-            eye = np.linalg.norm(lm[0] - lm[1]) + 1e-6
+    # ---- follow each face through the frames
+    def eye(lm):
+        return float(np.linalg.norm(lm[0] - lm[1])) + 1e-6
+
+    tracks = []          # each: {"frames": {i: lm}, "start_len": n, "carry": dict or None}
+    open_tracks = []
+    for c in carried:
+        t = {"frames": {}, "start_len": c["len"], "carry": c, "last": c["lm"], "last_i": -1}
+        tracks.append(t)
+        open_tracks.append(t)
+    for i, found in enumerate(dets):
+        used = set()
+        for t in list(open_tracks):
+            if i - t["last_i"] > 3:                # lost for more than 2 frames
+                open_tracks.remove(t)
+                continue
             best = None
-            for p in prev_landmarks:
-                d = np.abs(lm - p).mean()
-                if d < 0.25 * eye and (best is None or d < best[0]):
-                    best = (d, p)
+            for j, (lm, sc, _) in enumerate(found):
+                if j in used:
+                    continue
+                d = float(np.abs(lm - t["last"]).mean())
+                if d < 0.6 * eye(lm) and (best is None or d < best[0]):
+                    best = (d, j)
             if best is not None:
-                d, p = best
-                still = 0.04 * eye           # moves smaller than this count as jitter
-                a = float(np.clip(d / still, 0.35, 1.0))
-                lm = p + (lm - p) * a
-            steadied.append(lm)
-        helper.all_landmarks_5 = steadied
-        prev_landmarks = [lm.copy() for lm in steadied]
+                used.add(best[1])
+                t["frames"][i] = found[best[1]][0]
+                t["last"], t["last_i"] = found[best[1]][0], i
+        for j, (lm, sc, _) in enumerate(found):
+            if j not in used:
+                t = {"frames": {i: lm}, "start_len": 0, "carry": None, "last": lm, "last_i": i}
+                tracks.append(t)
+                open_tracks.append(t)
 
-        helper.align_warp_face()
-        for face in helper.cropped_faces:
-            t = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
-            normalize(t, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
-            t = t.unsqueeze(0).to(device)
-            try:
-                with torch.no_grad():
-                    out = net(t, w=w, adain=True)[0]
-                out = out.squeeze(0).float().clamp_(-1, 1).cpu().numpy()
-                out = ((out.transpose(1, 2, 0) + 1.0) * 127.5).round().astype(np.uint8)
-                restored = cv2.cvtColor(out, cv2.COLOR_RGB2BGR)
-                if blend < 1.0:
-                    restored = cv2.addWeighted(restored, blend, face, 1.0 - blend, 0)
-            except Exception as e:  # keep going; leave this face as it was
-                print(f"\n[face repair] skipped one face on {os.path.basename(path)}: {e}", file=sys.stderr)
+    n_fr = len(frames)
+    plan = [[] for _ in range(n_fr)]    # per frame: (track index, landmarks, repair weight, fidelity)
+    skipped_small = 0
+    for ti, t in enumerate(tracks):
+        idx = sorted(t["frames"])
+        if not idx:
+            continue
+        first, last = idx[0], idx[-1]
+        # fill short gaps, then smooth the landmarks (a 3-frame average keeps steady movement exact)
+        lms = {}
+        for a_, b_ in zip(idx, idx[1:] + [None]):
+            lms[a_] = t["frames"][a_]
+            if b_ is not None and b_ - a_ > 1:
+                for g in range(a_ + 1, b_):
+                    f = (g - a_) / (b_ - a_)
+                    lms[g] = t["frames"][a_] * (1 - f) + t["frames"][b_] * f
+        sm = {}
+        for k in lms:
+            nb = [lms[x] for x in (k - 1, k, k + 1) if x in lms]
+            sm[k] = sum(nb) / len(nb)
+        total = t["start_len"] + (last - first + 1)
+        if total < ramp_n:
+            continue
+        scale = dets[first][0][2] if dets[first] else 1.0
+        size = float(np.median([eye(lm) for lm in t["frames"].values()])) / scale / src_scale
+        sz = (size - args.min_src_eye_px) / max(args.full_src_eye_px - args.min_src_eye_px, 1e-3)
+        sz = float(np.clip(sz, 0.0, 1.0))
+        if sz <= 0:
+            skipped_small += 1
+            continue
+        fid = w + (max(w, 0.92) - w) * (1.0 - sz)          # smaller faces: closer to the original
+        reaches_end = last >= n_fr - 1
+        for k in sorted(sm):
+            up = (t["start_len"] + k - first + 1) / ramp_n
+            down = 1.0 if reaches_end else (last - k + 1) / ramp_n
+            r = float(np.clip(min(up, down), 0.0, 1.0))
+            if r > 0:
+                plan[k].append((ti, sm[k], blend * sz * r, fid))
+
+    # ---- pass 2: repair
+    prev = {ti: (t["carry"]["in"], t["carry"]["out"]) for ti, t in enumerate(tracks) if t["carry"] is not None}
+    with_faces = faces_total = 0
+    start2 = time.time()
+    for i, path in enumerate(frames):
+        todo = plan[i]
+        if todo:
+            img = cv2.imread(path, cv2.IMREAD_COLOR)
+            h0, w0 = img.shape[:2]
+            scale = size_of(img)
+            prepare(img, scale)
+            helper.all_landmarks_5 = [lm for _, lm, _, _ in todo]
+            helper.det_faces = [None] * len(todo)
+            helper.align_warp_face()
+            for (ti, _, fb, fid), face in zip(todo, helper.cropped_faces):
                 restored = face
-            helper.add_restored_face(restored, face)
+                try:
+                    tt = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
+                    normalize(tt, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+                    with torch.no_grad():
+                        out = net(tt.unsqueeze(0).to(device), w=fid, adain=True)[0]
+                    out = out.squeeze(0).float().clamp_(-1, 1).cpu().numpy()
+                    out = cv2.cvtColor(((out.transpose(1, 2, 0) + 1.0) * 127.5).round().astype(np.uint8),
+                                       cv2.COLOR_RGB2BGR)
+                    # Steady against this face's repair in the frame before. The faces are
+                    # lined up the same way, so this works for moving people too; the more
+                    # the face itself changed (turning, talking), the less is mixed in.
+                    if ti in prev:
+                        p_in, p_out = prev[ti]
+                        if p_in.shape == face.shape:
+                            mad = float(np.abs(face.astype(np.int16) - p_in.astype(np.int16)).mean())
+                            wp = 0.45 * float(np.clip(1.0 - mad / 14.0, 0.0, 1.0))
+                            if wp > 0.02:
+                                out = cv2.addWeighted(out, 1.0 - wp, p_out, wp, 0)
+                    prev[ti] = (face.copy(), out.copy())
+                    restored = cv2.addWeighted(out, fb, face, 1.0 - fb, 0) if fb < 1.0 else out
+                except Exception as e:  # keep going; leave this face as it was
+                    print(f"\n[face repair] skipped one face on {os.path.basename(path)}: {e}", file=sys.stderr)
+                helper.add_restored_face(restored, face)
+            helper.get_inverse_affine(None)
+            result = helper.paste_faces_to_input_image()
+            if result.shape[:2] != (h0, w0):
+                result = cv2.resize(result, (w0, h0), interpolation=cv2.INTER_AREA)
+            cv2.imwrite(path, result, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            with_faces += 1
+            faces_total += len(todo)
+        done = i + 1
+        if done % 5 == 0 or done == n_fr:
+            took = max(time.time() - start2, 1e-6)
+            speed = f"{done / took:.1f} frames/s" if done / took >= 0.5 else f"{took / done:.0f} s per frame"
+            print(f"\r      faces: frame {done}/{n_fr} ({speed})   ", end="", flush=True)
+    print(f"\r      faces: repaired {faces_total} faces in {with_faces} of {n_fr} frames      ")
 
-        helper.get_inverse_affine(None)
-        result = helper.paste_faces_to_input_image()
-        if result.shape[:2] != (h0, w0):
-            result = cv2.resize(result, (w0, h0), interpolation=cv2.INTER_AREA)
-        cv2.imwrite(path, result, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-        with_faces += 1
-        faces_total += len(helper.cropped_faces)
-
-        progress(i)
-    print(f"\r      faces: repaired {faces_total} faces in {with_faces} of {len(frames)} frames      ")
+    # ---- hand open tracks to the next batch
+    if args.state:
+        keep = {}
+        for ti, t in enumerate(tracks):
+            if (n_fr - 1) in t["frames"] or (t["frames"] and max(t["frames"]) >= n_fr - 2):
+                lm = t["frames"][max(t["frames"])]
+                if ti in prev:
+                    keep[len(keep)] = (lm, t["start_len"] + n_fr - min(t["frames"]), prev[ti][0], prev[ti][1])
+                else:
+                    keep[len(keep)] = (lm, t["start_len"] + n_fr - min(t["frames"]),
+                                       np.zeros((512, 512, 3), np.uint8), np.zeros((512, 512, 3), np.uint8))
+        arrs = {"n": np.array(len(keep))}
+        for k, (lm, ln, pi, po) in keep.items():
+            arrs.update({f"lm{k}": lm, f"len{k}": np.array(ln), f"in{k}": pi, f"out{k}": po})
+        tmp = args.state + ".part.npz"
+        np.savez(tmp, **arrs)
+        os.replace(tmp, args.state)
 
     if args.stats:
         with open(args.stats, "w") as f:
             json.dump({"frames": len(frames), "frames_with_faces": with_faces, "faces": faces_total,
-                       "device": str(device)}, f)
+                       "skipped_small": skipped_small, "device": str(device)}, f)
 
 
 if __name__ == "__main__":
