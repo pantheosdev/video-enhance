@@ -1,0 +1,29 @@
+name: Compare AI models (Mac)
+on:
+  push:
+    branches: [eval-models]
+  workflow_dispatch:
+jobs:
+  compare:
+    runs-on: macos-15
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the script
+        run: bash video-enhance/install.sh < /dev/null
+      - name: Get the extra models
+        run: |
+          V=~/video-enhance/venv/bin/python
+          $V -m pip install -q einops
+          mkdir -p "$RUNNER_TEMP/w" && cd "$RUNNER_TEMP/w"
+          curl -fsSL -o scunet_color_real_psnr.pth https://github.com/cszn/KAIR/releases/download/v1.0/scunet_color_real_psnr.pth
+          curl -fsSL -o RealBasicVSR_x4.pth https://download.openmmlab.com/mmediting/restorers/real_basicvsr/realbasicvsr_c64b20_1x30x8_lr5e-5_150k_reds_20211104-52f77c2c.pth
+          shasum -a 256 *.pth; ls -l
+          $V -c "import sys;sys.path.insert(0,'$GITHUB_WORKSPACE/eval');from vsr_arch import load_realbasicvsr;load_realbasicvsr('RealBasicVSR_x4.pth');print('RealBasicVSR weights load: OK')"
+      - name: Make camera-like test clips
+        run: |
+          mkdir -p "$RUNNER_TEMP/ev/clean_a" && cd "$RUNNER_TEMP/ev"
+          bash "$GITHUB_WORKSPACE/eval/mk.sh" ~/video-enhance/tools/CodeFormer/inputs/whole_imgs/02.png a
+          ls -l
+      - name: Compare
+        run: ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/eval/compare.py" "$RUNNER_TEMP/w" "$RUNNER_TEMP/ev"
