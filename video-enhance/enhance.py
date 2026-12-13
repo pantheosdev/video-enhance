@@ -34,7 +34,7 @@ SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
-FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": False, "vsr": False,
+FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
             "restore_cpu": False}
 
 STANDARD_RATES = [Fraction(x) for x in ("12", "15", "24000/1001", "24", "25", "30000/1001", "30",
@@ -1029,6 +1029,21 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
     raise Stop(f"Face repair failed. Details are in {LOG}.\nYou can run again without --faces to skip it.")
 
 
+def png_size(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+RIFE_STEP = 64  # RIFE makes striped garbage when the width isn't a multiple of 32
+
+
+def frames_filter(src, dst, vf, what):
+    dst.mkdir(parents=True, exist_ok=True)
+    run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-start_number", "1", "-i", src / "%08d.png",
+         "-vf", vf + ",format=rgb24", "-compression_level", "1", "-start_number", "1", dst / "%08d.png"], what)
+
+
 def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir):
     """Make extra in-between frames with RIFE, never across a scene change."""
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1064,7 +1079,20 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir):
             except OSError:
                 shutil.copyfile(f, segin / f"{i:08d}.png")
         Mr = max(M, int(round(len(seg_files) * ratio)))
-        cmd = [RIFE_BIN, "-i", segin, "-o", segout, "-m", RIFE_MODEL, "-n", Mr, "-f", "%08d.png"]
+        # Give RIFE a frame whose sides are multiples of 64 (edges stretched to fill),
+        # then cut its frames back to the real size
+        W, H = png_size(seg_files[0])
+        PW, PH = -(-W // RIFE_STEP) * RIFE_STEP, -(-H // RIFE_STEP) * RIFE_STEP
+        padded = (PW, PH) != (W, H)
+        rife_in = segin
+        if padded:
+            rife_in = workdir / "seg_pad"
+            shutil.rmtree(rife_in, ignore_errors=True)
+            fill = f"pad={PW}:{PH}:0:0"
+            if PW > W or PH > H:
+                fill += f",fillborders=right={PW - W}:bottom={PH - H}:mode=smear"
+            frames_filter(segin, rife_in, fill, "Preparing frames for in-between frames")
+        cmd = [RIFE_BIN, "-i", rife_in, "-o", segout, "-m", RIFE_MODEL, "-n", Mr, "-f", "%08d.png"]
         out = run(cmd + (["-g", "-1"] if FALLBACK["rife"] else []), "Making in-between frames (RIFE)", check=False)
         got = sorted(segout.glob("*.png"))
         if len(got) < min(M, Mr) and not FALLBACK["rife"] and gpu_problem(out):
@@ -1077,14 +1105,19 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir):
         if len(got) < min(M, Mr):
             raise Stop("Making in-between frames stopped early.\n--- last lines ---\n"
                        + "\n".join(out.strip().splitlines()[-8:]))
+        if padded:
+            cut = workdir / "seg_cut"
+            shutil.rmtree(cut, ignore_errors=True)
+            frames_filter(segout, cut, f"crop={W}:{H}:0:0", "Trimming in-between frames")
+            got = sorted(cut.glob("*.png"))
         for i in range(M):
             k += 1
             if i < len(got):
                 os.replace(got[i], outdir / f"{k:08d}.png")
             else:  # rounding left us one short: repeat the last frame
                 shutil.copyfile(outdir / f"{k - 1:08d}.png", outdir / f"{k:08d}.png")
-        shutil.rmtree(segin, ignore_errors=True)
-        shutil.rmtree(segout, ignore_errors=True)
+        for d in (segin, segout, workdir / "seg_pad", workdir / "seg_cut"):
+            shutil.rmtree(d, ignore_errors=True)
     return k
 
 

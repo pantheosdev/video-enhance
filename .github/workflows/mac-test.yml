@@ -43,6 +43,16 @@ jobs:
           time enhance-video --model lanczos --cleanup off --fps keep quiet.mp4
           ffmpeg -hide_banner -nostats -i quiet_enhanced.mp4 -af loudnorm=print_format=summary -f null - 2>&1 | grep "Input Integrated"
           cp quiet.mp4 ./-dash.mp4 && enhance-video --dry-run -dash.mp4 | grep "•"
+      - name: Smooth motion (15 to 30 fps) at an odd frame width, graphics chip and processor
+        run: |
+          mkdir -p "$RUNNER_TEMP/mo" && cd "$RUNNER_TEMP/mo"
+          ffmpeg -v error -y -f lavfi -i "testsrc2=s=910x478:r=15:d=3" -c:v libx264 -pix_fmt yuv420p moving.mp4
+          time enhance-video --model lanczos --cleanup off --scale 2 moving.mp4
+          grep -i "in-between" moving_enhanced.summary.txt
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/motion.py" moving_enhanced.mp4
+          cp moving.mp4 moving_cpu.mp4
+          time ENHANCE_RIFE_CPU=1 enhance-video --model lanczos --cleanup off --scale 2 moving_cpu.mp4
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/motion.py" moving_cpu_enhanced.mp4
       - name: Video upscaler (--model video) on a tiny clip (this runner has no usable graphics chip for it)
         continue-on-error: true
         run: |
