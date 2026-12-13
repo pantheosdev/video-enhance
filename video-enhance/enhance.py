@@ -324,6 +324,14 @@ def analyse_video(src, info, vs, window, args):
         st = np.stack(yuvs).astype(np.float32)
         Y, U, V = st[:, 0], st[:, 1], st[:, 2]
         a["y_lo"], a["y_hi"] = float(np.percentile(Y, 0.5)), float(np.percentile(Y, 99.5))
+        if grays:
+            # Black and white points from the full-size frames: on small copies, dark and
+            # bright details are averaged away, so a well-exposed picture looked washed out
+            # and got stretched, crushing its real shadows. (ffmpeg's grey frames are
+            # full range, so they're turned back into TV levels here.)
+            G = np.stack([g[::2, ::2] for g in grays])
+            lo, hi = np.percentile(G, [0.2, 99.8])
+            a["y_lo"], a["y_hi"] = 16 + float(lo) * 219 / 255, 16 + float(hi) * 219 / 255
         a["y_mean"] = float(Y.mean())
         # Colour cast: look at the most neutral-looking midtone pixels (walls, clothes, sky
         # haze). In a clean picture they sit near grey; a cast shifts all of them.
@@ -338,7 +346,9 @@ def analyse_video(src, info, vs, window, args):
         else:
             a["u_off"] = a["v_off"] = 0.0
             a["calm_mag"] = 99.0
-        a["chroma"] = float(np.sqrt((U - 128) ** 2 + (V - 128) ** 2).mean())
+        C = np.sqrt((U - 128) ** 2 + (V - 128) ** 2)
+        a["chroma"] = float(C.mean())
+        a["chroma_hi"] = float(np.percentile(C, 99))   # the most colourful things in the scene
     else:
         a.update(y_lo=16, y_hi=235, y_mean=120, u_off=0, v_off=0, chroma=20)
 
@@ -743,8 +753,10 @@ def build_plan(src, info, args, window):
             color_desc.append("colour cast")
         if exprs:
             colfx.append("lutyuv=" + ":".join(f"{k}='{v}'" for k, v in exprs.items()))
-        if not tone and 3 < a["chroma"] < 9:
-            # gentle: only clearly washed-out colour gets a small boost
+        if not tone and 3 < a["chroma"] < 9 and a.get("chroma_hi", 0) < 20:
+            # gentle: only clearly washed-out colour gets a small boost. A scene of white
+            # walls with one bright shirt is low on colour on average but isn't faded, so the
+            # most colourful things must be weak too
             colfx.append(f"eq=saturation={1.12 if a['chroma'] < 6 else 1.06}")
             color_desc.append("faded colours")
     plan["color"] = color_desc

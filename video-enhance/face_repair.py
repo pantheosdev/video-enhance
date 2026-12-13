@@ -183,10 +183,16 @@ def main():
             fail(f"Could not read frame {path}")
         scale = size_of(img)
         prepare(img, scale)
-        helper.get_face_landmarks_5(only_center_face=False, resize=max(args.detect_short, 64),
+        det_short = max(args.detect_short, 64)
+        helper.get_face_landmarks_5(only_center_face=False, resize=det_short,
                                     eye_dist_threshold=args.min_eye_px * scale)
-        dets.append([(np.asarray(lm, np.float32), float(d[4]), scale)
-                     for lm, d in zip(helper.all_landmarks_5, helper.det_faces) if float(d[4]) >= args.min_score])
+        # facelib divides the whole detection row by its resize factor, the confidence
+        # score included, so undo that for the score: otherwise faces in frames smaller than
+        # the detection size were thrown away, and weak guesses in large frames passed
+        to_score = det_short / min(helper.input_img.shape[:2])
+        dets.append([(np.asarray(lm, np.float32), float(d[4]) * to_score, scale)
+                     for lm, d in zip(helper.all_landmarks_5, helper.det_faces)
+                     if float(d[4]) * to_score >= args.min_score])
         if i % 10 == 0 or i == len(frames):
             print(f"\r      faces: looking for faces {i}/{len(frames)}   ", end="", flush=True)
 
