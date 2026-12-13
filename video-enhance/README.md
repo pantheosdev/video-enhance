@@ -7,8 +7,9 @@ What it does, automatically:
 - **AI clean-up (SCUNet):** removes blocky compression, speckles and noise before anything is made bigger. This matters most for security and doorbell camera footage, which is squeezed very hard.
 - **Night brightness lift:** dark clips get one steady, natural brightness setting for the whole clip. It keeps blacks dark, eases bright spots instead of blowing them out, tones colours down as it brightens, and uses the same setting for every frame so the brightness doesn't pump.
 - **AI upscaling (Real-ESRGAN):** makes small video bigger and sharper on the Mac's graphics chip. A second, video-based upscaler (RealBasicVSR, `--model video`) uses several neighbouring frames together; it is much slower, so try it on a preview first.
-- **AI face repair (CodeFormer):** makes faces clearer. It is set to stay close to the real face. It skips faces too small to repair honestly, gives small faces a lighter touch, and follows each face from frame to frame so the repair fades in and out instead of flickering.
-- **Smoother motion:** adds AI in-between frames to jerky low-frame-rate video, with RIFE (7.5 fps camera video becomes 30 fps). These frames are made up by the AI. If the video may be needed as evidence, keep the original too, or use `--fps keep`.
+- **AI face repair (CodeFormer):** makes faces a little crisper without changing who they are. The face's shapes (eyes, brows, mouth, outline) always come from your video; the AI only adds fine detail, and only where it agrees with your video. On blurry faces it therefore changes very little, on purpose. It skips faces too small to repair, and follows each face from frame to frame so nothing flickers.
+- **Smoother motion:** adds AI in-between frames to jerky low-frame-rate video, with RIFE (7.5 fps camera video becomes 30 fps). These frames are made up by the AI.
+- **If a video may be needed as evidence** (police, insurance, court), always keep the original, and make the copy with `--fps keep --no-faces --cleanup light`, so nothing is made up.
 - **Other fixes:** interlacing lines, stretched pictures, faded or tinted colours, and optional shake removal (`--stabilize`).
 - **Better sound:** removes hum and hiss and sets a steady volume.
 
@@ -81,7 +82,7 @@ To see every option: `enhance-video --help`
 | `Not enough free disk space` | Free up space. Or add `--chunk-seconds 4` to use less temporary space. |
 | It says "switching to the backup upscaler" | It still works, just slower. The main upscaler couldn't reach the graphics chip. Restart the Mac and try again. |
 | Face repair fails, or says it is "using the processor" and is very slow | Add `--no-faces`, or run `install.sh` again. |
-| Faces look fake or "too perfect" | Use `--face-fidelity 0.95`, or `--no-faces`. |
+| Faces look different from the real person | Use `--no-faces`, and tell Claude which video, so it can be fixed. |
 | Night video looks too bright or too dark | Add `--no-color` to keep the original brightness. |
 | It's too slow | Use `--model fast` and `--res 720`. |
 | The picture looks plastic or painted | Use `--ai-mix 0.75`, or add `--grain 3`. |
@@ -91,7 +92,7 @@ To see every option: `enhance-video --help`
 ## Good to know
 
 - The video goes out as MP4 (H.264), so it plays on any phone, Mac, PC or TV.
-- Temporary files go in a hidden folder next to the output and are deleted at the end.
+- Temporary files go in a hidden folder next to the output (its name starts with a dot). They are deleted when the video finishes. If a run stops early, they stay so the next run can pick up where it stopped; delete that folder if you give up on the video.
 - Everything is installed in the folder `video-enhance` in your home folder.
 - **Licences:** SCUNet (Apache-2.0), RealBasicVSR (Apache-2.0), Real-ESRGAN (BSD-3) and RIFE (MIT) are free to use. CodeFormer's licence (S-Lab 1.0) allows **non-commercial use only**. Family and personal videos are fine. If you'll sell or use the results for business, add `--no-faces`.
 

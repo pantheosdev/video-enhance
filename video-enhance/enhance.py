@@ -389,6 +389,8 @@ def tone_plan(a, cleaned=False):
     mid_after = top * curve(min(m, 1.0), k)
     if k < 0.3 and white > 0.97 and black < 0.01 and abs(mid_after - mid) < 0.02:
         return None
+    if mid >= 0.22 and mid_after - mid < 0.04:
+        return None                          # only a little dim: not worth changing the look
     gain = mid_after / max(mid, 1e-3)        # how much the middle tones were lifted overall
     sat = 1.0          # colour is lifted less than brightness in restore.py itself
     return {"black": round(black, 4), "white": round(white, 4), "k": round(k, 3), "top": round(top, 3),
@@ -413,9 +415,13 @@ def cleanup_plan(a, args, w, h):
     dark = a["l_mid"] < 0.30
     starved = ebpp is not None and ebpp < 0.06       # cheap security cameras live here
     low = ebpp is not None and ebpp < (0.30 if small else 0.15)
-    if (starved or a["block"] >= 2.2 or a["noise"] >= 3.5 or (dark and ebpp is not None and ebpp < 0.12)
-            or (small and ebpp is not None and ebpp < 0.10)):
+    damage = a["block"] >= 1.6 or a["noise"] >= 1.2       # damage you can measure in the picture
+    # A low bit rate alone isn't damage: a still, clean scene needs very few bits
+    if ((starved and (damage or small or dark)) or a["block"] >= 2.2 or a["noise"] >= 3.5
+            or (dark and ebpp is not None and ebpp < 0.12) or (small and ebpp is not None and ebpp < 0.10)):
         return 1.0, "full"
+    if not (damage or dark or small):
+        return None, "off"          # big, bright and clean: AI clean-up would only wipe texture
     if low or a["noise"] >= 1.6 or dark:
         return 0.6, "light"
     return None, "off"
@@ -532,6 +538,9 @@ def build_plan(src, info, args, window):
         # upscaler (RealBasicVSR) could not be timed on an Apple graphics chip yet, so it
         # is opt-in until it has been.
         model = "real"
+    elif model == "video" and not VSR_WEIGHTS.exists():
+        notes.append("the video upscaler isn't installed, so the photo upscaler is used")
+        model = "real"
     elif model == "video" and max(w, h) > VSR_MAX_SIDE:
         notes.append("big source, so the photo upscaler is used instead of the video one")
         model = "real"
@@ -610,7 +619,7 @@ def build_plan(src, info, args, window):
     color_desc = []
     colfx = []       # colour fixes; after the AI clean-up when that runs, so they don't boost speckles
     if not args.no_color:
-        lo_t, hi_t = (16, 235) if a["range"] == "tv" else (0, 255)
+        lo_t, hi_t = 16, 235     # measured on frames ffmpeg already turned into TV range
         span = max(a["y_hi"] - a["y_lo"], 1)
         gain = min((hi_t - lo_t) / span, 1.25)
         exprs = {}
@@ -629,8 +638,9 @@ def build_plan(src, info, args, window):
             color_desc.append("colour cast")
         if exprs:
             colfx.append("lutyuv=" + ":".join(f"{k}='{v}'" for k, v in exprs.items()))
-        if not tone and 3 < a["chroma"] < 12:
-            colfx.append(f"eq=saturation={1.25 if a['chroma'] < 8 else 1.12}")
+        if not tone and 3 < a["chroma"] < 9:
+            # gentle: only clearly washed-out colour gets a small boost
+            colfx.append(f"eq=saturation={1.12 if a['chroma'] < 6 else 1.06}")
             color_desc.append("faded colours")
     plan["color"] = color_desc
     if not strength:
@@ -849,7 +859,7 @@ def resize(indir, outdir, W, H, mix_src=None, mix=1.0):
     run(cmd, "Resizing frames")
 
 
-def faces(framedir, args, workdir, src_scale):
+def faces(framedir, args, workdir, src_scale, part=0):
     stats = workdir / "faces.json"
     track_state = workdir / "faces_state.npz"      # follows faces from one chunk to the next
     base = [sys.executable, FACE_SCRIPT, framedir, "--codeformer-dir", CODEFORMER,
@@ -861,6 +871,18 @@ def faces(framedir, args, workdir, src_scale):
     keep = Path(str(framedir) + "_before_faces")
     shutil.rmtree(keep, ignore_errors=True)
     shutil.copytree(framedir, keep)
+    # The face tracks as they were when this part started, so a resumed run that redoes
+    # this part starts from the same tracks, not from ones that already include it
+    snap = workdir / f"faces_state_in_{part:05d}.npz"
+    if not snap.exists():          # first try at this part: remember the tracks (none = empty file)
+        if part > 0 and track_state.exists():
+            shutil.copyfile(track_state, snap)
+        else:
+            snap.write_bytes(b"")
+    if snap.stat().st_size:
+        shutil.copyfile(snap, track_state)
+    else:
+        track_state.unlink(missing_ok=True)
     saved_state = track_state.read_bytes() if track_state.exists() else None
     for device in ("auto", "cpu"):
         if device == "cpu":
@@ -874,6 +896,9 @@ def faces(framedir, args, workdir, src_scale):
             p = subprocess.run([str(c) for c in base + ["--device", device]], stderr=lf, stdin=subprocess.DEVNULL)
         if p.returncode == 0:
             shutil.rmtree(keep, ignore_errors=True)
+            for old in workdir.glob("faces_state_in_*.npz"):
+                if old != snap:
+                    old.unlink(missing_ok=True)
             try:
                 return json.loads(stats.read_text())
             except (OSError, ValueError):
@@ -959,14 +984,19 @@ def encode(framedir, count, fps, post, crf, out):
 def process_audio(src, plan, window, workdir):
     aplan = plan["audio"]
     out = workdir / "audio.m4a"
+    lead = float(window.get("v_lead") or 0.0)
     base = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src]
     if window["limited"]:
-        base += ["-t", f"{window['dur']:.3f}"]
+        base += ["-t", f"{window['dur'] + lead:.3f}"]
     base += ["-map", f"0:{aplan['index']}", "-vn"]
+    # Line the sound up with the first picture: fill a late start with silence, drop sound
+    # from before the picture starts, and pad the end so it is never shorter than the picture
+    # (the final join cuts it to the picture's exact length).
+    sync = f"aresample=async=1:first_pts=0,atrim=start={lead:.4f},asetpts=PTS-STARTPTS"
     if not aplan["clean"]:
-        run(base + ["-c:a", "aac", "-b:a", "192k", out], "Converting the sound")
+        run(base + ["-af", sync + ",apad=pad_dur=3", "-c:a", "aac", "-b:a", "192k", out], "Converting the sound")
         return out, None
-    chain = aplan["chain"]
+    chain = sync + "," + aplan["chain"]
     o, e = run(base + ["-af", chain + ",loudnorm=I=-16:TP=-1:LRA=11:print_format=json", "-f", "null", "-"],
                "Measuring loudness", capture=True)
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", o + e, re.S)
@@ -976,7 +1006,7 @@ def process_audio(src, plan, window, workdir):
               f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
               f":offset={stats['target_offset']}:linear=true:print_format=json")
         chain = chain + "," + ln
-    o, e = run(base + ["-af", chain, "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out],
+    o, e = run(base + ["-af", chain + ",apad=pad_dur=3", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out],
                "Cleaning the sound", capture=True)
     m = re.search(r"\{[^{}]*\"output_i\"[^{}]*\}", o + e, re.S)
     after = json.loads(m.group(0)) if m else None
@@ -1001,7 +1031,8 @@ def enhance_one(src, args):
         raise Stop(f"Can't find the file: {src}")
     info = ffprobe(src)
     fmt_dur = float(info.get("format", {}).get("duration") or 0)
-    vs0 = next((s for s in info["streams"] if s.get("codec_type") == "video"), None)
+    vs0 = next((s for s in info["streams"] if s.get("codec_type") == "video"
+                and not (s.get("disposition") or {}).get("attached_pic")), None)
     if vs0 is None:
         raise Stop("This file has no video picture in it.")
     if fmt_dur <= 0:
@@ -1019,6 +1050,14 @@ def enhance_one(src, args):
         window = {"start": 0.0, "dur": fmt_dur, "limited": False}
     window["in"] = []
     window["full_dur"] = fmt_dur
+    # How far the first picture comes after the point the sound is cut from (some cameras
+    # start the sound before the picture), so the sound can be lined up with the picture
+    try:
+        f_start = float(info.get("format", {}).get("start_time") or 0)
+        v_start = float(vs0.get("start_time") or f_start)
+    except ValueError:
+        f_start = v_start = 0.0
+    window["v_lead"] = max(0.0, v_start - f_start - window["start"])
 
     suffix = "_preview" if args.preview else "_enhanced"
     out = Path(args.out).expanduser() if args.out else src.with_name(src.stem + suffix + ".mp4")
@@ -1046,6 +1085,11 @@ def enhance_one(src, args):
                                                    "ai_mix", "grain", "denoise", "no_color", "sharpen",
                                                    "chunk_seconds", "crf")}}
     state_file = work / "state.json"
+    time_before = 0.0
+
+    def save_state():
+        state["time_spent"] = time_before + time.time() - t0
+        state_file.write_text(json.dumps(state, indent=1))
     state = None
     if state_file.exists():
         try:
@@ -1054,6 +1098,7 @@ def enhance_one(src, args):
             state = None
     if state and state.get("key") == key:
         plan = state["plan"]
+        time_before = float(state.get("time_spent") or 0.0)
         say("  Picking up where the last run stopped.")
     elif args.dry_run:
         plan = build_plan(str(src), info, args, window)
@@ -1064,7 +1109,7 @@ def enhance_one(src, args):
                 shutil.rmtree(p) if p.is_dir() else p.unlink()
         plan = build_plan(str(src), info, args, window)
         state = {"key": key, "plan": plan, "done": []}
-        state_file.write_text(json.dumps(state, indent=1))
+        save_state()
 
     a = plan["analysis"]
     W, H = plan["out_size"]
@@ -1145,7 +1190,7 @@ def enhance_one(src, args):
         cuts = scene_cuts(prep, base, n_frames)
         state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds)
         state["n_frames"] = n_frames
-        state_file.write_text(json.dumps(state, indent=1))
+        save_state()
     chunks = state["chunks"]
     if state.get("vsr_fallback"):      # keep one upscaler look across a resumed job
         FALLBACK["vsr"] = True
@@ -1202,7 +1247,7 @@ def enhance_one(src, args):
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "sized"
         if plan["faces"]:
-            fs = faces(cur, args, work, W / plan["src_size"][0])
+            fs = faces(cur, args, work, W / plan["src_size"][0], ci)
             state.setdefault("face_stats_by_part", {})[str(ci)] = fs
         if plan["interp"]:
             m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp)
@@ -1214,7 +1259,7 @@ def enhance_one(src, args):
         shutil.rmtree(tmp, ignore_errors=True)
         state.setdefault("frames_out", {})[str(ci)] = m
         state["done"].append(ci)
-        state_file.write_text(json.dumps(state, indent=1))
+        save_state()
         took = time.time() - tc
         finished = len(state["done"]) - done_before
         avg = (time.time() - t_ai) / max(finished, 1)
@@ -1224,7 +1269,7 @@ def enhance_one(src, args):
         for k in face_stats:
             face_stats[k] += fs.get(k, 0)
     state["face_stats"] = face_stats if face_stats["frames"] else state.get("face_stats")
-    state_file.write_text(json.dumps(state, indent=1))
+    save_state()
 
     # 3. Sound
     audio = None
@@ -1251,13 +1296,15 @@ def enhance_one(src, args):
     cmd += ["-i", src, "-map", "0:v:0"]
     if audio:
         cmd += ["-map", "1:a:0", "-c:a", "copy"]
-    cmd += ["-map_metadata", "2" if audio else "1", "-c:v", "copy", "-shortest", "-movflags", "+faststart",
+    total_frames = sum(int(state["frames_out"][str(ci)]) for ci in range(len(chunks)))
+    vid_len = float(Fraction(total_frames) / out_fps)
+    cmd += ["-map_metadata", "2" if audio else "1", "-c:v", "copy", "-t", f"{vid_len:.6f}", "-movflags", "+faststart",
             "-video_track_timescale", str(timescale(out_fps)),
             "-metadata", "comment=Enhanced with enhance.sh (SCUNet, RealBasicVSR, Real-ESRGAN, RIFE, CodeFormer, ffmpeg)", tmp_out]
     run(cmd, "Putting the video and sound together")
     os.replace(tmp_out, out)
 
-    summary = write_summary(src, out, info, plan, state, loud, window, time.time() - t0)
+    summary = write_summary(src, out, info, plan, state, loud, window, time_before + time.time() - t0)
     if not args.keep_temp:
         shutil.rmtree(work, ignore_errors=True)
         LOG = None
@@ -1270,7 +1317,8 @@ def write_summary(src, out, info, plan, state, loud, window, took):
     ov = next(s for s in o["streams"] if s.get("codec_type") == "video")
     oa = next((s for s in o["streams"] if s.get("codec_type") == "audio"), None)
     a = plan["analysis"]
-    vs = next(s for s in info["streams"] if s.get("codec_type") == "video")
+    vs = next(s for s in info["streams"] if s.get("codec_type") == "video"
+              and not (s.get("disposition") or {}).get("attached_pic"))
     ia = next((s for s in info["streams"] if s.get("codec_type") == "audio"), None)
 
     def mb(p):
@@ -1321,7 +1369,11 @@ def write_summary(src, out, info, plan, state, loud, window, took):
             done.append(f"{plan['audio']['hum']} Hz hum removed")
         if plan["audio"]["nr"]:
             done.append("hiss reduced")
-        done.append("loudness set to -16 LUFS")
+        after = (loud or {}).get("after") or {}
+        try:
+            done.append(f"loudness evened out (now {float(after['output_i']):.0f} LUFS)")
+        except (KeyError, TypeError, ValueError):
+            done.append("loudness evened out")
     lines.append("  Done: " + "; ".join(done))
     lines.append(f"  Time taken: {fmt_time(took)}")
     text = "\n".join(lines)
@@ -1431,7 +1483,9 @@ def main(argv=None):
     failed = 0
     for v in args.videos:
         try:
-            enhance_one(v.strip().strip("'\""), args)
+            # Dragging a file into Terminal can add quotes or a space; strip them only if
+            # the name as given doesn't exist (some real names start with a quote or space)
+            enhance_one(v if os.path.exists(os.path.expanduser(v)) else v.strip().strip("'\""), args)
         except Stop as e:
             failed += 1
             say(f"\n❌ {e}")

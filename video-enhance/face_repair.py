@@ -43,6 +43,22 @@ def load_codeformer(repo):
     return ARCH_REGISTRY, FaceRestoreHelper, is_gray
 
 
+def keep_shape(cv2, np, face, out, sigma):
+    """Shapes and tones from the video's own face; only fine detail from the repair.
+    Where the repair drew a shape the video doesn't have (a new eyelid, a moved
+    brow), its fine detail is left out too, so no lines appear that weren't there."""
+    f = face.astype(np.float32)
+    o = out.astype(np.float32)
+    k = (0, 0)
+    f_lo = cv2.GaussianBlur(f, k, sigma)
+    o_lo = cv2.GaussianBlur(o, k, sigma)
+    detail = o - o_lo
+    # Where the two disagree at the shape scale, trust the video
+    diff = cv2.GaussianBlur(np.abs(o_lo - f_lo).mean(axis=2), k, sigma * 2)
+    agree = np.exp(-(diff / 10.0) ** 2)[..., None]
+    return np.clip(f_lo + detail * agree, 0, 255).astype(np.uint8)
+
+
 def pick_device(torch, wanted):
     if wanted == "cpu":
         return torch.device("cpu")
@@ -74,6 +90,10 @@ def main():
     ap.add_argument("--min-track", type=int, default=3,
                     help="a face must be found in this many frames in a row before it is repaired "
                          "(stops one-frame false detections, and lets repair fade in and out)")
+    ap.add_argument("--keep-shape", type=float, default=1.0,
+                    help="keep the face's shapes (eyes, brows, mouth, outline) from the video itself and take "
+                         "only detail finer than this many ORIGINAL video pixels from the repair. This stops "
+                         "the repair from turning a blurry face into a different person. 0 = off (default 1.0)")
     ap.add_argument("--state", help="file that carries face tracks from one batch of frames to the next")
     ap.add_argument("--min-score", type=float, default=0.93,
                     help="how sure the detector must be that it's a face (0-1)")
@@ -196,7 +216,7 @@ def main():
                 open_tracks.append(t)
 
     n_fr = len(frames)
-    plan = [[] for _ in range(n_fr)]    # per frame: (track index, landmarks, repair weight, fidelity)
+    plan = [[] for _ in range(n_fr)]    # per frame: (track index, landmarks, repair weight, fidelity, shape sigma)
     skipped_small = 0
     for ti, t in enumerate(tracks):
         idx = sorted(t["frames"])
@@ -226,13 +246,16 @@ def main():
             skipped_small += 1
             continue
         fid = w + (max(w, 0.92) - w) * (1.0 - sz)          # smaller faces: closer to the original
-        reaches_end = last >= n_fr - 1
+        # In the 512-pixel face crop the eyes are about 126 pixels apart, so one original
+        # video pixel is 126/size crop pixels. Shapes bigger than that come from the video.
+        sigma = args.keep_shape * 126.0 / max(size, 1.0) if args.keep_shape > 0 else 0.0
+        reaches_end = last >= n_fr - 2      # a miss on the last frame or two still counts as reaching the end
         for k in sorted(sm):
             up = (t["start_len"] + k - first + 1) / ramp_n
             down = 1.0 if reaches_end else (last - k + 1) / ramp_n
             r = float(np.clip(min(up, down), 0.0, 1.0))
             if r > 0:
-                plan[k].append((ti, sm[k], blend * sz * r, fid))
+                plan[k].append((ti, sm[k], blend * sz * r, fid, sigma))
 
     # ---- pass 2: repair
     prev = {ti: (t["carry"]["in"], t["carry"]["out"]) for ti, t in enumerate(tracks) if t["carry"] is not None}
@@ -245,10 +268,10 @@ def main():
             h0, w0 = img.shape[:2]
             scale = size_of(img)
             prepare(img, scale)
-            helper.all_landmarks_5 = [lm for _, lm, _, _ in todo]
+            helper.all_landmarks_5 = [lm for _, lm, _, _, _ in todo]
             helper.det_faces = [None] * len(todo)
             helper.align_warp_face()
-            for (ti, _, fb, fid), face in zip(todo, helper.cropped_faces):
+            for (ti, _, fb, fid, sigma), face in zip(todo, helper.cropped_faces):
                 restored = face
                 try:
                     tt = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
@@ -268,6 +291,8 @@ def main():
                             wp = 0.45 * float(np.clip(1.0 - mad / 14.0, 0.0, 1.0))
                             if wp > 0.02:
                                 out = cv2.addWeighted(out, 1.0 - wp, p_out, wp, 0)
+                    if sigma > 0:
+                        out = keep_shape(cv2, np, face, out, sigma)
                     prev[ti] = (face.copy(), out.copy())
                     restored = cv2.addWeighted(out, fb, face, 1.0 - fb, 0) if fb < 1.0 else out
                 except Exception as e:  # keep going; leave this face as it was
