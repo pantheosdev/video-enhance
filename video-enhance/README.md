@@ -85,9 +85,9 @@ To see every option: `enhance-video --help`
 | Faces look different from the real person | Use `--no-faces`, and tell Claude which video, so it can be fixed. |
 | Night video looks too bright or too dark | Add `--no-color` to keep the original brightness. |
 | It's too slow | Use `--model fast` and `--res 720`. |
-| The picture looks plastic or painted | Use `--ai-mix 0.75`, or add `--grain 3`. |
+| The picture looks plastic or painted | Use `--cleanup light`, or `--ai-mix 0.75`, or add `--grain 3`. |
 | Colours look wrong | Add `--no-color`. |
-| Anything else | Each error ends with "Full details:" and a file path. Send me that file and I'll help. |
+| Anything else | Each error ends with "Full details:" and a file path. Send that file to Claude for help. |
 
 ## Good to know
 
