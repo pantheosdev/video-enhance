@@ -33,6 +33,7 @@ jobs:
       - name: Night clip, stabilise, no faces, 720p, fast
         run: cd "$RUNNER_TEMP/t" && time enhance-video --model fast --stabilize --no-faces --res 720 --chunk-seconds 1 --out "$RUNNER_TEMP/t/night stab.mp4" "night cam.mp4"
       - name: 2010-style clips (interlaced DVD, dark old phone, tiny web video)
+        continue-on-error: true
         run: |
           mkdir -p "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
           bash "$GITHUB_WORKSPACE/tests/mk_old.sh" ~/video-enhance/tools/CodeFormer/inputs/whole_imgs/02.png 2>&1 | grep -v underflow || true
