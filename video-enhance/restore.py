@@ -145,10 +145,12 @@ def main():
         dst = os.path.join(args.outdir, os.path.basename(path))
         if os.path.exists(dst):
             continue
-        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        img = cv2.imread(path, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_COLOR)
         if img is None:
             fail(f"Could not read frame {path}")
-        rgb = img[:, :, ::-1].astype(np.float32) / 255.0
+        # 10-bit video arrives as 16-bit frames, so the night lift spreads real shadow
+        # steps instead of stretching 8-bit ones into visible bands
+        rgb = img[:, :, ::-1].astype(np.float32) / (65535.0 if img.dtype == np.uint16 else 255.0)
         # Clean first, then brighten: cleaning a dark picture and then lifting it keeps
         # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
         if net is not None:

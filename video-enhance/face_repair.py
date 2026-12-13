@@ -44,7 +44,8 @@ def load_codeformer(repo):
 
 
 def keep_shape(cv2, np, face, out, sigma):
-    """Shapes and tones from the video's own face; only fine detail from the repair.
+    """Shapes and tones from the video's own face (`face` is the original video's face,
+    only enlarged, before any AI upscaling); only fine detail from the repair.
     Where the repair drew a shape the video doesn't have (a new eyelid, a moved
     brow), its fine detail is left out too, so no lines appear that weren't there."""
     f = face.astype(np.float32)
@@ -95,6 +96,12 @@ def main():
                          "only detail finer than this many ORIGINAL video pixels from the repair. This stops "
                          "the repair from turning a blurry face into a different person. 0 = off (default 1.0)")
     ap.add_argument("--state", help="file that carries face tracks from one batch of frames to the next")
+    ap.add_argument("--anchor", help="folder with the same frames made by plain (non-AI) enlarging of the "
+                                     "original. Face shapes are taken from these, not from the AI-upscaled frames")
+    ap.add_argument("--detect-short", type=int, default=640,
+                    help="short side (pixels) the frame is brought to for finding faces")
+    ap.add_argument("--count", type=int, default=0,
+                    help="only the first COUNT frames go into the report (the rest are helper frames)")
     ap.add_argument("--min-score", type=float, default=0.93,
                     help="how sure the detector must be that it's a face (0-1)")
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
@@ -145,7 +152,7 @@ def main():
 
     if device.type == "cpu":
         print("      faces: using the processor, which is slow (often a minute or more per frame"
-              " with several faces). Add --no-faces to skip face repair.", flush=True)
+              " with several faces). Run without --faces to skip face repair.", flush=True)
 
     # ---- carried over from the previous batch of frames
     carried = []
@@ -176,7 +183,8 @@ def main():
             fail(f"Could not read frame {path}")
         scale = size_of(img)
         prepare(img, scale)
-        helper.get_face_landmarks_5(only_center_face=False, resize=640, eye_dist_threshold=args.min_eye_px * scale)
+        helper.get_face_landmarks_5(only_center_face=False, resize=max(args.detect_short, 64),
+                                    eye_dist_threshold=args.min_eye_px * scale)
         dets.append([(np.asarray(lm, np.float32), float(d[4]), scale)
                      for lm, d in zip(helper.all_landmarks_5, helper.det_faces) if float(d[4]) >= args.min_score])
         if i % 10 == 0 or i == len(frames):
@@ -197,18 +205,23 @@ def main():
         for t in list(open_tracks):
             if i - t["last_i"] > 3:                # lost for more than 2 frames
                 open_tracks.remove(t)
-                continue
-            best = None
+        # Match the closest face-track pairs first (not track by track), so when two
+        # faces pass each other, each keeps its own track and its own steadying.
+        pairs = []
+        for ti_, t in enumerate(open_tracks):
             for j, (lm, sc, _) in enumerate(found):
-                if j in used:
-                    continue
                 d = float(np.abs(lm - t["last"]).mean())
-                if d < 0.6 * eye(lm) and (best is None or d < best[0]):
-                    best = (d, j)
-            if best is not None:
-                used.add(best[1])
-                t["frames"][i] = found[best[1]][0]
-                t["last"], t["last_i"] = found[best[1]][0], i
+                if d < 0.6 * eye(lm):
+                    pairs.append((d, ti_, j))
+        taken = set()
+        for d, ti_, j in sorted(pairs):
+            if ti_ in taken or j in used:
+                continue
+            taken.add(ti_)
+            used.add(j)
+            t = open_tracks[ti_]
+            t["frames"][i] = found[j][0]
+            t["last"], t["last_i"] = found[j][0], i
         for j, (lm, sc, _) in enumerate(found):
             if j not in used:
                 t = {"frames": {i: lm}, "start_len": 0, "carry": None, "last": lm, "last_i": i}
@@ -271,7 +284,15 @@ def main():
             helper.all_landmarks_5 = [lm for _, lm, _, _, _ in todo]
             helper.det_faces = [None] * len(todo)
             helper.align_warp_face()
-            for (ti, _, fb, fid, sigma), face in zip(todo, helper.cropped_faces):
+            anchors = [None] * len(todo)
+            if args.anchor:
+                aimg = cv2.imread(os.path.join(args.anchor, os.path.basename(path)), cv2.IMREAD_COLOR)
+                if aimg is not None and aimg.shape[:2] == (h0, w0):
+                    if scale != 1.0:
+                        aimg = cv2.resize(aimg, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+                    anchors = [cv2.warpAffine(aimg, M, helper.face_size, borderMode=cv2.BORDER_CONSTANT,
+                                              borderValue=(135, 133, 132)) for M in helper.affine_matrices]
+            for (ti, _, fb, fid, sigma), face, anchor in zip(todo, helper.cropped_faces, anchors):
                 restored = face
                 try:
                     tt = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
@@ -292,7 +313,7 @@ def main():
                             if wp > 0.02:
                                 out = cv2.addWeighted(out, 1.0 - wp, p_out, wp, 0)
                     if sigma > 0:
-                        out = keep_shape(cv2, np, face, out, sigma)
+                        out = keep_shape(cv2, np, anchor if anchor is not None else face, out, sigma)
                     prev[ti] = (face.copy(), out.copy())
                     restored = cv2.addWeighted(out, fb, face, 1.0 - fb, 0) if fb < 1.0 else out
                 except Exception as e:  # keep going; leave this face as it was
@@ -303,8 +324,9 @@ def main():
             if result.shape[:2] != (h0, w0):
                 result = cv2.resize(result, (w0, h0), interpolation=cv2.INTER_AREA)
             cv2.imwrite(path, result, [cv2.IMWRITE_PNG_COMPRESSION, 1])
-            with_faces += 1
-            faces_total += len(todo)
+            if not args.count or i < args.count:
+                with_faces += 1
+                faces_total += len(todo)
         done = i + 1
         if done % 5 == 0 or done == n_fr:
             took = max(time.time() - start2, 1e-6)
@@ -333,7 +355,8 @@ def main():
 
     if args.stats:
         with open(args.stats, "w") as f:
-            json.dump({"frames": len(frames), "frames_with_faces": with_faces, "faces": faces_total,
+            json.dump({"frames": min(len(frames), args.count) if args.count else len(frames),
+                       "frames_with_faces": with_faces, "faces": faces_total,
                        "skipped_small": skipped_small, "device": str(device)}, f)
 
 

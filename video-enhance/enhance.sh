@@ -26,7 +26,7 @@ fi
 
 # No video given: ask for one
 has_file=0
-for a in "$@"; do case "$a" in -*) ;; *) [ -e "$a" ] && has_file=1 ;; esac; done   # an option value isn't a file
+for a in "$@"; do [ -f "$a" ] && has_file=1; done   # any existing file counts, even one named "-clip.mp4"
 for a in "$@"; do case "$a" in -h|--help) has_file=1 ;; esac; done
 if [ "$has_file" = 0 ]; then
   echo "Drag a video file onto this window, then press Return:"

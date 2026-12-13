@@ -13,6 +13,9 @@ jobs:
         run: sw_vers; uname -m; sysctl -n machdep.cpu.brand_string; sysctl -n hw.memsize; df -h ~
       - name: Install (same command the user runs)
         run: bash video-enhance/install.sh < /dev/null
+      - name: Which optional ffmpeg filters this Mac has
+        run: |
+          for f in blockdetect vidstabdetect deshake zscale bwdif loudnorm; do printf "%s: " $f; ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}' | grep -qx $f && echo yes || echo no; done
       - name: Make camera-like test clips (night and day, low-bitrate HEVC, 7.5 fps)
         run: |
           mkdir -p "$RUNNER_TEMP/t/clean_a" && cd "$RUNNER_TEMP/t"
@@ -20,10 +23,26 @@ jobs:
           ffmpeg -v error -y -i dark_a.mp4 -f lavfi -i "anoisesrc=r=8000:a=0.01" -shortest -map 0:v -map 1:a -c:v copy -c:a aac "night cam.mp4"
           ffmpeg -v error -y -i hevc_a.mp4 -f lavfi -i "sine=f=60:r=8000" -shortest -map 0:v -map 1:a -c:v copy -c:a aac "day cam.mp4"
           for f in "night cam.mp4" "day cam.mp4"; do ffprobe -v error -show_entries format=bit_rate:stream=codec_name,width,height,r_frame_rate -of compact "$f"; done
-      - name: Night clip, default settings
-        run: cd "$RUNNER_TEMP/t" && time enhance-video "night cam.mp4"
-      - name: Day clip, default settings
-        run: cd "$RUNNER_TEMP/t" && time enhance-video "day cam.mp4"
+      - name: Night clip, default settings plus face repair (--faces)
+        run: cd "$RUNNER_TEMP/t" && time enhance-video --faces "night cam.mp4" && grep -i "face" "night cam_enhanced.summary.txt"
+      - name: Day clip, default settings (face repair off)
+        run: |
+          cd "$RUNNER_TEMP/t" && time enhance-video "day cam.mp4"
+          grep -i "face repair: off" "day cam_enhanced.summary.txt" || grep -i "face" "day cam_enhanced.summary.txt"
+      - name: Evidence copy (no AI) keeps full-range camera levels
+        run: |
+          cd "$RUNNER_TEMP/t"
+          ffmpeg -v error -y -i "day cam.mp4" -vf "scale=out_range=pc,format=yuvj420p" -color_range pc -c:v libx264 -crf 16 -c:a copy "pc cam.mp4"
+          time enhance-video --evidence "pc cam.mp4"
+          cat "pc cam_enhanced.summary.txt"
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/levels.py" "pc cam.mp4" "pc cam_enhanced.mp4"
+      - name: Quiet recording reaches normal loudness; file name starting with a dash
+        run: |
+          cd "$RUNNER_TEMP/t"
+          ffmpeg -v error -y -i "day cam.mp4" -f lavfi -i "sine=f=440:r=48000,volume=-48dB" -shortest -map 0:v -map 1:a -c:v copy -c:a aac quiet.mp4
+          time enhance-video --model lanczos --cleanup off --fps keep quiet.mp4
+          ffmpeg -hide_banner -nostats -i quiet_enhanced.mp4 -af loudnorm=print_format=summary -f null - 2>&1 | grep "Input Integrated"
+          cp quiet.mp4 ./-dash.mp4 && enhance-video --dry-run -dash.mp4 | grep "•"
       - name: Video upscaler (--model video) on a tiny clip (this runner has no usable graphics chip for it)
         continue-on-error: true
         run: |
@@ -31,7 +50,7 @@ jobs:
           time enhance-video --model video --no-faces --cleanup off --fps keep --scale 2 tiny.mp4
           grep -i "video AI upscale" tiny_enhanced.summary.txt
       - name: Night clip, stabilise, no faces, 720p, fast
-        run: cd "$RUNNER_TEMP/t" && time enhance-video --model fast --stabilize --no-faces --res 720 --chunk-seconds 1 --out "$RUNNER_TEMP/t/night stab.mp4" "night cam.mp4"
+        run: cd "$RUNNER_TEMP/t" && time enhance-video --model fast --stabilize --res 720 --chunk-seconds 1 --out "$RUNNER_TEMP/t/night stab.mp4" "night cam.mp4"
       - name: 2010-style clips (interlaced DVD, dark old phone, tiny web video)
         continue-on-error: true
         run: |

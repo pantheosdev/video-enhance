@@ -136,6 +136,13 @@ for flt in bwdif idet hqdn3d deband cas loudnorm afftdn; do
     || die "Your ffmpeg is missing the '$flt' filter." "Run: brew upgrade ffmpeg"
 done
 ok "ffmpeg has everything needed ($(ffmpeg -version | head -1 | awk '{print $3}'))"
+FLT="$(ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}')"
+echo "$FLT" | grep -qx blockdetect || info "Note: this ffmpeg can't measure blockiness, so clean-up strength is judged from noise and bitrate only."
+echo "$FLT" | grep -qx zscale || info "Note: this ffmpeg can't convert HDR video, so HDR (iPhone HDR, HLG) is left as it is."
+if ! echo "$FLT" | grep -qx vidstab; then
+  echo "$FLT" | grep -qx deshake && info "Note: --stabilize will use ffmpeg's basic steadying (vidstab isn't included in Homebrew's ffmpeg)." \
+    || info "Note: --stabilize isn't available with this ffmpeg."
+fi
 
 mkdir -p "$TOOLS/downloads" || die "Can't create $TOOLS."
 
