@@ -23,6 +23,9 @@ W_PARSE="3d558d8d0e42c20224f13cf5a29c79eba2d59913419f945545d8cf7b72920de2"
 # Backup upscaler (PyTorch), used only if the main one can't reach the graphics chip
 BACKUP_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth"
 W_BACKUP="49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb"
+# The main upscaler's model for PyTorch (same network as the ncnn program, faster on the graphics chip)
+X4_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
+W_X4="4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1"
 # AI clean-up of compression and noise (SCUNet, Apache-2.0)
 SCUNET_URL="https://github.com/cszn/KAIR/releases/download/v1.0/scunet_color_real_psnr.pth"
 W_SCUNET="fa78899ba2caec9d235a900e91d96c689da71c42029230c2028b00f09f809c2e"
@@ -80,7 +83,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
 fi
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py enhance.sh; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py enhance.sh; do
   [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
 done
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
@@ -193,6 +196,11 @@ mkdir -p "$TOOLS/backup"
 download "$BACKUP_URL" "$TOOLS/backup/RealESRGAN_x2plus.pth" "$W_BACKUP"
 mkdir -p "$TOOLS/restore"
 download "$SCUNET_URL" "$TOOLS/restore/scunet_color_real_psnr.pth" "$W_SCUNET"
+mkdir -p "$TOOLS/upscale"
+if ! download_optional "$X4_URL" "$TOOLS/upscale/RealESRGAN_x4plus.pth" "$W_X4"; then
+  info "Couldn't download the faster upscaler's model. Everything works, just slower."
+  info "To try again later, run install.sh again."
+fi
 if ! download_optional "$VSR_URL" "$TOOLS/restore/RealBasicVSR_x4.pth" "$W_VSR"; then
   info "Couldn't download the video upscaler. Everything else works; the photo upscaler will be used."
   info "To try again later, run install.sh again."
@@ -214,7 +222,7 @@ info "Installing PyTorch and helpers (a large download)…"
   || die "Could not install the Python packages." "Check the internet connection and run install.sh again."
 ok "Python packages installed"
 
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py enhance.sh README.md; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py enhance.sh README.md; do
   if [ -f "$HERE/$f" ] && [ "$HERE" != "$INSTALL_DIR" ]; then
     cp "$HERE/$f" "$INSTALL_DIR/$f"
   fi
@@ -289,6 +297,18 @@ if "$VENV/bin/python" "$INSTALL_DIR/restore.py" "$T/in" "$T/cl" --weights "$TOOL
 else
   tail -5 "$T/restore.log"
   die "The AI clean-up didn't run." "Run install.sh again. If it fails again, send the lines above to Claude."
+fi
+
+if [ -f "$TOOLS/upscale/RealESRGAN_x4plus.pth" ]; then
+  rm -rf "$T/x4" && mkdir -p "$T/x4"
+  if PYTORCH_ENABLE_MPS_FALLBACK=1 "$VENV/bin/python" "$INSTALL_DIR/upscale_esr.py" "$T/in" "$T/x4" \
+       --weights "$TOOLS/upscale/RealESRGAN_x4plus.pth" --device mps --require-gpu >"$T/x4.log" 2>&1 \
+       && [ -f "$T/x4/00000002.png" ]; then
+    ok "Faster upscaler runs on the graphics chip"
+  else
+    tail -3 "$T/x4.log"
+    info "The faster upscaler can't use the graphics chip here, so the standard one will be used."
+  fi
 fi
 
 if [ -f "$TOOLS/restore/RealBasicVSR_x4.pth" ]; then

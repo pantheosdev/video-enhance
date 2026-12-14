@@ -43,7 +43,7 @@ It makes a 10-second test called `yourvideo_preview.mp4`, next to the original. 
 
 The result is saved next to the original as `yourvideo_enhanced.mp4`. Your original is never changed. A short report is saved as `yourvideo_enhanced.summary.txt`.
 
-Keep the Mac plugged in. The AI steps are slow, and the window shows how much time is left. As a rough guide, on a 14-inch MacBook Pro (Apple M6), a 10-second preview of a small night camera clip (640×360, 7.5 fps) takes about 5 minutes; a 1080p day clip that needs no upscaling takes about 1 minute. The summary's "Time taken" line shows how long each part took (clean-up, upscale, in-between frames, encoding).
+Keep the Mac plugged in. The AI steps are slow, and the window shows how much time is left. As a rough guide, on a 14-inch MacBook Pro (Apple M6), a 10-second preview of a small camera clip (862×454, 7.5 fps, made 1080p at 30 fps) takes about 4½ minutes; a 1080p day clip that needs no upscaling takes about 1 minute. The summary's "Time taken" line shows how long each part took (clean-up, upscale, in-between frames, encoding).
 
 **To stop:** press **Control + C**. Run the same command again later and it carries on where it stopped.
 
@@ -86,6 +86,7 @@ To see every option: `enhance-video --help`
 | `command not found: enhance-video` | Close Terminal, open it again, and try again. Or use the full path: `~/video-enhance/enhance.sh` |
 | "macOS cannot verify…" or the upscaler won't run | Open **System Settings → Privacy & Security**, scroll down, click **Open Anyway**. Then run `install.sh` again. |
 | `Not enough free disk space` | Free up space. Or add `--chunk-seconds 4` to use less temporary space. |
+| It says "switching to the standard upscaler program" | Nothing to do. The faster upscaler had a problem with the graphics chip, so the older program finishes the job. Same picture, just slower. |
 | It says "switching to the backup upscaler" | It still works, just slower. The main upscaler couldn't reach the graphics chip. Restart the Mac and try again. |
 | Face repair fails, or says it is "using the processor" and is very slow | Leave out `--faces`, or run `install.sh` again. |
 | Faces look different from the real person (with `--faces`) | Run it again without `--faces`, and tell Claude which video, so it can be fixed. |

@@ -30,12 +30,15 @@ BACKUP_SCRIPT = HERE / "upscale_torch.py"
 BACKUP_WEIGHTS = TOOLS / "backup" / "RealESRGAN_x2plus.pth"
 RESTORE_SCRIPT = HERE / "restore.py"
 VSR_SCRIPT = HERE / "upscale_vsr.py"
+ESR_TORCH_SCRIPT = HERE / "upscale_esr.py"
+ESR_TORCH_WEIGHTS = TOOLS / "upscale" / "RealESRGAN_x4plus.pth"
+ESR_STALL_SECONDS = 180   # no new frame for this long: the graphics chip is stuck, use the ncnn program
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
 FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
-            "restore_cpu": False}
+            "restore_cpu": False, "esr_torch": os.environ.get("ENHANCE_NO_TORCH_UPSCALE") == "1"}
 
 STANDARD_RATES = [Fraction(x) for x in ("12", "15", "24000/1001", "24", "25", "30000/1001", "30",
                                          "48", "50", "60000/1001", "60")]
@@ -1043,9 +1046,46 @@ def gpu_problem(out):
     return any(e in low for e in GPU_ERRORS)
 
 
+def upscale_torch_esr(indir, outdir, n):
+    """Real-ESRGAN x4plus through PyTorch on the graphics chip: the same network and
+    weights as the ncnn program, about twice as fast on a Mac. True if it did every
+    frame; False (and the ncnn program is used from then on) if anything went wrong."""
+    cmd = [sys.executable, str(ESR_TORCH_SCRIPT), str(indir), str(outdir), "--weights", str(ESR_TORCH_WEIGHTS),
+           "--device", "mps", "--require-gpu"]
+    log("\n$ " + " ".join(cmd))
+    with open(LOG, "a") as lf:
+        p = subprocess.Popen(cmd, stdout=None, stderr=lf, stdin=subprocess.DEVNULL)
+        last, seen = time.time(), -1
+        while p.poll() is None:
+            time.sleep(2)
+            got = count_files(outdir)
+            if got != seen:
+                last, seen = time.time(), got
+            elif time.time() - last > ESR_STALL_SECONDS:
+                # The graphics chip stopped answering (seen once while testing on a Mac)
+                p.kill()
+                try:
+                    p.wait(timeout=60)    # a process stuck inside the graphics driver can be slow to go
+                except subprocess.TimeoutExpired:
+                    pass
+                log(f"torch upscaler: no new frame for {ESR_STALL_SECONDS} s, stopped")
+                break
+    if p.returncode == 0 and count_files(outdir) == n:
+        return True
+    FALLBACK["esr_torch"] = True
+    say("\n      upscaler: switching to the standard upscaler program for the rest of this video…")
+    shutil.rmtree(outdir, ignore_errors=True)
+    outdir.mkdir(parents=True, exist_ok=True)
+    return False
+
+
 def upscale(indir, outdir, model, scale):
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
+    if (model == "realesrgan-x4plus" and not FALLBACK["esr_torch"] and not FALLBACK["esr"]
+            and ESR_TORCH_WEIGHTS.exists() and ESR_TORCH_SCRIPT.exists()):
+        if upscale_torch_esr(indir, outdir, n):
+            return
     if not FALLBACK["esr"]:
         out = run([ESR_BIN, "-i", indir, "-o", outdir, "-n", model, "-s", scale, "-m", ESR_MODELS, "-f", "png"],
                   "AI upscaling (Real-ESRGAN)", check=False)

@@ -9,6 +9,7 @@ downloads tools and model files from their official release pages. Their licence
 | SRVGGNetCompact code (`video-enhance/restore_arch.py`) | | https://github.com/xinntao/Real-ESRGAN (Xintao Wang) | BSD 3-Clause |
 | RealBasicVSR network (`video-enhance/vsr_arch.py`) and weights | `--model video` | https://github.com/ckkelvinchan/RealBasicVSR, MMEditing (Kelvin C.K. Chan et al., OpenMMLab) | Apache License 2.0 |
 | Real-ESRGAN (ncnn program, models, backup weights) | AI upscaling | https://github.com/xinntao/Real-ESRGAN (Xintao Wang) | BSD 3-Clause |
+| RRDBNet network code (`video-enhance/esr_arch.py`) | AI upscaling on the graphics chip | BasicSR, https://github.com/XPixelGroup/BasicSR (Xintao Wang et al.) | Apache License 2.0 |
 | rife-ncnn-vulkan and the RIFE v4.6 model | in-between frames | https://github.com/nihui/rife-ncnn-vulkan, https://github.com/hzwer/Practical-RIFE | MIT |
 | CodeFormer (code, face detection and parsing weights) | `--faces` only | https://github.com/sczhou/CodeFormer (S-Lab, Nanyang Technological University) | S-Lab License 1.0: **non-commercial use only** |
 | ffmpeg | reading, filtering, writing video | installed by Homebrew, not included here | LGPL/GPL |
@@ -50,7 +51,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## Apache License 2.0 (SCUNet, RealBasicVSR)
+## Apache License 2.0 (SCUNet, RealBasicVSR, BasicSR)
 
 ```
 
