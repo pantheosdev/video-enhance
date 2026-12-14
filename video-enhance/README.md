@@ -6,7 +6,7 @@ What it does, automatically:
 
 - **AI clean-up (SCUNet):** removes blocky compression, speckles and noise before anything is made bigger. This matters most for security and doorbell camera footage, which is squeezed very hard.
 - **Night brightness lift:** dark clips get a steady, natural brightness setting. It keeps blacks dark, eases bright spots instead of blowing them out, tones colours down as it brightens, and doesn't pump from frame to frame. When the lighting really changes partway (lights switched off, a lamp turned on), each part gets its own setting, so bright parts are left alone and only the dark parts are lifted.
-- **AI upscaling (Real-ESRGAN):** makes small video bigger and sharper on the Mac's graphics chip. Like every AI upscaler, it draws fine texture (skin, fabric, leaves) that the camera didn't fully record. A second, video-based upscaler (RealBasicVSR, `--model video`) uses several neighbouring frames together; it is much slower, so try it on a preview first. `--model lanczos` uses no AI at all.
+- **AI upscaling (Real-ESRGAN):** makes small video bigger and sharper on the Mac's graphics chip. Like every AI upscaler, it draws fine texture (skin, fabric, leaves) that the camera didn't fully record. A second, video-based upscaler (RealBasicVSR, `--model video`) uses several neighbouring frames together. On a Mac it is faster, but on dark, noisy footage it can paint blotches over faces, so it is off unless you ask for it. `--model lanczos` uses no AI at all.
 - **AI face repair (CodeFormer), off unless you add `--faces`:** makes faces crisper. The face's shapes (eyes, brows, mouth, outline) are taken from your original video, only enlarged, not from the AI; the face AI only adds fine detail, and only where it agrees with the original. Even so, that fine detail is drawn by the AI from faces it has learned, so it can add detail the camera never recorded. That's why it's off by default.
 - **Smoother motion:** adds AI in-between frames to jerky low-frame-rate video, with RIFE (7.5 fps camera video becomes 30 fps). These frames are made up by the AI. Cameras that skip frames in low light (repeating the last picture instead) get those gaps filled at the right moment too, so motion stays even instead of stopping and jumping.
 - **If a video may be needed as evidence** (police, insurance, court), always keep the original, and make a copy with `--evidence`. That uses no AI at all: plain resizing, no clean-up, no face repair, no new frames, no colour or brightness changes, no sharpening, and the sound is left as it is. Even then, the copy is re-encoded, so the original is the real evidence.
@@ -43,7 +43,7 @@ It makes a 10-second test called `yourvideo_preview.mp4`, next to the original. 
 
 The result is saved next to the original as `yourvideo_enhanced.mp4`. Your original is never changed. A short report is saved as `yourvideo_enhanced.summary.txt`.
 
-Keep the Mac plugged in. The AI steps are slow, and the window shows how much time is left. As a rough guide, before the clean-up step was added, a 10-second security-camera preview took about 7½ minutes on a 14-inch MacBook Pro; the clean-up adds to that. Each run's summary shows the real time taken, so run a preview first.
+Keep the Mac plugged in. The AI steps are slow, and the window shows how much time is left. As a rough guide, on a 14-inch MacBook Pro (Apple M6), a 10-second preview of a small night camera clip (640×360, 7.5 fps) takes about 5 minutes; a 1080p day clip that needs no upscaling takes about 1 minute. The summary's "Time taken" line shows how long each part took (clean-up, upscale, in-between frames, encoding).
 
 **To stop:** press **Control + C**. Run the same command again later and it carries on where it stopped.
 
@@ -60,7 +60,7 @@ Put options after `enhance-video` and before the video. For example: `enhance-vi
 | `--faces` | Turns AI face repair on. Off by default. |
 | `--face-fidelity 0.6` | With `--faces`: stronger face repair. Higher numbers, up to `1`, keep faces closer to the original. Default `0.8`. |
 | `--ai-mix 0.75` | Less "AI look": keeps some of the original texture. Default `1.0`. |
-| `--model video` | The video upscaler (RealBasicVSR): uses neighbouring frames, so detail can be steadier. Much slower, and it hasn't been timed on a Mac graphics chip yet. Try it with `--preview` first. |
+| `--model video` | The video upscaler (RealBasicVSR): uses neighbouring frames. About 3× faster than the default on a Mac, but on dark, noisy clips it can paint dark blotches over faces and smear clothes. Only for clips where it looks right in a `--preview`. |
 | `--model fast` | Fastest, but smoother and a bit "painted" on real footage. `--model anime` is for cartoons. |
 | `--model lanczos` | No AI upscaler: plain resizing that invents nothing. Softer, but true to the source. |
 | `--cleanup full` | Strongest AI clean-up. Also `light` and `off`. Default is automatic. |
@@ -100,7 +100,7 @@ To see every option: `enhance-video --help`
 - The video goes out as MP4 (H.264), so it plays on any phone, Mac, PC or TV.
 - Temporary files go in a hidden folder next to the output (its name starts with a dot). They are deleted when the video finishes. If a run stops early, they stay so the next run can pick up where it stopped; delete that folder if you give up on the video.
 - Everything is installed in the folder `video-enhance` in your home folder.
-- **Licences:** SCUNet (Apache-2.0), RealBasicVSR (Apache-2.0), Real-ESRGAN (BSD-3) and RIFE (MIT) are free to use. CodeFormer's licence (S-Lab 1.0) allows **non-commercial use only**. Family and personal videos are fine. Face repair is off by default; if you'll sell or use the results for business, don't add `--faces`.
+- **Licences:** SCUNet (Apache-2.0), RealBasicVSR (Apache-2.0), Real-ESRGAN (BSD-3) and RIFE (MIT) are free to use, also for business. CodeFormer's licence (S-Lab 1.0) allows **non-commercial use only**. Family and personal videos are fine. Face repair is off by default; if you'll sell or use the results for business, don't add `--faces`. Details: `THIRD-PARTY-NOTICES.md` in the download.
 
 ## Update to a new version
 

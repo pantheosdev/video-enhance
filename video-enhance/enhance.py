@@ -17,7 +17,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-VERSION = "2.1"
+VERSION = "2.2"
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
 ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
@@ -735,9 +735,9 @@ def build_plan(src, info, args, window):
     ai = None
     model = args.model
     if model == "auto":
-        # The photo upscaler runs on the Mac's graphics chip at a known speed. The video
-        # upscaler (RealBasicVSR) could not be timed on an Apple graphics chip yet, so it
-        # is opt-in until it has been.
+        # The photo upscaler is the default. The video upscaler (RealBasicVSR) is about 3x
+        # faster on an Apple M6 graphics chip, but on a dark, noisy test clip it painted
+        # dark blotches over faces and smeared clothing, so it stays opt-in.
         model = "real"
     elif model == "lanczos":
         notes.append("no AI upscaler: plain (Lanczos) resizing, nothing is invented")
@@ -1473,6 +1473,28 @@ def measure_loudness(path):
 
 # ----------------------------------------------------------------- main job
 
+class StepTimer:
+    """Adds up how long each kind of work takes across all parts, for the summary."""
+    NAMES = [("clean", "clean-up"), ("upscale", "upscale"), ("faces", "faces"), ("motion", "in-between frames"),
+             ("encode", "encoding"), ("other", "other")]
+
+    def __init__(self, state):
+        self.t = state.setdefault("step_times", {})
+
+    def add(self, key, since):
+        self.t[key] = self.t.get(key, 0.0) + time.time() - since
+        return time.time()
+
+
+def time_breakdown(times, total):
+    """'clean-up 2m 10s, upscale 1m 05s, …' for the summary; the rest counts as other."""
+    times = dict(times or {})
+    known = sum(v for k, v in times.items() if k != "other")
+    times["other"] = max(total - known, 0.0)
+    parts = [f"{label} {fmt_time(times[k])}" for k, label in StepTimer.NAMES if times.get(k, 0) >= 1]
+    return ", ".join(parts)
+
+
 def disk_check(path, need_bytes):
     free = shutil.disk_usage(path).free
     if free < need_bytes:
@@ -1692,6 +1714,7 @@ def enhance_one(src, args):
     t_ai = time.time()
     done_before = len(state["done"])
     face_stats = {"frames": 0, "frames_with_faces": 0, "faces": 0, "skipped_small": 0}
+    timer = StepTimer(state)
     for ci, ch in enumerate(chunks):
         cfile = work / f"chunk_{ci:05d}.mp4"
         if ci in state["done"] and cfile.exists():
@@ -1727,9 +1750,12 @@ def enhance_one(src, args):
                 slots = ([ch["start"] + q for q in pos] if pos is not None
                          else [ch["start"] - head + i for i in range(count + head + tail)])
                 tones = phase_tones(plan, slots, base, window["start"])
+            tk = time.time()
             restore(cur, tmp / "clean", plan, tones)
+            timer.add("clean", tk)
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "clean"
+        tk = time.time()
         if plan["ai_model"] == "realbasicvsr":
             upscale_video(cur, tmp / "up", head, tail)
             trim_frames(cur, head, tail)
@@ -1737,6 +1763,8 @@ def enhance_one(src, args):
                 state["vsr_fallback"] = True
         elif plan["ai_model"]:
             upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"])
+        if plan["ai_model"]:
+            timer.add("upscale", tk)
         anchor = None
         if plan["ai_model"] and plan["faces"]:
             # The original frames, only enlarged (no AI): face shapes are kept from these
@@ -1753,11 +1781,13 @@ def enhance_one(src, args):
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "sized"
         if plan["faces"]:
+            tk = time.time()
             fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                        src_short=min(plan["src_size"]))
             if anchor is not None:
                 shutil.rmtree(anchor, ignore_errors=True)
             state.setdefault("face_stats_by_part", {})[str(ci)] = fs
+            timer.add("faces", tk)
         if plan["ai_model"] == "realbasicvsr" and repeats and plan["interp"]:
             pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
             if len(pos) == count:
@@ -1765,7 +1795,9 @@ def enhance_one(src, args):
             else:
                 compact_frames(cur, pos)
         if plan["interp"]:
+            tk = time.time()
             m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos)
+            timer.add("motion", tk)
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "interp"
         else:
@@ -1774,7 +1806,9 @@ def enhance_one(src, args):
                 full = expand_frames(cur, pos, n)
                 shutil.rmtree(cur, ignore_errors=True)
                 cur = full
+        tk = time.time()
         encode(cur, m, out_fps, plan["post_filters"], args.crf, cfile)
+        timer.add("encode", tk)
         shutil.rmtree(tmp, ignore_errors=True)
         state.setdefault("frames_out", {})[str(ci)] = m
         state["done"].append(ci)
@@ -1901,7 +1935,8 @@ def write_summary(src, out, info, plan, state, loud, window, took):
                                else "re-encoded only"))
     if not plan["faces"]:
         lines.append("  Face repair: off (add --faces to turn it on)")
-    lines.append(f"  Time taken: {fmt_time(took)}")
+    split = time_breakdown(state.get("step_times"), took)
+    lines.append(f"  Time taken: {fmt_time(took)}" + (f" ({split})" if split else ""))
     text = "\n".join(lines)
     try:
         out.with_suffix(".summary.txt").write_text(f"{src.name} → {out.name}\n{text}\n")
