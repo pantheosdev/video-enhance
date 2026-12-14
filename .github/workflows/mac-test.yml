@@ -60,6 +60,12 @@ jobs:
           time enhance-video --model lanczos --cleanup off --scale 2 skipped.mp4 | tee run.txt
           grep "camera skipped" run.txt
           ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/dropped.py" skipped_enhanced.mp4
+          # Timing: a moving bar shows whether each picture lands at the right moment
+          ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=15:d=6,format=gray" -vf "geq=lum='if(between(X,N*6,N*6+5),255,20)',format=yuv420p,select='not(eq(mod(n\,5)\,1))*not(eq(mod(n\,5)\,2))'" -fps_mode vfr -c:v libx264 -crf 10 -pix_fmt yuv420p bar.mp4
+          enhance-video --model lanczos --cleanup off --no-color --scale 2 bar.mp4
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/timing.py" bar_enhanced.mp4 30 0
+          enhance-video --preview --start 1.1 --preview-seconds 3 --fps keep --model lanczos --cleanup off --scale 2 --out bar_prev.mp4 bar.mp4
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/timing.py" bar_prev.mp4 15 1.1
       - name: Lights switched off halfway (bright part left alone, dark part lifted)
         run: |
           mkdir -p "$RUNNER_TEMP/lights" && cd "$RUNNER_TEMP/lights"

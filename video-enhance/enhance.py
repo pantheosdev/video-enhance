@@ -805,14 +805,17 @@ def build_plan(src, info, args, window):
     if odd_pixels(vs):
         pre.append(SAR_FIX.format(flags=":flags=lanczos"))
         notes.append("non-square pixels → fixed aspect ratio")
-    pre.append(f"fps={base}")
+    # A preview is cut out of the middle: count frame slots from the cut point, so a camera
+    # that only sends a picture every few slots doesn't make the preview start late
+    fps_vf = f"fps={base}" + (":start_time=0" if window["limited"] else "")
+    pre.append(fps_vf)
     pre.append("setpts=N/FRAME_RATE/TB")
     # What decides which picture lands in each frame slot, to find frames the camera dropped
     # (cheap cameras skip frames in low light and repeat the last one instead). Not for
     # interlaced video, whose frames are rebuilt from fields and never repeat exactly.
     plan["slot_filters"] = None if bwdif_mode else ",".join(
         [f for f in (a.get("head_vf"), SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f]
-        + [f"fps={base}", "setpts=N/FRAME_RATE/TB"])
+        + [fps_vf, "setpts=N/FRAME_RATE/TB"])
     plan["stab_detect"] = None
     if args.stabilize:
         if have_filter("vidstabdetect") and have_filter("vidstabtransform"):
