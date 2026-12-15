@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""AI upscaling (Real-ESRGAN x4plus) of a folder of video frames, in PyTorch.
+"""AI upscaling (Real-ESRGAN x4plus or x2plus) of a folder of video frames, in PyTorch.
 
-Called by enhance.py. The same network and official weights as the
+Called by enhance.py. x4plus: the same network and official weights as the
 realesrgan-ncnn-vulkan program, but run through PyTorch on the Mac's graphics
 chip in half precision, which is about 2.5x faster there. Output is 4x.
+x2plus (--scale 2): the same kind of network made for 2x; about 4x faster again,
+used when the video only needs to grow by up to about 2.25x.
 If the graphics chip can't be used, enhance.py goes back to the ncnn program.
 
 Usage:
   python upscale_esr.py IN_DIR OUT_DIR --weights RealESRGAN_x4plus.pth [--device auto]
+  python upscale_esr.py IN_DIR OUT_DIR --weights RealESRGAN_x2plus.pth --scale 2
 """
 import argparse
 import glob
@@ -61,12 +64,16 @@ def main():
     ap.add_argument("outdir")
     ap.add_argument("--weights", required=True)
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
-    ap.add_argument("--tile", type=int, default=1000,
-                    help="frames longer than this (in source pixels) are done in tiles of this size; 0 = never")
-    ap.add_argument("--pad", type=int, default=48,
-                    help="overlap around each tile, in source pixels; wide enough that tile edges don't show")
+    ap.add_argument("--tile", type=int, default=None,
+                    help="frames longer than this (in source pixels) are done in tiles of this size; 0 = never. "
+                         "Default 1000 for 4x, 2000 for 2x (its network works on a half-size picture)")
+    ap.add_argument("--pad", type=int, default=None,
+                    help="overlap around each tile, in source pixels; wide enough that tile edges don't show. "
+                         "Default 48 for 4x, 160 for 2x (measured: at 96 tile edges still showed)")
     ap.add_argument("--require-gpu", action="store_true",
                     help="stop (exit 3) instead of using the processor, so the caller can use the ncnn program")
+    ap.add_argument("--scale", type=int, default=4, choices=[2, 4],
+                    help="4 for RealESRGAN_x4plus.pth, 2 for RealESRGAN_x2plus.pth")
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
     args = ap.parse_args()
@@ -94,7 +101,17 @@ def main():
     if device.type == "cpu":
         torch.set_num_threads(max(1, os.cpu_count() or 1))
         print("      upscaler: using the processor (slow)", flush=True)
-    net = load_x4plus(args.weights).to(device)
+    scale = args.scale
+    tile = args.tile if args.tile is not None else (2000 if scale == 2 else 1000)
+    pad = args.pad if args.pad is not None else (160 if scale == 2 else 48)
+    if scale == 2:
+        # The 2x network folds each 2x2 block of pixels into one, so every piece it
+        # gets must have even sides: tiles and their overlaps are kept even
+        tile, pad = tile - tile % 2, pad + pad % 2
+    try:
+        net = load_x4plus(args.weights, scale=scale).to(device)
+    except RuntimeError as e:
+        fail(f"{os.path.basename(args.weights)} doesn't fit --scale {scale}: {e}")
     # Half precision on the graphics chip: about 1.7x faster. Measured on the Mac against
     # full precision, frames differ by at most a step or two of 255 in a few pixels. A tile
     # that comes out broken is redone in full precision.
@@ -124,14 +141,18 @@ def main():
                 fail(f"Could not read frame {path}")
             x = torch.from_numpy(np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1))).float().div_(255)
             x = x.unsqueeze(0).to(device)
+            h, w = x.shape[2:]
+            if scale == 2 and (h % 2 or w % 2):      # odd size: add one mirrored row or column
+                x = torch.nn.functional.pad(x, (0, w % 2, 0, h % 2), mode="replicate")
             with torch.no_grad():
                 y = None
                 if net_half is not None:
-                    y = run_tiled(torch, net_half, x.half(), args.tile, args.pad).float()
+                    y = run_tiled(torch, net_half, x.half(), tile, pad, scale).float()
                     if not torch.isfinite(y).all():
                         y = None
                 if y is None:
-                    y = run_tiled(torch, net, x, args.tile, args.pad)
+                    y = run_tiled(torch, net, x, tile, pad, scale)
+                y = y[:, :, :h * scale, :w * scale]
                 out = y.squeeze(0).clamp_(0, 1).mul_(255).round_().byte().permute(1, 2, 0).cpu().numpy()
             pending.append(pool.submit(save, dst, np.ascontiguousarray(out[:, :, ::-1])))
             done += 1
