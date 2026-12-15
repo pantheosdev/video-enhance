@@ -37,18 +37,31 @@ def faithful(src, ai, r=1.0, cap=1.0, tol=10.0, noise_aware=True):
     lo = up_lo + (ai_lo - up_lo) * agree
     detail = ai - ai_lo
 
-    def energy(x):          # local strength of fine detail, at the original's own scale
+    def energies(x):
+        """Local strength of fine detail at the original's own scale: overall, sideways
+        (vertical lines and stripes) and up-down (horizontal ones)."""
         g = x.mean(axis=2)
-        return cv2.GaussianBlur(np.abs(g - cv2.GaussianBlur(g, (0, 0), r)), (0, 0), 2.0)
+        h = g - cv2.GaussianBlur(g, (0, 0), r)
+        dx = np.abs(np.diff(h, axis=1, append=h[:, -1:]))
+        dy = np.abs(np.diff(h, axis=0, append=h[-1:, :]))
+        return [cv2.GaussianBlur(v, (0, 0), 2.0) for v in (np.abs(h), dx, dy)]
 
     small = cv2.resize(ai, (src.shape[1], src.shape[0]), interpolation=cv2.INTER_AREA)
-    e_src = energy(src.astype(np.float32))
-    # Camera noise is fine "detail" too, but it isn't texture the AI may build on: only
-    # what stands out above the noise counts (the noise level is read in the calmest areas)
-    if noise_aware:
-        e_src = np.maximum(e_src - float(np.percentile(e_src, 15)), 0.0)
-    k = np.clip(cap * (e_src + 0.5) / (energy(small) + 0.5), 0.0, 1.0)
+    # The AI's detail may be no stronger than the original's: overall, and also in each
+    # direction, so faint stripes or lines in the video can't be turned into strong ones
+    # (overall alone allowed that: the original's own stripes counted as "detail")
+    k = None
+    for e_src, e_ai in zip(energies(src.astype(np.float32)), energies(small)):
+        # Camera noise is fine "detail" too, but it isn't texture the AI may build on:
+        # only what stands out above the noise counts (noise is read in the calmest areas)
+        if noise_aware:
+            e_src = np.maximum(e_src - float(np.percentile(e_src, 15)), 0.0)
+        kk = np.clip(cap * (e_src + 0.5) / (e_ai + 0.5), 0.0, 1.0)
+        k = kk if k is None else np.minimum(k, kk)
     k = cv2.resize(k, (W, H), interpolation=cv2.INTER_LINEAR)[..., None]
+    # Where the AI's detail is too strong, its broader changes are held back as well:
+    # stripes a few pixels wide pass the shape blur and would otherwise slip through there
+    lo = up_lo + (lo - up_lo) * k
     return np.clip(lo + detail * k + 0.5, 0, 255).astype(np.uint8)
 
 
