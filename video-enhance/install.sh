@@ -214,12 +214,18 @@ if [ ! -x "$VENV/bin/python" ]; then
 fi
 "$VENV/bin/python" -m pip install -q --upgrade pip || die "Could not update pip." "Check the internet connection and run install.sh again."
 info "Installing PyTorch and helpers (a large download)…"
-# No --upgrade: a rerun keeps the versions that already work, and the upper limits
-# stop a future major release from breaking things.
-"$VENV/bin/python" -m pip install -q \
-  "torch>=2.2,<3" "torchvision>=0.17,<1" "numpy>=1.24,<3" "opencv-python-headless>=4.8,<5" "pillow>=10,<13" \
-  "pyyaml>=6,<7" "requests>=2.28,<3" "tqdm>=4.60,<5" "scipy>=1.10,<2" "einops>=0.6,<1" \
-  || die "Could not install the Python packages." "Check the internet connection and run install.sh again."
+# First the exact versions the tests passed with, so two installs on different days get
+# the same tool. If this Mac's Python can't use those (a much newer or older Python), the
+# newest versions inside the tested ranges instead. No --upgrade: a rerun keeps what works.
+PKGS=("torch>=2.2,<3" "torchvision>=0.17,<1" "numpy>=1.24,<3" "opencv-python-headless>=4.8,<5" "pillow>=10,<13"
+      "pyyaml>=6,<7" "requests>=2.28,<3" "tqdm>=4.60,<5" "scipy>=1.10,<2" "einops>=0.6,<1")
+TESTED=("torch==2.15.0" "torchvision==0.29.2" "numpy==2.5.5" "opencv-python-headless==4.14.0.94" "pillow==12.3.0"
+        "pyyaml==6.0.4" "requests==2.34.2" "tqdm==4.70.1" "scipy==1.18.1" "einops==0.8.2")
+if ! "$VENV/bin/python" -m pip install -q "${TESTED[@]}" 2>/dev/null; then
+  info "The tested package versions don't fit this Mac's Python; using the newest ones that should work."
+  "$VENV/bin/python" -m pip install -q "${PKGS[@]}" \
+    || die "Could not install the Python packages." "Check the internet connection and run install.sh again."
+fi
 ok "Python packages installed"
 
 for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py enhance.sh README.md; do
@@ -227,6 +233,9 @@ for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py u
     cp "$HERE/$f" "$INSTALL_DIR/$f"
   fi
 done
+if [ -f "$HERE/../THIRD-PARTY-NOTICES.md" ]; then
+  cp "$HERE/../THIRD-PARTY-NOTICES.md" "$INSTALL_DIR/THIRD-PARTY-NOTICES.md"
+fi
 chmod +x "$INSTALL_DIR/enhance.sh" "$INSTALL_DIR/enhance.py"
 
 # The 'enhance-video' command (a link in Homebrew's command folder, which is already on your PATH)

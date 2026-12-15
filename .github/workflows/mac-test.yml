@@ -33,6 +33,8 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/t"; PY=~/video-enhance/venv/bin/python; T="$GITHUB_WORKSPACE/tests/faithful.py"
           $PY "$T" clean_a/0006.png "day cam_enhanced.mp4" 0.66
+          # Face repair (--faces) is the riskiest step for the rule
+          $PY "$T" clean_a/0006.png "night cam_enhanced.mp4" 0.66
           # Dim camera with light compression and clean-up off: where the AI used to paint streaks
           ffmpeg -v error -y -framerate 7.5 -i clean_a/%04d.png -vf "lutrgb=r='pow(val/255\,1.4)*255*0.6':g='pow(val/255\,1.4)*255*0.6':b='pow(val/255\,1.4)*255*0.6',noise=alls=6:allf=t,format=yuv420p" -c:v libx265 -x265-params log-level=error -b:v 400k "dim cam.mp4"
           enhance-video --cleanup off --out dim_kept.mp4 "dim cam.mp4"
@@ -55,6 +57,10 @@ jobs:
           time enhance-video --model lanczos --cleanup off --fps keep quiet.mp4
           ffmpeg -hide_banner -nostats -i quiet_enhanced.mp4 -af loudnorm=print_format=summary -f null - 2>&1 | grep "Input Integrated"
           cp quiet.mp4 ./-dash.mp4 && enhance-video --dry-run -dash.mp4 | grep "•"
+          # Clean sound (loud chords, no noise) must not get the hiss filter
+          ffmpeg -v error -y -i "day cam.mp4" -f lavfi -i "aevalsrc='0.15*sin(2*PI*220*t)+0.15*sin(2*PI*330*t)+0.15*sin(2*PI*523*t)+0.15*sin(2*PI*880*t)+0.15*sin(2*PI*1500*t)+0.1*sin(2*PI*3000*t)':s=48000" -shortest -map 0:v -map 1:a -c:v copy -c:a aac chords.mp4
+          enhance-video --dry-run chords.mp4 | tee chords.txt | grep "sound"
+          if grep -qi "hiss" chords.txt; then echo "The hiss filter was planned for clean sound"; exit 1; fi
       - name: Smooth motion (15 to 30 fps) at an odd frame width, graphics chip and processor
         run: |
           mkdir -p "$RUNNER_TEMP/mo" && cd "$RUNNER_TEMP/mo"
@@ -70,7 +76,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/gap" && cd "$RUNNER_TEMP/gap"
           ffmpeg -v error -y -f lavfi -i "testsrc2=s=640x360:r=15:d=6" -vf "select='not(eq(mod(n\,5)\,1))*not(eq(mod(n\,5)\,2))'" -fps_mode vfr -c:v libx264 -pix_fmt yuv420p skipped.mp4
           time enhance-video --model lanczos --cleanup off --scale 2 skipped.mp4 | tee run.txt
-          grep "camera skipped" run.txt
+          grep "repeat the picture before" run.txt
           ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/dropped.py" skipped_enhanced.mp4
           # Timing: a moving bar shows whether each picture lands at the right moment
           ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=15:d=6,format=gray" -vf "geq=lum='if(between(X,N*6,N*6+5),255,20)',format=yuv420p,select='not(eq(mod(n\,5)\,1))*not(eq(mod(n\,5)\,2))'" -fps_mode vfr -c:v libx264 -crf 10 -pix_fmt yuv420p bar.mp4
@@ -87,6 +93,18 @@ jobs:
           ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=25:d=6,format=gray" -vf "geq=lum='if(between(X,N*3.6,N*3.6+5),255,20)',format=yuv420p,select='not(eq(mod(n\,5)\,1))*not(eq(mod(n\,5)\,2))'" -fps_mode vfr -c:v libx264 -crf 10 -pix_fmt yuv420p bar25.mp4
           enhance-video --model lanczos --cleanup off --no-color --scale 2 bar25.mp4
           ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/timing.py" bar25_enhanced.mp4 25 0
+      - name: Long video worked on in several parts (no repeated frame or delay at the joins)
+        run: |
+          cd "$RUNNER_TEMP/gap"; PY=~/video-enhance/venv/bin/python
+          # 6 s in 2 s parts: two joins on a camera that skips frames, and on an even 15 fps one
+          enhance-video --model lanczos --cleanup off --no-color --scale 2 --chunk-seconds 2 --out bar_parts.mp4 bar.mp4
+          $PY "$GITHUB_WORKSPACE/tests/timing.py" bar_parts.mp4 30 0
+          $PY "$GITHUB_WORKSPACE/tests/dropped.py" bar_parts.mp4
+          enhance-video --model lanczos --cleanup off --scale 2 --chunk-seconds 2 --out skipped_parts.mp4 skipped.mp4
+          $PY "$GITHUB_WORKSPACE/tests/dropped.py" skipped_parts.mp4
+          ffmpeg -v error -y -f lavfi -i "testsrc2=s=640x360:r=15:d=6" -c:v libx264 -pix_fmt yuv420p even.mp4
+          enhance-video --model lanczos --cleanup off --fps keep --chunk-seconds 2 even.mp4
+          $PY "$GITHUB_WORKSPACE/tests/dropped.py" even_enhanced.mp4
       - name: Uneven light (people in shade, bright window) - dark areas lifted, bright ones kept, faces kept
         run: |
           cd "$RUNNER_TEMP/t"; PY=~/video-enhance/venv/bin/python
@@ -95,6 +113,14 @@ jobs:
           grep "dark areas" shade.txt
           $PY "$GITHUB_WORKSPACE/tests/dark_areas.py" check "shade cam.mp4" "shade cam_enhanced.mp4"
           $PY "$GITHUB_WORKSPACE/tests/faithful.py" clean_a/0006.png "shade cam_enhanced.mp4" 0.66
+      - name: Well-lit footage with black clothes and dark hair keeps its look (nothing brightened)
+        run: |
+          mkdir -p "$RUNNER_TEMP/lit" && cd "$RUNNER_TEMP/lit"; PY=~/video-enhance/venv/bin/python; L="$GITHUB_WORKSPACE/tests/well_lit.py"
+          for p in 06.png 00.jpg; do
+            $PY "$L" make ~/video-enhance/tools/CodeFormer/inputs/whole_imgs/$p "lit_$p.mp4"
+            enhance-video --model lanczos --cleanup off --fps keep --scale 2 "lit_$p.mp4" | grep "•"
+            $PY "$L" check "lit_$p.mp4" "lit_${p}_enhanced.mp4"
+          done
       - name: Lights switched off halfway (bright part left alone, dark part lifted)
         run: |
           mkdir -p "$RUNNER_TEMP/lights" && cd "$RUNNER_TEMP/lights"

@@ -7,6 +7,7 @@ install.sh sets up). Run with --help to see all options.
 import argparse
 import json
 import math
+import shlex
 import os
 import re
 import shutil
@@ -17,7 +18,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-VERSION = "2.3"
+VERSION = "2.4"
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
 ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
@@ -35,19 +36,28 @@ ESR_TORCH_WEIGHTS = TOOLS / "upscale" / "RealESRGAN_x4plus.pth"
 # Up to this much enlargement the 2x network is used: about 4x faster, and on test clips
 # it kept faces at least as well (a 4x result shrunk this much gains nothing over it)
 ESR_X2_MAX = 2.25
-# Dark zones: areas darker than this (0..1) as a whole count as dark. Lifting starts when
-# at least DARK_ZONE_MIN of the picture is in such areas. The settings go to restore.py.
-DARK_ZONE, DARK_ZONE_MIN = 0.25, 0.05
-ZONE_SIZE = 5      # an area is about 1/5 of the picture's height: a whole head and body, not hair apart from face
+# Areas in shade: lifting starts when at least DARK_ZONE_MIN of the picture would be
+# lifted by more than DARK_ZONE_GAIN. The settings go to restore.py (see zone_gain there).
+# Whether dark areas are shade or dark things in a lit room (black clothes, dark hair) is
+# decided once for the video from how bright the things near them are (shade_score):
+# up to SHADE_NEAR[0] it is shade and gets the full lift, from SHADE_NEAR[1] it is a lit
+# room and gets none, and in between part of it.
+DARK_ZONE_MIN, DARK_ZONE_GAIN = 0.05, 1.1
+SHADE_NEAR = (0.50, 0.60)
 ZONES = {"auto": {"target": 0.42, "amount": 0.7, "max": 3.0},
          "strong": {"target": 0.5, "amount": 0.9, "max": 4.0}}
+# The whole-picture (night) lift is for video that is dark all over. When the brightest
+# tenth of the picture is at least this bright, the scene is lit and its dark parts are
+# dark things (clothes, hair, a sofa) or shade; between the two values the lift fades out.
+LIT_P90 = (0.45, 0.58)
 ESR_STALL_SECONDS = 180   # no new frame for this long: the graphics chip is stuck, use the ncnn program
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
 FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
-            "restore_cpu": False, "esr_torch": os.environ.get("ENHANCE_NO_TORCH_UPSCALE") == "1"}
+            "restore_cpu": False, "esr_torch": os.environ.get("ENHANCE_NO_TORCH_UPSCALE") == "1",
+            "esr_cpu": False}
 
 COPY_AUDIO = ("aac", "mp3", "alac", "ac3", "eac3")    # sound formats an MP4 can hold as they are
 
@@ -130,6 +140,8 @@ def fmt_rate(r):
 
 
 def fmt_time(sec):
+    if 0 < sec < 9.95:
+        return f"{sec:.1f}s"                 # short clips: 0.4s, not 0s
     sec = int(round(sec))
     h, m, s = sec // 3600, sec % 3600 // 60, sec % 60
     return f"{h}h {m:02d}m" if h else (f"{m}m {s:02d}s" if m else f"{s}s")
@@ -382,10 +394,10 @@ def analyse_video(src, info, vs, window, args):
     rgbs = grab_frames(src, times, rgb_vf, "rgb24", 320, sh, window)
     if rgbs:
         lum = np.stack(rgbs).astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32) / 255.0
-        a["l_lo"], a["l_mid"], a["l_hi"] = (float(v) for v in np.percentile(lum, [0.5, 50, 99.8]))
-        a["zone_pct"] = zone_levels(np, lum)
+        a["l_lo"], a["l_mid"], a["l_p90"], a["l_hi"] = (float(v) for v in np.percentile(lum, [0.5, 50, 90, 99.8]))
+        a["zone_share"], a["shade_near"] = zone_share(np, lum)
     else:
-        a.update(l_lo=0.05, l_mid=0.45, l_hi=0.95, zone_pct=None)
+        a.update(l_lo=0.05, l_mid=0.45, l_p90=0.8, l_hi=0.95, zone_share=0.0, shade_near=None)
 
     # How hard the video was squeezed: bits per pixel per frame. Phone and camera footage
     # at a sensible size is about 0.1-0.3; cheap security cameras are often far lower.
@@ -436,36 +448,38 @@ def curve(x, k):
     return math.log1p(k * x) / math.log1p(k) if k > 1e-3 else x
 
 
-def zone_levels(np, lum):
-    """How bright each area of the picture is as a whole, measured the way restore.py
-    measures its zones: the 0th, 5th, ... 100th percentile over the sample frames.
-    lum: frames x H x W, 0..1. None if it can't be measured."""
+def zone_share(np, lum):
+    """(share, near): the share of the picture (0..1) that the shade lift would brighten
+    by more than DARK_ZONE_GAIN, and how bright the things near the dark areas are
+    (restore.shade_score; None if there are none), measured the way restore.py works.
+    lum: frames x H x W, 0..1."""
     try:
         import cv2
         sys.path.insert(0, str(HERE))
-        from restore import guided
+        from restore import zone_gain, small_lum, shade_score
     except ImportError:
-        return None
-    bases = []
+        return 0.0, None
+    shares, near = [], []
     for l in lum:
-        l = np.ascontiguousarray(l, np.float32)
-        bases.append(guided(cv2, l, l, max(2, int(round(min(l.shape) / ZONE_SIZE))), 0.004).ravel())
-    return [round(float(v), 4) for v in np.percentile(np.concatenate(bases), range(0, 101, 5))]
+        small = small_lum(np, cv2, np.ascontiguousarray(l, np.float32))
+        shares.append(float((zone_gain(np, cv2, small, ZONES["auto"]) > DARK_ZONE_GAIN).mean()))
+        v = shade_score(np, cv2, small)
+        if v is not None:
+            near.append(v)
+    return round(float(np.mean(shares)), 4), (round(float(np.median(near)), 3) if near else None)
 
 
-def dark_zone_share(a, tone):
-    """Share of the picture (0..1) in areas still darker than DARK_ZONE after the
-    whole-picture brightness curve (if any): a backlit room, a corner the light doesn't reach."""
-    pct = a.get("zone_pct")
-    if not pct:
+def shade_weight(a):
+    """How much of the shade lift to use (0..1), one value for the whole video."""
+    near = a.get("shade_near")
+    if near is None:
         return 0.0
-    np = np_mod()
-    v = np.array(pct, np.float32)
-    if tone:
-        sys.path.insert(0, str(HERE))
-        from restore import tone_lum
-        v = tone_lum(np, v, tone)
-    return float(np.interp(DARK_ZONE, v, np.linspace(0, 1, len(v)))) if v[0] < DARK_ZONE else 0.0
+    t = min(max((SHADE_NEAR[1] - near) / (SHADE_NEAR[1] - SHADE_NEAR[0]), 0.0), 1.0)
+    return round(t * t * (3 - 2 * t), 3)
+
+
+def dark_zone_share(a, tone=None):
+    return a.get("zone_share") or 0.0
 
 
 def tone_plan(a, cleaned=False):
@@ -476,8 +490,9 @@ def tone_plan(a, cleaned=False):
     so a very dark clip may be lifted further."""
     cap = 7.0 if cleaned else 4.5
     lo, mid, hi = a["l_lo"], a["l_mid"], a["l_hi"]
-    if mid >= 0.35:
-        return None
+    p90 = a.get("l_p90", 0.0)
+    if mid >= 0.35 or p90 >= LIT_P90[1]:
+        return None                          # not dark, or a lit scene with dark things in it
     black = min(max(lo * 0.6, 0.0), 0.08)    # soft: the darkest detail isn't cut to pure black
     white = min(max(hi, black + 0.30), 1.0)
     span = white - black
@@ -488,6 +503,8 @@ def tone_plan(a, cleaned=False):
     if mid > 0.25:
         target = target + (mid - target) * min((mid - 0.25) / 0.10, 1.0)
     target = max(target, mid)
+    if p90 > LIT_P90[0]:                     # partly lit: lift less
+        target = mid + (target - mid) * (LIT_P90[1] - p90) / (LIT_P90[1] - LIT_P90[0])
     top = 0.92 if white < 0.97 else 1.0     # the brightest part of the scene lands here, not at pure white
     top = min(top, cap * span)              # a plain stretch mustn't multiply noise more than about 4.5x
     # A dim indoor clip may go a little brighter than a night clip by stretching alone
@@ -509,6 +526,8 @@ def tone_plan(a, cleaned=False):
         return None
     if mid >= 0.22 and mid_after - mid < 0.04:
         return None                          # only a little dim: not worth changing the look
+    if mid_after - mid < 0.02:
+        return None                          # partly lit (see LIT_P90): the lift faded out
     gain = mid_after / max(mid, 1e-3)        # how much the middle tones were lifted overall
     sat = 1.0          # colour is lifted less than brightness in restore.py itself
     return {"black": round(black, 4), "white": round(white, 4), "k": round(k, 3), "top": round(top, 3),
@@ -601,26 +620,27 @@ def analyse_audio(src, astream, window):
             res["hum"] = best[1]
             res["hum_harmonics"] = [best[1] * (k + 1) for k, (pr, lv) in enumerate(best[2])
                                     if pr > 6 and lv > -75] or [best[1]]
-    # Hiss: per-frequency floor in the quietest 10% of moments
-    m, hop = 512, 256
+    # Hiss: per-frequency floor in the quietest 10% of moments, then the broad floor
+    # under any notes: in each 250 Hz band, the 20th percentile of its frequencies. A
+    # window with very low leakage (Blackman-Harris) keeps loud clean notes from spilling
+    # into their neighbours and looking like hiss. Hum (below 150 Hz, and its narrow
+    # overtones) doesn't count as hiss, nor as the loud part.
+    m, hop = 2048, 1024
     if x.size >= m * 8:
-        win = np.hanning(m)
+        t = np.arange(m) / m
+        win = (0.35875 - 0.48829 * np.cos(2 * np.pi * t) + 0.14128 * np.cos(4 * np.pi * t)
+               - 0.01168 * np.cos(6 * np.pi * t))
         idx = np.arange(0, x.size - m, hop)
         frames = np.stack([x[i:i + m] for i in idx]) * win
         pw = np.abs(np.fft.rfft(frames, axis=1)) ** 2 * 2 / (m * (win ** 2).sum())
-        floor = np.percentile(pw, 10, axis=0) / 0.105       # 10th percentile of noise is 9.8 dB under its mean
         lo_bin, hi_bin = int(150 * m / sr), int(7000 * m / sr)
-        band = floor[lo_bin:hi_bin]
-        # A held note is steady too: take away narrow peaks, keep the broad floor
-        k = 15
-        padded = np.pad(band, k // 2, mode="edge")
-        smooth = np.array([np.median(padded[i:i + k]) for i in range(band.size)])
-        hiss = float(np.minimum(band, smooth).sum())
+        band = pw[:, lo_bin:hi_bin]
+        floor = np.percentile(band, 10, axis=0) / 0.105     # 10th percentile of noise is 9.8 dB under its mean
+        step = int(250 * m / sr)
+        hiss = sum(float(np.percentile(floor[k:k + step], 20)) * floor[k:k + step].size
+                   for k in range(0, floor.size, step))
         noise_db = 10 * np.log10(hiss + 1e-12)
-        w = sr // 20
-        blocks = x[: (x.size // w) * w].reshape(-1, w)
-        rms = 20 * np.log10(np.sqrt((blocks ** 2).mean(axis=1)) + 1e-9)
-        loud = float(np.percentile(rms, 95))
+        loud = float(np.percentile(10 * np.log10(band.sum(axis=1) + 1e-12), 95))
         res["noise_floor"], res["snr"] = noise_db, loud - noise_db
     return res
 
@@ -704,8 +724,8 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
         if not rgbs:
             return None
         lum = np.stack(rgbs).astype(np.float32) @ wts / 255.0
-        lo, mid, hi = (float(x) for x in np.percentile(lum, [0.5, 50, 99.8]))
-        out.append({"t0": round(t0, 3), "t1": round(t1, 3), "l_lo": lo, "l_mid": mid, "l_hi": hi})
+        lo, mid, p90, hi = (float(x) for x in np.percentile(lum, [0.5, 50, 90, 99.8]))
+        out.append({"t0": round(t0, 3), "t1": round(t1, 3), "l_lo": lo, "l_mid": mid, "l_p90": p90, "l_hi": hi})
     out[0]["t0"], out[-1]["t1"] = -1e9, 1e9
     return out
 
@@ -815,8 +835,14 @@ def build_plan(src, info, args, window):
     # --- clean-up filters (all applied before the AI step)
     pre = []
     if a["hdr"]:
-        notes.append("HDR video → converted to normal (SDR) colours" if a.get("hdr_ok")
-                     else "HDR video, but this ffmpeg can't convert HDR; colours may look flat")
+        if not a.get("hdr_ok"):
+            # Working on HDR as if it were normal video gives wrong colours, and the
+            # brightness steps would act on numbers that don't mean what they think
+            raise Stop("This is an HDR video (newer phones record these). The ffmpeg on this Mac can't turn HDR\n"
+                       "into normal colours, so the result would have wrong colours. One-time fix, in Terminal:\n"
+                       "   brew install ffmpeg-full\n"
+                       "then run the same enhance-video command again: the tool finds it by itself.")
+        notes.append("HDR video → converted to normal (SDR) colours")
     elif a.get("range_src") == "pc":
         notes.append("full-range camera video → levels read correctly")
     if a.get("head_vf"):
@@ -829,7 +855,7 @@ def build_plan(src, info, args, window):
         phases = light_phases(src, a, vs, base, bwdif_mode, whole)
         if phases:
             for ph in phases:
-                ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in ("l_lo", "l_mid", "l_hi")}),
+                ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in ("l_lo", "l_mid", "l_p90", "l_hi") if k in ph}),
                                        cleaned=bool(strength) and strength >= 1.0)
             lit = [ph for ph in phases if ph["tone"]]
             if lit and len(lit) < len(phases) or len({json.dumps(ph["tone"]) for ph in lit}) > 1:
@@ -844,9 +870,11 @@ def build_plan(src, info, args, window):
     # Video that is dark all over gets the whole-picture lift above, which is made for it;
     # this is for light that is uneven (a backlit room, a corner the light doesn't reach).
     # On top of the night lift it changed how faces looked in testing, so only on request.
+    # Only when the dark areas are shade, not dark things in a lit room (shade_weight).
+    weight = 1.0 if args.shadows == "strong" else shade_weight(a)
     if args.shadows != "off" and not args.no_color and (
-            args.shadows == "strong" or (not tone and plan["dark_share"] >= DARK_ZONE_MIN)):
-        plan["zones"] = ZONES[args.shadows]
+            args.shadows == "strong" or (not tone and plan["dark_share"] >= DARK_ZONE_MIN and weight >= 0.1)):
+        plan["zones"] = dict(ZONES[args.shadows], weight=weight)
     deblock = None
     # The AI clean-up removes blocks far better than the old filter, which only blurs them
     if args.denoise != "off" and not strength:
@@ -918,9 +946,13 @@ def build_plan(src, info, args, window):
             # haze) crushes the detail in those areas, and the lift can't bring it back
             y_lo = min(y_lo, lo_t + 4)
         span = max(a["y_hi"] - y_lo, 1)
-        gain = min((hi_t - lo_t) / span, 1.25)
+        # Only faded video (greyish blacks: haze, an old tape, a washed-out web copy) gets
+        # its range stretched. When the blacks are already black, a picture with no white
+        # in it is simply a scene with no white things: stretching it made faces paler.
+        faded = y_lo > lo_t + 6
+        gain = min((hi_t - lo_t) / span, 1.25) if faded else 1.0
         exprs = {}
-        if not tone and (gain > 1.04 or y_lo > lo_t + 10 or a["y_hi"] < hi_t - 12):
+        if not tone and faded and (gain > 1.04 or y_lo > lo_t + 10):
             gain = max(gain, 1.0)
             new_lo = lo_t + max(0.0, (hi_t - lo_t) - gain * span) / 2
             exprs["y"] = f"clip((val-{y_lo:.2f})*{gain:.4f}+{new_lo:.2f},{lo_t},{hi_t})"
@@ -985,7 +1017,8 @@ def build_plan(src, info, args, window):
             nr = 0
             if aa["snr"] is not None and aa["noise_floor"] is not None and aa["noise_floor"] > -75:
                 snr = aa["snr"]
-                nr = 18 if snr < 15 else 12 if snr < 25 else 8 if snr < 35 else 0
+                # Gentle: strong hiss removal makes voices sound watery
+                nr = 15 if snr < 12 else 10 if snr < 20 else 6 if snr < 30 else 0
             if nr:
                 nf = max(-80.0, min(-20.0, aa["noise_floor"]))
                 chain.append(f"afftdn=nr={nr}:nf={nf:.0f}:tn=1")
@@ -1102,7 +1135,9 @@ def extract(prep, start, count, fps, matrix, rng, outdir, deep=False):
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y"]
     if start > 0:
         cmd += ["-ss", f"{(start - 0.5) / float(fps):.6f}"]
-    cmd += ["-i", prep, "-frames:v", str(count), "-vf",
+    # passthrough: after a seek ffmpeg would otherwise pad time 0 with an extra copy of the
+    # first picture, so every part after the first started with a repeated frame
+    cmd += ["-i", prep, "-frames:v", str(count), "-fps_mode", "passthrough", "-vf",
             f"scale=in_color_matrix={matrix}:in_range={rng}:flags=lanczos+accurate_rnd+full_chroma_int,format={'rgb48be' if deep else 'rgb24'}",
             "-compression_level", "1", "-start_number", "1", str(outdir / "%08d.png")]
     run(cmd, "Taking frames out of the video")
@@ -1116,12 +1151,12 @@ def gpu_problem(out):
     return any(e in low for e in GPU_ERRORS)
 
 
-def upscale_torch_esr(indir, outdir, n, weights, scale):
-    """Real-ESRGAN x4plus (or x2plus) through PyTorch on the graphics chip: x4plus is the
-    same network and weights as the ncnn program, about twice as fast on a Mac. True if it
-    did every frame; False (and the ncnn program is used from then on) if anything went wrong."""
+def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps"):
+    """Real-ESRGAN x4plus (or x2plus) through PyTorch, on the graphics chip (device "mps") or
+    the processor ("cpu"): x4plus is the same network and weights as the ncnn program, about
+    twice as fast on a Mac. True if it did every frame; False if anything went wrong."""
     cmd = [sys.executable, str(ESR_TORCH_SCRIPT), str(indir), str(outdir), "--weights", str(weights),
-           "--scale", str(scale), "--device", "mps", "--require-gpu"]
+           "--scale", str(scale), "--device", device] + (["--require-gpu"] if device == "mps" else [])
     log("\n$ " + " ".join(cmd))
     with open(LOG, "a") as lf:
         p = subprocess.Popen(cmd, stdout=None, stderr=lf, stdin=subprocess.DEVNULL)
@@ -1142,8 +1177,10 @@ def upscale_torch_esr(indir, outdir, n, weights, scale):
                 break
     if p.returncode == 0 and count_files(outdir) == n:
         return True
-    FALLBACK["esr_torch"] = True
-    say("\n      upscaler: switching to the standard upscaler program for the rest of this video…")
+    if device == "mps":
+        FALLBACK["esr_torch"] = True
+    else:
+        FALLBACK["esr_cpu_failed"] = True
     shutil.rmtree(outdir, ignore_errors=True)
     outdir.mkdir(parents=True, exist_ok=True)
     return False
@@ -1157,6 +1194,19 @@ def upscale(indir, outdir, model, scale):
             and torch_weights.exists() and ESR_TORCH_SCRIPT.exists()):
         if upscale_torch_esr(indir, outdir, n, torch_weights, scale):
             return
+    if (model == "realesrgan-x2plus" and not FALLBACK["esr"] and not FALLBACK.get("esr_cpu_failed")
+            and torch_weights.exists() and ESR_TORCH_SCRIPT.exists()):
+        # The same network on the processor: the same picture, just slower. (The ncnn
+        # program has only the 4x network, which draws a little more of its own detail.)
+        if not FALLBACK["esr_cpu"]:
+            say("\n      upscaler: the graphics chip isn't available to it, using the processor for the rest of this video (slower, same picture)…")
+        FALLBACK["esr_cpu"] = True
+        if upscale_torch_esr(indir, outdir, n, torch_weights, scale, device="cpu"):
+            return
+        FALLBACK["esr_cpu"] = False
+    if torch_weights and not FALLBACK["esr"] and not FALLBACK.get("ncnn_said"):
+        FALLBACK["ncnn_said"] = True
+        say("\n      upscaler: switching to the standard upscaler program for the rest of this video…")
     if model == "realesrgan-x2plus":
         # The ncnn program has no 2x model of this kind: it does 4x, and the next step
         # shrinks that to the right size
@@ -1665,12 +1715,40 @@ def time_breakdown(times, total):
     return ", ".join(parts)
 
 
-def disk_check(path, need_bytes):
+# Seconds per million pixels per frame on an Apple M-series Mac, measured while testing
+EST_CLEANUP, EST_X2, EST_X4, EST_RIFE, EST_ENCODE = 1.5, 1.6, 6.0, 0.06, 0.012
+
+
+def estimate_seconds(plan, window, W, H, base, out_fps):
+    """A rough time for the whole job, from the measured speeds above."""
+    n_in = float(window["dur"]) * float(base)
+    n_out = float(window["dur"]) * float(out_fps)
+    mp_in = plan["src_size"][0] * plan["src_size"][1] / 1e6
+    mp_out = W * H / 1e6
+    t = 0.0
+    if (plan.get("cleanup") or {}).get("strength"):
+        t += EST_CLEANUP * mp_in * n_in
+    if plan["ai_model"]:
+        t += (EST_X2 if plan["ai_model"] == "realesrgan-x2plus" else EST_X4) * mp_in * n_in
+    if plan["interp"]:
+        t += EST_RIFE * mp_out * n_out
+    elif plan.get("fill_gaps"):
+        t += EST_RIFE * mp_out * n_out * 0.3     # only where the camera skipped frames, if it did
+    return t + EST_ENCODE * mp_out * n_out + 10
+
+
+def fmt_estimate(sec):
+    if sec < 3600:
+        return f"{max(1, round(sec / 60))} min"
+    h = sec / 3600
+    return f"{h:.1f} hours".replace(".0 hours", " hours") if h < 10 else f"{round(h)} hours"
+
+
+def disk_check(path, need_bytes, hint="Free up space, or use --chunk-seconds 4 to use less temporary space."):
     free = shutil.disk_usage(path).free
     if free < need_bytes:
-        raise Stop(f"Not enough free disk space. This needs about {need_bytes / 1e9:.0f} GB free "
-                   f"next to the output file, and there are {free / 1e9:.0f} GB.\n"
-                   f"Free up space, or use --chunk-seconds 4 to use less temporary space.")
+        raise Stop(f"Not enough free disk space. This needs about {need_bytes / 1e9:.1f} GB free "
+                   f"next to the output file, and there are {free / 1e9:.1f} GB.\n{hint}")
 
 
 def enhance_one(src, args):
@@ -1794,8 +1872,8 @@ def enhance_one(src, args):
         step(f"dark video → brightness lifted (middle grey {t['mid_before']:.2f} → {t['mid_after']:.2f}),"
              " one steady setting for the whole clip")
     if plan.get("zones"):
-        step(f"dark areas (about {plan.get('dark_share', 0) * 100:.0f}% of the picture) → lifted area by area, "
-             "bright areas left as they are" + (" (--shadows strong)" if args.shadows == "strong" else ""))
+        step(f"areas in shade (about {plan.get('dark_share', 0) * 100:.0f}% of the picture) → lifted area by area; "
+             "well-lit areas, and dark things in them, left as they are" + (" (--shadows strong)" if args.shadows == "strong" else ""))
     if plan["color"]:
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
@@ -1822,6 +1900,13 @@ def enhance_one(src, args):
         if au["nr"]:
             bits.insert(0, "hiss reduced")
         step("sound: " + ", ".join(bits))
+    est = estimate_seconds(plan, window, W, H, base, out_fps)
+    if est >= 60:
+        say(f"  Estimated time: about {fmt_estimate(est)}" + (" (longer with face repair)" if plan["faces"] else "")
+            + " on a recent Mac; older Macs take longer.")
+        if est > 2 * 3600:
+            say("  That's a long job: keep the Mac plugged in and awake. To see the result first, try\n"
+                "  --preview (10 seconds), and to go faster, --model fast (no AI upscale) or --res 720.")
     if args.dry_run:
         say("\n  (--dry-run: nothing was processed)")
         if not args.keep_temp and not work_existed:
@@ -1847,8 +1932,11 @@ def enhance_one(src, args):
         cmd += ["-map", "0:v:0", "-vf", plan["pre_filters"], "-c:v", "ffv1", "-level", "3", "-g", "1",
                 "-slices", "4", "-an", "-sn", "-dn", prep.resolve()]
         cmd[cmd.index(src)] = src.resolve()
-        est = a["size"][0] * a["size"][1] * 0.9 * float(base) * window["dur"]
-        disk_check(out.parent, est)
+        # The lossless copy measured about 0.3 bytes per pixel per frame; 0.5 leaves room
+        # for very noisy video, which packs less well
+        est = a["size"][0] * a["size"][1] * 0.5 * float(base) * window["dur"]
+        disk_check(out.parent, est, "Free up space, or work on part of the video (--preview --start SECONDS "
+                                    "--preview-seconds LENGTH).")
         run(cmd, "Cleaning up the picture", cwd=work)
         (work / "prep.done").write_text("ok")
     n_frames = frame_count(prep)
@@ -1860,7 +1948,7 @@ def enhance_one(src, args):
         if state["repeats"]:
             r = state["repeats"].count("1")
             if r:
-                say(f"      the camera skipped {r} of {n_frames} frames"
+                say(f"      {r} of {n_frames} frames repeat the picture before (the camera skipped them, or nothing moved)"
                     + ("; in-between frames will fill those gaps" if plan["interp"] or plan.get("fill_gaps")
                        else "; each gap repeats the last real picture"))
         save_state()
@@ -2092,6 +2180,7 @@ def write_summary(src, out, info, plan, state, loud, window, took):
     elif plan["ai_model"]:
         m = plan["ai_model"]
         done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else
+                    f"AI upscale ({m}, on the processor)" if FALLBACK["esr_cpu"] else
                     f"AI upscale ({ncnn_model(m) if (m == 'realbasicvsr' or FALLBACK['esr_torch']) else m})")
     if plan["ai_model"]:
         done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
@@ -2264,7 +2353,17 @@ def parse_args(argv):
     return args
 
 
+def use_full_ffmpeg():
+    """Homebrew's ffmpeg-full (installed on purpose, for HDR video) is the same ffmpeg with
+    more filters; it isn't linked into the PATH, so put it first when it's there."""
+    for d in ("/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"):
+        if os.path.exists(os.path.join(d, "ffmpeg")) and os.path.exists(os.path.join(d, "ffprobe")):
+            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            return
+
+
 def main(argv=None):
+    use_full_ffmpeg()
     argv = list(sys.argv[1:] if argv is None else argv)
     # A video whose name starts with "-" would be read as an option: point at it as ./name
     argv = ["./" + v if v.startswith("-") and os.path.isfile(v) else v for v in argv]
@@ -2280,6 +2379,12 @@ def main(argv=None):
             say(f"\n❌ {e}")
             if LOG and Path(LOG).exists():
                 say(f"   Full details: {LOG}")
+                work = Path(LOG).parent
+                size = sum(f.stat().st_size for f in work.rglob("*") if f.is_file())
+                if size > 200e6:
+                    say(f"   The unfinished work ({size / 1e9:.1f} GB) is in the hidden folder {work}\n"
+                        "   Running the same command again carries on from it; to free the space instead:\n"
+                        f"   rm -rf {shlex.quote(str(work))}")
         except KeyboardInterrupt:
             say("\n\n⏸  Stopped. Run the same command again to carry on from where it stopped.")
             return 130

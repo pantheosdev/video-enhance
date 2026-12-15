@@ -95,22 +95,56 @@ def guided(cv2, I, p, r, eps):
     return cv2.boxFilter(a, -1, k) * I + cv2.boxFilter(b, -1, k)
 
 
-def lift_dark_zones(np, cv2, rgb, z):
-    """rgb: float32 HxWx3 in 0..1. Each area's own brightness is measured (smoothed, but
-    not across strong edges such as a window frame, so bright areas don't leave a glow
-    around them). Areas darker than z["target"] get a lift that grows the darker they are,
-    up to z["max"] times; brighter areas are left alone. Inside an area everything gets
-    the same lift, so faces and shapes keep their own contrast."""
+def zone_gain(np, cv2, small, z):
+    """The lift for each area of a small (about 180 px tall) brightness picture, 0..1:
+    areas darker than z["target"] as a whole get a lift that grows the darker they are,
+    up to z["max"] times, scaled by z["weight"] (how sure the analysis is that the dark
+    areas are shade, see shade_score; one value for the whole video, so it is steady).
+    Returns the gain (1 = left alone), same size as small."""
     target, amount, gmax = z.get("target", 0.40), z.get("amount", 0.6), z.get("max", 3.0)
-    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
-    h, w = lum.shape
-    f = max(1, int(round(min(h, w) / 180)))          # zones are worked out at about 180 px tall
-    small = cv2.resize(lum, (max(w // f, 8), max(h // f, 8)), interpolation=cv2.INTER_AREA)
     # Areas about 1/5 of the picture tall: a whole head and body gets one lift, so hair
     # isn't lifted apart from the face (smaller areas changed how faces looked)
     r = max(2, int(round(min(small.shape) / z.get("size", 5))))
     base = guided(cv2, small, small, r, 0.004)
-    gain = np.clip(np.power(target / np.maximum(base, 0.02), amount), 1.0, gmax).astype(np.float32)
+    gain = np.clip(np.power(target / np.maximum(base, 0.02), amount), 1.0, gmax)
+    return (1.0 + (gain - 1.0) * z.get("weight", 1.0)).astype(np.float32)
+
+
+def shade_score(np, cv2, small, dark=0.25, size=5):
+    """How bright the brightest things near the dark areas are (0..1), or None if there
+    are no dark areas. In a well-lit room a black shirt or dark hair sits next to a face
+    or a wall in full light (about 0.65 and up); in shade even the brightest things
+    nearby (faces, white clothes) are dim (about 0.45). Lights and windows (near white)
+    don't count, or a person in front of a window would never count as in shade."""
+    r = max(2, int(round(min(small.shape) / size)))
+    base = guided(cv2, small, small, r, 0.004)
+    mask = base < dark
+    if mask.mean() < 0.02:
+        return None
+    s = cv2.GaussianBlur(small, (0, 0), 1.5)
+    s = np.where(s > 0.92, 0.0, s).astype(np.float32)
+    rr = max(2, int(round(min(small.shape) / 4)))
+    near = cv2.dilate(s, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rr + 1, 2 * rr + 1)))
+    near = cv2.blur(near, (rr, rr))
+    return float(np.median(near[mask]))
+
+
+def small_lum(np, cv2, lum):
+    h, w = lum.shape
+    f = max(1, int(round(min(h, w) / 180)))          # zones are worked out at about 180 px tall
+    return cv2.resize(lum, (max(w // f, 8), max(h // f, 8)), interpolation=cv2.INTER_AREA)
+
+
+def lift_dark_zones(np, cv2, rgb, z):
+    """rgb: float32 HxWx3 in 0..1. Each area's own brightness is measured (smoothed, but
+    not across strong edges such as a window frame, so bright areas don't leave a glow
+    around them). Areas in shade (see zone_gain) get a lift that grows the darker they
+    are, up to z["max"] times; well-lit areas are left alone, dark things in them too.
+    Inside an area everything gets the same lift, so faces and shapes keep their own
+    contrast."""
+    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    h, w = lum.shape
+    gain = zone_gain(np, cv2, small_lum(np, cv2, lum), z)
     gain = cv2.resize(gain, (w, h), interpolation=cv2.INTER_LINEAR)
     if float(gain.max()) <= 1.01:
         return rgb, 1.0
