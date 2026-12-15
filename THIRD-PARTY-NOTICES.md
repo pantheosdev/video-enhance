@@ -8,7 +8,7 @@ downloads tools and model files from their official release pages. Their licence
 | SCUNet network code (`video-enhance/restore_arch.py`) and weights | AI clean-up | https://github.com/cszn/SCUNet, weights from https://github.com/cszn/KAIR releases (Kai Zhang et al.) | Apache License 2.0 (code), KAIR: MIT |
 | SRVGGNetCompact code (`video-enhance/restore_arch.py`) | | https://github.com/xinntao/Real-ESRGAN (Xintao Wang) | BSD 3-Clause |
 | RealBasicVSR network (`video-enhance/vsr_arch.py`) and weights | `--model video` | https://github.com/ckkelvinchan/RealBasicVSR, MMEditing (Kelvin C.K. Chan et al., OpenMMLab) | Apache License 2.0 |
-| Real-ESRGAN (ncnn program, models, backup weights) | AI upscaling | https://github.com/xinntao/Real-ESRGAN (Xintao Wang) | BSD 3-Clause |
+| Real-ESRGAN (ncnn program, models, x4plus and x2plus weights) | AI upscaling (the x2plus weights for the 2× upscaler and the backup) | https://github.com/xinntao/Real-ESRGAN (Xintao Wang) | BSD 3-Clause |
 | RRDBNet network code (`video-enhance/esr_arch.py`) | AI upscaling on the graphics chip, and the backup upscaler | BasicSR, https://github.com/XPixelGroup/BasicSR (Xintao Wang et al.) | Apache License 2.0 |
 | rife-ncnn-vulkan and the RIFE v4.6 model | in-between frames | https://github.com/nihui/rife-ncnn-vulkan, https://github.com/hzwer/Practical-RIFE | MIT |
 | CodeFormer (code, face detection and parsing weights) | `--faces` only (nothing else uses its code) | https://github.com/sczhou/CodeFormer (S-Lab, Nanyang Technological University) | S-Lab License 1.0: **non-commercial use only** |

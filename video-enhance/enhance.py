@@ -17,7 +17,7 @@ import time
 from fractions import Fraction
 from pathlib import Path
 
-VERSION = "2.2"
+VERSION = "2.3"
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
 ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
@@ -32,6 +32,15 @@ RESTORE_SCRIPT = HERE / "restore.py"
 VSR_SCRIPT = HERE / "upscale_vsr.py"
 ESR_TORCH_SCRIPT = HERE / "upscale_esr.py"
 ESR_TORCH_WEIGHTS = TOOLS / "upscale" / "RealESRGAN_x4plus.pth"
+# Up to this much enlargement the 2x network is used: about 4x faster, and on test clips
+# it kept faces at least as well (a 4x result shrunk this much gains nothing over it)
+ESR_X2_MAX = 2.25
+# Dark zones: areas darker than this (0..1) as a whole count as dark. Lifting starts when
+# at least DARK_ZONE_MIN of the picture is in such areas. The settings go to restore.py.
+DARK_ZONE, DARK_ZONE_MIN = 0.25, 0.05
+ZONE_SIZE = 5      # an area is about 1/5 of the picture's height: a whole head and body, not hair apart from face
+ZONES = {"auto": {"target": 0.42, "amount": 0.7, "max": 3.0},
+         "strong": {"target": 0.5, "amount": 0.9, "max": 4.0}}
 ESR_STALL_SECONDS = 180   # no new frame for this long: the graphics chip is stuck, use the ncnn program
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
@@ -374,8 +383,9 @@ def analyse_video(src, info, vs, window, args):
     if rgbs:
         lum = np.stack(rgbs).astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32) / 255.0
         a["l_lo"], a["l_mid"], a["l_hi"] = (float(v) for v in np.percentile(lum, [0.5, 50, 99.8]))
+        a["zone_pct"] = zone_levels(np, lum)
     else:
-        a.update(l_lo=0.05, l_mid=0.45, l_hi=0.95)
+        a.update(l_lo=0.05, l_mid=0.45, l_hi=0.95, zone_pct=None)
 
     # How hard the video was squeezed: bits per pixel per frame. Phone and camera footage
     # at a sensible size is about 0.1-0.3; cheap security cameras are often far lower.
@@ -424,6 +434,38 @@ def solve_lift(m, target):
 
 def curve(x, k):
     return math.log1p(k * x) / math.log1p(k) if k > 1e-3 else x
+
+
+def zone_levels(np, lum):
+    """How bright each area of the picture is as a whole, measured the way restore.py
+    measures its zones: the 0th, 5th, ... 100th percentile over the sample frames.
+    lum: frames x H x W, 0..1. None if it can't be measured."""
+    try:
+        import cv2
+        sys.path.insert(0, str(HERE))
+        from restore import guided
+    except ImportError:
+        return None
+    bases = []
+    for l in lum:
+        l = np.ascontiguousarray(l, np.float32)
+        bases.append(guided(cv2, l, l, max(2, int(round(min(l.shape) / ZONE_SIZE))), 0.004).ravel())
+    return [round(float(v), 4) for v in np.percentile(np.concatenate(bases), range(0, 101, 5))]
+
+
+def dark_zone_share(a, tone):
+    """Share of the picture (0..1) in areas still darker than DARK_ZONE after the
+    whole-picture brightness curve (if any): a backlit room, a corner the light doesn't reach."""
+    pct = a.get("zone_pct")
+    if not pct:
+        return 0.0
+    np = np_mod()
+    v = np.array(pct, np.float32)
+    if tone:
+        sys.path.insert(0, str(HERE))
+        from restore import tone_lum
+        v = tone_lum(np, v, tone)
+    return float(np.interp(DARK_ZONE, v, np.linspace(0, 1, len(v)))) if v[0] < DARK_ZONE else 0.0
 
 
 def tone_plan(a, cleaned=False):
@@ -724,7 +766,10 @@ def build_plan(src, info, args, window):
     if interp and ratio.denominator > 50:
         ratio = ratio.limit_denominator(50)
         target = base * ratio
-    plan.update(bwdif=bwdif_mode, base_fps=str(base), out_fps=str(target), interp=interp, ratio=str(ratio))
+    plan.update(bwdif=bwdif_mode, base_fps=str(base), out_fps=str(target), interp=interp, ratio=str(ratio),
+                # Frames the camera skipped get in-between frames even when the frame rate
+                # stays the same (an evidence copy repeats the last real picture instead)
+                fill_gaps=not args.evidence)
 
     # --- size decisions (frame size after deinterlace + square pixels)
     w, h = a["size"]
@@ -756,7 +801,8 @@ def build_plan(src, info, args, window):
         if model == "video":
             ai = ("realbasicvsr", 4)
         elif model == "real":
-            ai = ("realesrgan-x4plus", 4)
+            ai = (("realesrgan-x2plus", 2) if s <= ESR_X2_MAX and not args.ai_4x and BACKUP_WEIGHTS.exists()
+                  else ("realesrgan-x4plus", 4))
         elif model == "anime":
             ai = ("realesrgan-x4plus-anime", 4)
         else:
@@ -793,6 +839,14 @@ def build_plan(src, info, args, window):
             elif not lit:
                 tone = None
     plan["tone"] = tone
+    plan["zones"] = None
+    plan["dark_share"] = dark_zone_share(a, tone)
+    # Video that is dark all over gets the whole-picture lift above, which is made for it;
+    # this is for light that is uneven (a backlit room, a corner the light doesn't reach).
+    # On top of the night lift it changed how faces looked in testing, so only on request.
+    if args.shadows != "off" and not args.no_color and (
+            args.shadows == "strong" or (not tone and plan["dark_share"] >= DARK_ZONE_MIN)):
+        plan["zones"] = ZONES[args.shadows]
     deblock = None
     # The AI clean-up removes blocks far better than the old filter, which only blurs them
     if args.denoise != "off" and not strength:
@@ -858,13 +912,18 @@ def build_plan(src, info, args, window):
     colfx = []       # colour fixes; after the AI clean-up when that runs, so they don't boost speckles
     if not args.no_color:
         lo_t, hi_t = 16, 235     # measured on frames ffmpeg already turned into TV range
-        span = max(a["y_hi"] - a["y_lo"], 1)
+        y_lo = a["y_lo"]
+        if plan.get("zones"):
+            # With dark areas to lift, the black point stays put: moving it down (to clear
+            # haze) crushes the detail in those areas, and the lift can't bring it back
+            y_lo = min(y_lo, lo_t + 4)
+        span = max(a["y_hi"] - y_lo, 1)
         gain = min((hi_t - lo_t) / span, 1.25)
         exprs = {}
-        if not tone and (gain > 1.04 or a["y_lo"] > lo_t + 10 or a["y_hi"] < hi_t - 12):
+        if not tone and (gain > 1.04 or y_lo > lo_t + 10 or a["y_hi"] < hi_t - 12):
             gain = max(gain, 1.0)
             new_lo = lo_t + max(0.0, (hi_t - lo_t) - gain * span) / 2
-            exprs["y"] = f"clip((val-{a['y_lo']:.2f})*{gain:.4f}+{new_lo:.2f},{lo_t},{hi_t})"
+            exprs["y"] = f"clip((val-{y_lo:.2f})*{gain:.4f}+{new_lo:.2f},{lo_t},{hi_t})"
             color_desc.append("levels")
         du, dv = a["u_off"], a["v_off"]
         # At night the colour of the light (street lamps) is part of the scene, so leave it
@@ -883,7 +942,9 @@ def build_plan(src, info, args, window):
             colfx.append(f"eq=saturation={1.12 if a['chroma'] < 6 else 1.06}")
             color_desc.append("faded colours")
     plan["color"] = color_desc
-    if not strength:
+    if not strength or plan.get("zones"):
+        # (with dark areas to lift, the colour fixes come first, so they can't darken the
+        # lifted areas again)
         pre += colfx
         colfx = []
     pre.append("format=yuv420p10le" if a.get("bits", 8) > 8 else "format=yuv420p")
@@ -1055,12 +1116,12 @@ def gpu_problem(out):
     return any(e in low for e in GPU_ERRORS)
 
 
-def upscale_torch_esr(indir, outdir, n):
-    """Real-ESRGAN x4plus through PyTorch on the graphics chip: the same network and
-    weights as the ncnn program, about twice as fast on a Mac. True if it did every
-    frame; False (and the ncnn program is used from then on) if anything went wrong."""
-    cmd = [sys.executable, str(ESR_TORCH_SCRIPT), str(indir), str(outdir), "--weights", str(ESR_TORCH_WEIGHTS),
-           "--device", "mps", "--require-gpu"]
+def upscale_torch_esr(indir, outdir, n, weights, scale):
+    """Real-ESRGAN x4plus (or x2plus) through PyTorch on the graphics chip: x4plus is the
+    same network and weights as the ncnn program, about twice as fast on a Mac. True if it
+    did every frame; False (and the ncnn program is used from then on) if anything went wrong."""
+    cmd = [sys.executable, str(ESR_TORCH_SCRIPT), str(indir), str(outdir), "--weights", str(weights),
+           "--scale", str(scale), "--device", "mps", "--require-gpu"]
     log("\n$ " + " ".join(cmd))
     with open(LOG, "a") as lf:
         p = subprocess.Popen(cmd, stdout=None, stderr=lf, stdin=subprocess.DEVNULL)
@@ -1091,10 +1152,15 @@ def upscale_torch_esr(indir, outdir, n):
 def upscale(indir, outdir, model, scale):
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
-    if (model == "realesrgan-x4plus" and not FALLBACK["esr_torch"] and not FALLBACK["esr"]
-            and ESR_TORCH_WEIGHTS.exists() and ESR_TORCH_SCRIPT.exists()):
-        if upscale_torch_esr(indir, outdir, n):
+    torch_weights = {"realesrgan-x4plus": ESR_TORCH_WEIGHTS, "realesrgan-x2plus": BACKUP_WEIGHTS}.get(model)
+    if (torch_weights and not FALLBACK["esr_torch"] and not FALLBACK["esr"]
+            and torch_weights.exists() and ESR_TORCH_SCRIPT.exists()):
+        if upscale_torch_esr(indir, outdir, n, torch_weights, scale):
             return
+    if model == "realesrgan-x2plus":
+        # The ncnn program has no 2x model of this kind: it does 4x, and the next step
+        # shrinks that to the right size
+        model, scale = "realesrgan-x4plus", 4
     if not FALLBACK["esr"]:
         out = run([ESR_BIN, "-i", indir, "-o", outdir, "-n", model, "-s", scale, "-m", ESR_MODELS, "-f", "png"],
                   "AI upscaling (Real-ESRGAN)", check=False)
@@ -1110,6 +1176,12 @@ def upscale(indir, outdir, model, scale):
         shutil.rmtree(outdir, ignore_errors=True)
         outdir.mkdir(parents=True, exist_ok=True)
     upscale_backup(indir, outdir, n)
+
+
+def ncnn_model(m):
+    """The ncnn program's model that stands in for `m` (it has no 2x x2plus, and the video
+    upscaler falls back to the photo one)."""
+    return "realesrgan-x4plus" if m in ("realbasicvsr", "realesrgan-x2plus") else m
 
 
 def upscale_backup(indir, outdir, n):
@@ -1157,6 +1229,8 @@ def restore(indir, outdir, plan, tones=None):
             args += ["--tone", json.dumps(tones[0])]
     elif plan["tone"]:
         args += ["--tone", json.dumps(plan["tone"])]
+    if plan.get("zones"):
+        args += ["--zones", json.dumps(plan["zones"])]
     dev = torch_step(args, "clean-up", outdir, n, ("cpu",) if FALLBACK["restore_cpu"] else ("auto", "cpu"))
     if dev is None:
         raise Stop(f"The AI clean-up failed. Details are in {LOG}.\n"
@@ -1517,24 +1591,43 @@ def process_audio(src, plan, window, workdir):
         snr = ((aplan.get("analysis") or {}).get("snr"))
         most = 99.0 if (snr is None or snr >= 25) else 20.0 if snr >= 10 else 10.0
         target = min(-16.0, round(float(stats["input_i"]) + most, 1))
-        ln = (f"loudnorm=I={target}:TP=-1:LRA=11:measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
-              f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
-              f":offset={stats['target_offset']}:linear=true:print_format=json")
-        chain = chain + "," + ln
+        # Near-silent sound can come back with "inf" or "-inf" in the measurement; loudnorm
+        # refuses those, so they are left out (it then measures for itself) or set to 0
+        meas = {k: finite(stats.get(k)) for k in ("input_i", "input_tp", "input_lra", "input_thresh")}
+        ln = f"loudnorm=I={target}:TP=-1:LRA=11"
+        if None not in meas.values():
+            ln += (f":measured_I={meas['input_i']}:measured_TP={meas['input_tp']}:measured_LRA={meas['input_lra']}"
+                   f":measured_thresh={meas['input_thresh']}:offset={finite(stats.get('target_offset')) or 0}"
+                   ":linear=true")
+        chain = chain + "," + ln + ":print_format=json"
     o, e = run(base + ["-af", chain + ",apad=pad_dur=3", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out],
                "Cleaning the sound", capture=True)
     after = measure_loudness(out)
     # loudnorm can fall short of the target (very quiet sound with a few loud peaks, or
     # short clips). Then lift the rest of the way with a plain gain and a peak limiter.
-    if (stats and after and after.get("input_i") not in ("-inf", "inf") and float(stats["input_i"]) > -70
-            and abs(float(after["input_i"]) - target) > 1.5):
-        gain = max(min(target - float(after["input_i"]), 20.0), -20.0)
+    # Near-silent sound is too quiet for it to measure at all ("-inf"): then it changed
+    # nothing, and the level it started from is used instead
+    before_i = finite((stats or {}).get("input_i"))
+    now_i = finite((after or {}).get("input_i"))
+    if now_i is None:
+        now_i = before_i
+    if before_i is not None and before_i > -70 and now_i is not None and abs(now_i - target) > 1.5:
+        gain = max(min(target - now_i, 20.0), -20.0)
         run(base + ["-af", chain + f",volume={gain:.2f}dB,alimiter=limit=0.89:level=disabled,apad=pad_dur=3",
                     "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out], "Evening out the loudness", capture=True)
         after = measure_loudness(out)
     if after:
         after = dict(after, output_i=after.get("input_i"))
     return out, {"before": stats, "after": after, "target": target}
+
+
+def finite(v):
+    """A measured number, or None if it is missing, not a number, or infinite."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def measure_loudness(path):
@@ -1640,7 +1733,7 @@ def enhance_one(src, args):
                                                    "evidence",
                                                    "keep_audio", "no_audio",
                                                    "face_fidelity",
-                                                   "ai_mix", "ai_free", "grain", "denoise", "no_color", "sharpen",
+                                                   "ai_mix", "ai_free", "ai_4x", "shadows", "grain", "denoise", "no_color", "sharpen",
                                                    "chunk_seconds", "crf")}}
     state_file = work / "state.json"
     time_before = 0.0
@@ -1700,6 +1793,9 @@ def enhance_one(src, args):
         t = plan["tone"]
         step(f"dark video → brightness lifted (middle grey {t['mid_before']:.2f} → {t['mid_after']:.2f}),"
              " one steady setting for the whole clip")
+    if plan.get("zones"):
+        step(f"dark areas (about {plan.get('dark_share', 0) * 100:.0f}% of the picture) → lifted area by area, "
+             "bright areas left as they are" + (" (--shadows strong)" if args.shadows == "strong" else ""))
     if plan["color"]:
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
@@ -1765,9 +1861,14 @@ def enhance_one(src, args):
             r = state["repeats"].count("1")
             if r:
                 say(f"      the camera skipped {r} of {n_frames} frames"
-                    + ("; in-between frames will fill those gaps" if plan["interp"] else ""))
+                    + ("; in-between frames will fill those gaps" if plan["interp"] or plan.get("fill_gaps")
+                       else "; each gap repeats the last real picture"))
         save_state()
     repeats = state.get("repeats")
+    # In-between frames run when the frame rate goes up, and also just to fill the gaps
+    # where the camera skipped frames (at the same frame rate)
+    motion = bool(plan["interp"] or (plan.get("fill_gaps") and repeats and "1" in repeats))
+    state["filled_gaps"] = bool(motion and repeats and "1" in repeats)
     if "chunks" not in state:
         cuts = scene_cuts(prep, base, n_frames)
         state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds, repeats)
@@ -1803,12 +1904,12 @@ def enhance_one(src, args):
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir()
         n = ch["end"] - ch["start"]
-        count = n + (1 if (plan["interp"] and ch["overlap"]) else 0)
+        count = n + (1 if (motion and ch["overlap"]) else 0)
         head = tail = 0
         if plan["ai_model"] == "realbasicvsr":       # give the video upscaler history across part edges
             head = min(VSR_CONTEXT, ch["start"])
             tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
-        need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone"))
+        need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
         extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
                 deep=need_restore and a.get("bits", 8) > 8)   # only restore.py reads 16-bit frames
         cur = tmp / "in"
@@ -1868,13 +1969,13 @@ def enhance_one(src, args):
                 shutil.rmtree(anchor, ignore_errors=True)
             state.setdefault("face_stats_by_part", {})[str(ci)] = fs
             timer.add("faces", tk)
-        if plan["ai_model"] == "realbasicvsr" and repeats and plan["interp"]:
+        if plan["ai_model"] == "realbasicvsr" and repeats and motion:
             pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
             if len(pos) == count:
                 pos = None
             else:
                 compact_frames(cur, pos)
-        if plan["interp"]:
+        if motion:
             tk = time.time()
             m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos)
             timer.add("motion", tk)
@@ -1967,8 +2068,11 @@ def write_summary(src, out, info, plan, state, loud, window, took):
         ("File size", mb(src) if not window["limited"] else "(part)", mb(out)),
     ]
     if ia or oa:
-        before_l = f"{float(loud['before']['input_i']):.1f} LUFS" if loud and loud.get("before") else "?"
-        after_l = f"{float(loud['after']['output_i']):.1f} LUFS" if loud and loud.get("after") else "?"
+        def lufs(v):
+            f = finite(v)
+            return f"{f:.1f} LUFS" if f is not None else ("too quiet" if v is not None else "?")
+        before_l = lufs((loud or {}).get("before", {}).get("input_i") if loud and loud.get("before") else None)
+        after_l = lufs((loud or {}).get("after", {}).get("output_i") if loud and loud.get("after") else None)
         if before_l != "?" or after_l != "?":
             rows.append(("Sound loudness", before_l, after_l))
         rows.append(("Sound format", f"{ia.get('codec_name')} {ia.get('sample_rate', '?')} Hz" if ia else "none",
@@ -1986,8 +2090,9 @@ def write_summary(src, out, info, plan, state, loud, window, took):
     if plan["ai_model"] == "realbasicvsr" and not FALLBACK["vsr"]:
         done.append("video AI upscale (RealBasicVSR)")
     elif plan["ai_model"]:
+        m = plan["ai_model"]
         done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else
-                    f"AI upscale ({'realesrgan-x4plus' if plan['ai_model'] == 'realbasicvsr' else plan['ai_model']})")
+                    f"AI upscale ({ncnn_model(m) if (m == 'realbasicvsr' or FALLBACK['esr_torch']) else m})")
     if plan["ai_model"]:
         done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
                      else ", kept to the video's own shapes and detail")
@@ -1997,8 +2102,12 @@ def write_summary(src, out, info, plan, state, loud, window, took):
                        if fstats.get("skipped_small") else ""))
     if plan["interp"]:
         done.append("AI in-between frames")
+    elif state.get("filled_gaps"):
+        done.append("frames the camera skipped filled with AI in-between frames")
     if plan["denoise"] != "off":
         done.append(f"{plan['denoise']} noise clean-up")
+    if plan.get("zones"):
+        done.append("dark areas lifted")
     if plan.get("tone"):
         done.append("brightness lift in the dark parts" if plan.get("tone_phases") else
                     "night brightness lift" if plan["tone"]["mid_before"] < 0.18 else "brightness lift")
@@ -2009,13 +2118,16 @@ def write_summary(src, out, info, plan, state, loud, window, took):
         if plan["audio"]["nr"]:
             done.append("hiss reduced")
         after = (loud or {}).get("after") or {}
-        try:
-            quiet = float((loud or {}).get("target", -16)) < -16.5
-            done.append(f"loudness evened out (now {float(after['output_i']):.0f} LUFS"
-                        + ("; very quiet recording, so lifted only part of the way to keep the "
-                           "background noise down)" if quiet else ")"))
-        except (KeyError, TypeError, ValueError):
-            done.append("loudness evened out")
+        now = finite(after.get("output_i"))
+        quiet = float((loud or {}).get("target", -16)) < -16.5
+        if now is None or now < -50:
+            done.append("sound left almost as it was (it is nearly silent here: only background noise, "
+                        "which isn't turned up)")
+        elif quiet:
+            done.append(f"loudness evened out (now {now:.0f} LUFS; very quiet recording, so lifted only part "
+                        "of the way to keep the background noise down)")
+        else:
+            done.append(f"loudness evened out (now {now:.0f} LUFS)")
     lines.append("  Done: " + ("; ".join(done) if done else
                                "plain resize only (no AI, nothing added)" if not plan.get("ai_model")
                                else "re-encoded only"))
@@ -2037,7 +2149,7 @@ def check_tools(plan):
             raise Stop(f"{tool} is not installed. Run install.sh first.")
     import importlib.util
     torch_ok = importlib.util.find_spec("torch") is not None
-    if (plan.get("cleanup") or {}).get("strength") or plan.get("tone"):
+    if (plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"):
         need_file(RESTORE_SCRIPT)
         if (plan.get("cleanup") or {}).get("strength"):
             need_file(SCUNET_WEIGHTS, "Run install.sh again, or use --cleanup off.")
@@ -2050,8 +2162,8 @@ def check_tools(plan):
         need_file(BACKUP_WEIGHTS)
     elif plan["ai_model"]:
         need_file(ESR_BIN)
-        need_file(ESR_MODELS / f"{'realesrgan-x4plus' if plan['ai_model'] == 'realbasicvsr' else plan['ai_model']}.param")
-    if plan["interp"]:
+        need_file(ESR_MODELS / f"{ncnn_model(plan['ai_model'])}.param")
+    if plan["interp"] or plan.get("fill_gaps"):
         need_file(RIFE_BIN)
         need_file(RIFE_MODEL / "flownet.param")
     if plan["faces"]:
@@ -2093,6 +2205,14 @@ def parse_args(argv):
                    help="AI removal of compression speckles, blocks and noise before upscaling (default auto)")
     p.add_argument("--ai-mix", type=float, default=1.0,
                    help="1.0 = all AI detail (default). Lower, like 0.75, keeps more of the original look")
+    p.add_argument("--shadows", choices=["auto", "strong", "off"], default="auto",
+                   help="dark areas (a backlit room, a corner the light doesn't reach): auto (default) lifts "
+                        "them when there are any, area by area, leaving bright areas as they are; strong "
+                        "lifts them more; off leaves them")
+    p.add_argument("--ai-4x", action="store_true",
+                   help="always use the 4x AI upscaler. By default the 2x one is used when the video grows "
+                        f"by up to {ESR_X2_MAX}x: about 4x faster and as faithful in testing, but on very noisy "
+                        "night video it can leave a faint grain in plain areas like sky or walls")
     p.add_argument("--ai-free", action="store_true",
                    help="let the AI upscaler draw freely (older behaviour). By default its picture is kept "
                         "to the video's own shapes and detail strength, because left free it can add "

@@ -9,6 +9,9 @@ names to OUT_DIR. Two things happen, in this order:
 2. Brightness (optional): one steady curve for the whole clip that lifts dark
    footage without crushing blacks or blowing out lights. It is worked out by
    enhance.py from the whole clip, so it never changes from frame to frame.
+3. Dark zones (optional): areas darker than mid-grey are lifted, each as a whole,
+   while areas that are already bright stay as they are, so a backlit room or a
+   dark corner can be seen without the window turning white.
 
 Usage:
   python restore.py IN_DIR OUT_DIR [--weights scunet.pth --strength 1.0]
@@ -41,11 +44,11 @@ def pick_device(torch, wanted):
     return torch.device("cpu")
 
 
-def apply_tone(np, rgb, t):
-    """rgb: float32 HxWx3 in 0..1. Lifts brightness by one fixed curve on luminance and
-    keeps each pixel's colour; very bright colours are eased toward white instead of clipping."""
-    b, w, k, sat = t["black"], t["white"], t["k"], t.get("sat", 1.0)
-    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+def tone_lum(np, lum, t):
+    """The brightness curve itself, on luminance (0..1) only. enhance.py also uses it to
+    see which areas would still be dark after it."""
+    b, w, k = t["black"], t["white"], t["k"]
+    lum = np.asarray(lum, np.float32)
     top = float(t.get("top", 1.0))
     span = max(w - b, 1e-3)
     x = np.clip((lum - b) / span, 0.0, None)
@@ -58,6 +61,15 @@ def apply_tone(np, rgb, t):
     over = x > 1.0
     if over.any() and top < 1.0:
         y[over] = top + (1.0 - top) * np.minimum((x[over] - 1.0) / (xmax - 1.0), 1.0)
+    return y
+
+
+def apply_tone(np, rgb, t):
+    """rgb: float32 HxWx3 in 0..1. Lifts brightness by one fixed curve on luminance and
+    keeps each pixel's colour; very bright colours are eased toward white instead of clipping."""
+    sat = t.get("sat", 1.0)
+    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    y = tone_lum(np, lum, t)
     ratio = y / np.maximum(lum, 1e-4)
     # Lift the colour less than the brightness: a dark face lifted 5x with its colour
     # lifted 5x too looks sunburnt. Colour grows by the square root (about 2.2x for a 5x lift),
@@ -72,6 +84,52 @@ def apply_tone(np, rgb, t):
         c = (1.0 - yy) / np.maximum(peak[hot][:, None] - yy, 1e-4)
         out[hot] = yy + (out[hot] - yy) * np.clip(c, 0.0, 1.0)
     return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def guided(cv2, I, p, r, eps):
+    """Edge-aware smoothing of p, following the edges in I (He et al.'s guided filter)."""
+    k = (2 * r + 1, 2 * r + 1)
+    mI, mp = cv2.boxFilter(I, -1, k), cv2.boxFilter(p, -1, k)
+    a = (cv2.boxFilter(I * p, -1, k) - mI * mp) / (cv2.boxFilter(I * I, -1, k) - mI * mI + eps)
+    b = mp - a * mI
+    return cv2.boxFilter(a, -1, k) * I + cv2.boxFilter(b, -1, k)
+
+
+def lift_dark_zones(np, cv2, rgb, z):
+    """rgb: float32 HxWx3 in 0..1. Each area's own brightness is measured (smoothed, but
+    not across strong edges such as a window frame, so bright areas don't leave a glow
+    around them). Areas darker than z["target"] get a lift that grows the darker they are,
+    up to z["max"] times; brighter areas are left alone. Inside an area everything gets
+    the same lift, so faces and shapes keep their own contrast."""
+    target, amount, gmax = z.get("target", 0.40), z.get("amount", 0.6), z.get("max", 3.0)
+    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], np.float32)
+    h, w = lum.shape
+    f = max(1, int(round(min(h, w) / 180)))          # zones are worked out at about 180 px tall
+    small = cv2.resize(lum, (max(w // f, 8), max(h // f, 8)), interpolation=cv2.INTER_AREA)
+    # Areas about 1/5 of the picture tall: a whole head and body gets one lift, so hair
+    # isn't lifted apart from the face (smaller areas changed how faces looked)
+    r = max(2, int(round(min(small.shape) / z.get("size", 5))))
+    base = guided(cv2, small, small, r, 0.004)
+    gain = np.clip(np.power(target / np.maximum(base, 0.02), amount), 1.0, gmax).astype(np.float32)
+    gain = cv2.resize(gain, (w, h), interpolation=cv2.INTER_LINEAR)
+    if float(gain.max()) <= 1.01:
+        return rgb, 1.0
+    y = lum * gain
+    # Never push anything into pure white: a soft shoulder near the top
+    knee = 0.85
+    y = np.where(y > knee, knee + (1 - knee) * np.tanh((y - knee) / (1 - knee)), y)
+    ratio = y / np.maximum(lum, 1e-4)
+    # Colour is lifted a little less than brightness (as in apply_tone, but closer to it:
+    # these areas were lit, just less, and at the square root lifted areas looked washed out)
+    cgain = np.where(ratio > 1.0, np.power(np.maximum(ratio, 1e-4), 0.8), ratio)
+    out = y[..., None] + (rgb - lum[..., None]) * cgain[..., None]
+    peak = out.max(axis=2)
+    hot = peak > 1.0
+    if hot.any():
+        yy = y[hot][:, None]
+        c = (1.0 - yy) / np.maximum(peak[hot][:, None] - yy, 1e-4)
+        out[hot] = yy + (out[hot] - yy) * np.clip(c, 0.0, 1.0)
+    return np.clip(out, 0.0, 1.0).astype(np.float32), float(np.percentile(gain, 99))
 
 
 def run_tiled(torch, net, x, tile, pad):
@@ -102,6 +160,7 @@ def main():
     ap.add_argument("--weights", help="SCUNet weights; leave out to skip AI clean-up")
     ap.add_argument("--strength", type=float, default=1.0, help="0-1, how much of the AI clean-up to use")
     ap.add_argument("--tone", help="JSON brightness curve worked out by enhance.py")
+    ap.add_argument("--zones", help='JSON: lift dark zones, e.g. {"target":0.4,"amount":0.6,"max":3}')
     ap.add_argument("--tone-list", help="JSON file: one curve (or null) per frame, in frame order")
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--tile", type=int, default=768)
@@ -118,6 +177,7 @@ def main():
         fail(f"A Python package is missing ({e.name}). Run install.sh again.")
 
     tone = json.loads(args.tone) if args.tone else None
+    zones = json.loads(args.zones) if args.zones else None
     frames = sorted(glob.glob(os.path.join(args.indir, "*.png")))
     if not frames:
         fail(f"No frames found in {args.indir}")
@@ -192,6 +252,8 @@ def main():
                 ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
                 ycc[..., 1:] = cv2.GaussianBlur(ycc[..., 1:], (0, 0), cb)
                 rgb = np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
+        if zones:
+            rgb, _ = lift_dark_zones(np, cv2, rgb, zones)
         out = (np.clip(rgb, 0, 1) * 255.0 + 0.5).astype(np.uint8)[:, :, ::-1]
         ok, buf = cv2.imencode(".png", out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:

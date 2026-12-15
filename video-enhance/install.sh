@@ -310,6 +310,15 @@ if [ -f "$TOOLS/upscale/RealESRGAN_x4plus.pth" ]; then
     info "The faster upscaler can't use the graphics chip here, so the standard one will be used."
   fi
 fi
+rm -rf "$T/x2" && mkdir -p "$T/x2"
+if PYTORCH_ENABLE_MPS_FALLBACK=1 "$VENV/bin/python" "$INSTALL_DIR/upscale_esr.py" "$T/in" "$T/x2" \
+     --weights "$TOOLS/backup/RealESRGAN_x2plus.pth" --scale 2 --device mps --require-gpu >"$T/x2.log" 2>&1 \
+     && [ -f "$T/x2/00000002.png" ]; then
+  ok "2x upscaler runs on the graphics chip"
+else
+  tail -3 "$T/x2.log"
+  info "The 2x upscaler can't use the graphics chip here, so the standard one will be used."
+fi
 
 if [ -f "$TOOLS/restore/RealBasicVSR_x4.pth" ]; then
   mkdir -p "$T/vin" "$T/vout"

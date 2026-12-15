@@ -37,8 +37,9 @@ jobs:
           ffmpeg -v error -y -framerate 7.5 -i clean_a/%04d.png -vf "lutrgb=r='pow(val/255\,1.4)*255*0.6':g='pow(val/255\,1.4)*255*0.6':b='pow(val/255\,1.4)*255*0.6',noise=alls=6:allf=t,format=yuv420p" -c:v libx265 -x265-params log-level=error -b:v 400k "dim cam.mp4"
           enhance-video --cleanup off --out dim_kept.mp4 "dim cam.mp4"
           $PY "$T" clean_a/0006.png dim_kept.mp4 0.66
-          # The check must still catch the old behaviour
-          enhance-video --cleanup off --ai-free --out dim_free.mp4 "dim cam.mp4"
+          # The check must still catch the old behaviour (the 4x upscaler drawing freely;
+          # the 2x one, used here by default, paints far fewer streaks even when free)
+          enhance-video --cleanup off --ai-free --ai-4x --out dim_free.mp4 "dim cam.mp4"
           if $PY "$T" clean_a/0006.png dim_free.mp4 0.66; then echo "The check no longer catches drawn-on streaks"; exit 1; fi
       - name: Evidence copy (no AI) keeps full-range camera levels
         run: |
@@ -77,6 +78,23 @@ jobs:
           ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/timing.py" bar_enhanced.mp4 30 0
           enhance-video --preview --start 1.1 --preview-seconds 3 --fps keep --model lanczos --cleanup off --scale 2 --out bar_prev.mp4 bar.mp4
           ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/timing.py" bar_prev.mp4 15 1.1
+          # A 25 fps camera that skips frames: the frame rate stays 25, the gaps still get
+          # in-between frames (they used to repeat the last picture)
+          ffmpeg -v error -y -f lavfi -i "testsrc2=s=640x360:r=25:d=6" -vf "select='not(eq(mod(n\,5)\,1))*not(eq(mod(n\,5)\,2))'" -fps_mode vfr -c:v libx264 -pix_fmt yuv420p skip25.mp4
+          enhance-video --model lanczos --cleanup off --scale 2 skip25.mp4 | tee run25.txt
+          grep "in-between frames will fill" run25.txt
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/dropped.py" skip25_enhanced.mp4
+          ffmpeg -v error -y -f lavfi -i "color=black:s=640x360:r=25:d=6,format=gray" -vf "geq=lum='if(between(X,N*3.6,N*3.6+5),255,20)',format=yuv420p,select='not(eq(mod(n\,5)\,1))*not(eq(mod(n\,5)\,2))'" -fps_mode vfr -c:v libx264 -crf 10 -pix_fmt yuv420p bar25.mp4
+          enhance-video --model lanczos --cleanup off --no-color --scale 2 bar25.mp4
+          ~/video-enhance/venv/bin/python "$GITHUB_WORKSPACE/tests/timing.py" bar25_enhanced.mp4 25 0
+      - name: Uneven light (people in shade, bright window) - dark areas lifted, bright ones kept, faces kept
+        run: |
+          cd "$RUNNER_TEMP/t"; PY=~/video-enhance/venv/bin/python
+          $PY "$GITHUB_WORKSPACE/tests/dark_areas.py" make clean_a "shade cam.mp4"
+          enhance-video "shade cam.mp4" | tee shade.txt
+          grep "dark areas" shade.txt
+          $PY "$GITHUB_WORKSPACE/tests/dark_areas.py" check "shade cam.mp4" "shade cam_enhanced.mp4"
+          $PY "$GITHUB_WORKSPACE/tests/faithful.py" clean_a/0006.png "shade cam_enhanced.mp4" 0.66
       - name: Lights switched off halfway (bright part left alone, dark part lifted)
         run: |
           mkdir -p "$RUNNER_TEMP/lights" && cd "$RUNNER_TEMP/lights"
