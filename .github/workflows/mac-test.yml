@@ -29,6 +29,17 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/t" && time enhance-video "day cam.mp4"
           grep -i "face repair: off" "day cam_enhanced.summary.txt" || grep -i "face" "day cam_enhanced.summary.txt"
+      - name: Faces and content kept (the main rule)
+        run: |
+          cd "$RUNNER_TEMP/t"; PY=~/video-enhance/venv/bin/python; T="$GITHUB_WORKSPACE/tests/faithful.py"
+          $PY "$T" clean_a/0006.png "day cam_enhanced.mp4" 0.66
+          # Dim camera with light compression and clean-up off: where the AI used to paint streaks
+          ffmpeg -v error -y -framerate 7.5 -i clean_a/%04d.png -vf "lutrgb=r='pow(val/255\,1.4)*255*0.6':g='pow(val/255\,1.4)*255*0.6':b='pow(val/255\,1.4)*255*0.6',noise=alls=6:allf=t,format=yuv420p" -c:v libx265 -x265-params log-level=error -b:v 400k "dim cam.mp4"
+          enhance-video --cleanup off --out dim_kept.mp4 "dim cam.mp4"
+          $PY "$T" clean_a/0006.png dim_kept.mp4 0.66
+          # The check must still catch the old behaviour
+          enhance-video --cleanup off --ai-free --out dim_free.mp4 "dim cam.mp4"
+          if $PY "$T" clean_a/0006.png dim_free.mp4 0.66; then echo "The check no longer catches drawn-on streaks"; exit 1; fi
       - name: Evidence copy (no AI) keeps full-range camera levels
         run: |
           cd "$RUNNER_TEMP/t"

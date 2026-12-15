@@ -83,7 +83,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
 fi
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py enhance.sh; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py enhance.sh; do
   [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
 done
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
@@ -222,7 +222,7 @@ info "Installing PyTorch and helpers (a large download)…"
   || die "Could not install the Python packages." "Check the internet connection and run install.sh again."
 ok "Python packages installed"
 
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py enhance.sh README.md; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py enhance.sh README.md; do
   if [ -f "$HERE/$f" ] && [ "$HERE" != "$INSTALL_DIR" ]; then
     cp "$HERE/$f" "$INSTALL_DIR/$f"
   fi
@@ -279,7 +279,7 @@ PY
 ok "Face repair loads"
 
 rm -rf "$T/up" && mkdir -p "$T/up"
-if "$VENV/bin/python" "$INSTALL_DIR/upscale_torch.py" "$T/in" "$T/up" --codeformer-dir "$CF" \
+if "$VENV/bin/python" "$INSTALL_DIR/upscale_torch.py" "$T/in" "$T/up" \
      --weights "$TOOLS/backup/RealESRGAN_x2plus.pth" >"$T/backup.log" 2>&1 && [ -f "$T/up/00000002.png" ]; then
   ok "Backup upscaler runs"
 elif [ "$ESR_BACKUP" = 1 ]; then

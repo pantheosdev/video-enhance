@@ -40,6 +40,8 @@ GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", 
 FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
             "restore_cpu": False, "esr_torch": os.environ.get("ENHANCE_NO_TORCH_UPSCALE") == "1"}
 
+COPY_AUDIO = ("aac", "mp3", "alac", "ac3", "eac3")    # sound formats an MP4 can hold as they are
+
 STANDARD_RATES = [Fraction(x) for x in ("12", "15", "24000/1001", "24", "25", "30000/1001", "30",
                                          "48", "50", "60000/1001", "60")]
 
@@ -899,6 +901,9 @@ def build_plan(src, info, args, window):
     plan["post_filters"] = ",".join(post)
     if args.evidence:
         notes.append("evidence copy: no AI, no clean-up, no colour, brightness or sound changes")
+        if a["hdr"] or a["interlaced"]:
+            notes.append("evidence copy: the steps above for HDR or interlaced video are still needed for a "
+                         "normal MP4, so keep the original file as the real evidence")
 
     # --- audio
     plan["audio"] = None
@@ -906,9 +911,13 @@ def build_plan(src, info, args, window):
         ast = astreams[0]
         if args.keep_audio:
             plan["audio"] = {"index": ast["index"], "clean": False, "codec": ast.get("codec_name")}
+            if (ast.get("codec_name") or "").lower() not in COPY_AUDIO:
+                notes.append(f"sound ({ast.get('codec_name')}) can't go into an MP4 as it is, so it is converted "
+                             "to AAC: same sound, not the same file data")
         else:
             say("Measuring the sound…")
-            aa = analyse_audio(src, ast, window)
+            # The whole video, like the picture, so a preview sounds like the full run will
+            aa = analyse_audio(src, ast, whole)
             chain = ["highpass=f=40"]
             for f in aa["hum_harmonics"]:
                 chain.append(f"bandreject=f={f}:width_type=q:w=25")
@@ -1105,8 +1114,7 @@ def upscale(indir, outdir, model, scale):
 
 def upscale_backup(indir, outdir, n):
     need_file(BACKUP_WEIGHTS)
-    base = [sys.executable, BACKUP_SCRIPT, indir, outdir, "--codeformer-dir", CODEFORMER,
-            "--weights", BACKUP_WEIGHTS]
+    base = [sys.executable, BACKUP_SCRIPT, indir, outdir, "--weights", BACKUP_WEIGHTS]
     for device in ("auto", "cpu"):
         log("\n$ " + " ".join(map(str, base + ["--device", device])))
         with open(LOG, "a") as lf:
@@ -1192,6 +1200,28 @@ def upscale_video(indir, outdir, head=0, tail=0):
         outdir.mkdir(parents=True, exist_ok=True)
     upscale(indir, outdir, "realesrgan-x4plus", 4)
     trim_frames(outdir, head, tail)
+
+
+def keep_faithful(src_dir, ai_dir, out_dir, W, H, args):
+    """AI frames to the final size, kept faithful to the video: shapes from the video
+    itself, AI detail no stronger than the video's own (see faithful.py)."""
+    sys.path.insert(0, str(HERE))
+    try:
+        import faithful
+    except ImportError as e:
+        raise Stop(f"A Python package is missing ({e.name}). Run install.sh again.")
+    try:
+        faithful.frames(str(src_dir), str(ai_dir), str(out_dir), W, H, mix=args.ai_mix, free=args.ai_free)
+    except (RuntimeError, OSError, cv2_error()) as e:
+        raise Stop(f"Fitting the AI frames to the video failed: {e}")
+
+
+def cv2_error():
+    try:
+        import cv2
+        return cv2.error
+    except ImportError:
+        return RuntimeError
 
 
 def resize(indir, outdir, W, H, mix_src=None, mix=1.0):
@@ -1467,7 +1497,7 @@ def process_audio(src, plan, window, workdir):
     sync = f"aresample=async=1:first_pts=0,atrim=start={lead:.4f},asetpts=PTS-STARTPTS"
     if not aplan["clean"]:
         codec = (aplan.get("codec") or "").lower()
-        if lead < 0.001 and codec in ("aac", "mp3", "alac", "ac3", "eac3"):
+        if lead < 0.001 and codec in COPY_AUDIO:
             # --keep-audio: the sound goes in untouched, not even re-encoded
             out = workdir / "audio.mka"
             run(base + ["-c:a", "copy", out], "Copying the sound")
@@ -1479,8 +1509,15 @@ def process_audio(src, plan, window, workdir):
                "Measuring loudness", capture=True)
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", o + e, re.S)
     stats = json.loads(m.group(0)) if m else None
+    target = -16.0
     if stats and stats.get("input_i") not in ("-inf", "inf") and float(stats["input_i"]) > -70:
-        ln = (f"loudnorm=I=-16:TP=-1:LRA=11:measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
+        # How far quiet sound may be lifted depends on how much of it is background noise:
+        # clean sound all the way, noisy sound at most 20 dB, sound that is mostly noise at
+        # most 10 dB (lifting near-silence all the way mostly makes the noise loud)
+        snr = ((aplan.get("analysis") or {}).get("snr"))
+        most = 99.0 if (snr is None or snr >= 25) else 20.0 if snr >= 10 else 10.0
+        target = min(-16.0, round(float(stats["input_i"]) + most, 1))
+        ln = (f"loudnorm=I={target}:TP=-1:LRA=11:measured_I={stats['input_i']}:measured_TP={stats['input_tp']}"
               f":measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}"
               f":offset={stats['target_offset']}:linear=true:print_format=json")
         chain = chain + "," + ln
@@ -1490,14 +1527,14 @@ def process_audio(src, plan, window, workdir):
     # loudnorm can fall short of the target (very quiet sound with a few loud peaks, or
     # short clips). Then lift the rest of the way with a plain gain and a peak limiter.
     if (stats and after and after.get("input_i") not in ("-inf", "inf") and float(stats["input_i"]) > -70
-            and abs(float(after["input_i"]) + 16) > 1.5):
-        gain = max(min(-16 - float(after["input_i"]), 20.0), -20.0)
+            and abs(float(after["input_i"]) - target) > 1.5):
+        gain = max(min(target - float(after["input_i"]), 20.0), -20.0)
         run(base + ["-af", chain + f",volume={gain:.2f}dB,alimiter=limit=0.89:level=disabled,apad=pad_dur=3",
                     "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out], "Evening out the loudness", capture=True)
         after = measure_loudness(out)
     if after:
         after = dict(after, output_i=after.get("input_i"))
-    return out, {"before": stats, "after": after}
+    return out, {"before": stats, "after": after, "target": target}
 
 
 def measure_loudness(path):
@@ -1603,7 +1640,7 @@ def enhance_one(src, args):
                                                    "evidence",
                                                    "keep_audio", "no_audio",
                                                    "face_fidelity",
-                                                   "ai_mix", "grain", "denoise", "no_color", "sharpen",
+                                                   "ai_mix", "ai_free", "grain", "denoise", "no_color", "sharpen",
                                                    "chunk_seconds", "crf")}}
     state_file = work / "state.json"
     time_before = 0.0
@@ -1667,7 +1704,8 @@ def enhance_one(src, args):
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
         kind = "video AI upscale, uses neighbouring frames" if plan["ai_model"] == "realbasicvsr" else "AI upscale"
-        step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({plan['ai_model']})")
+        step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({plan['ai_model']})"
+             + ("; AI draws freely (--ai-free)" if args.ai_free else "; kept to the video's own shapes and detail"))
     elif (W, H) != tuple(plan["src_size"]):
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
@@ -1812,7 +1850,9 @@ def enhance_one(src, args):
             resize(cur, anchor, W, H)
         if plan["ai_model"]:
             shutil.rmtree(tmp / "up_src", ignore_errors=True)
-            resize(tmp / "up", tmp / "sized", W, H, mix_src=cur, mix=args.ai_mix)
+            tk = time.time()
+            keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args)
+            timer.add("upscale", tk)
             shutil.rmtree(tmp / "up", ignore_errors=True)
             shutil.rmtree(cur, ignore_errors=True)
             cur = tmp / "sized"
@@ -1948,6 +1988,9 @@ def write_summary(src, out, info, plan, state, loud, window, took):
     elif plan["ai_model"]:
         done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else
                     f"AI upscale ({'realesrgan-x4plus' if plan['ai_model'] == 'realbasicvsr' else plan['ai_model']})")
+    if plan["ai_model"]:
+        done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
+                     else ", kept to the video's own shapes and detail")
     if plan["faces"]:
         done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames"
                     + (f" ({fstats['skipped_small']} too small to repair safely, left as they were)"
@@ -1967,7 +2010,10 @@ def write_summary(src, out, info, plan, state, loud, window, took):
             done.append("hiss reduced")
         after = (loud or {}).get("after") or {}
         try:
-            done.append(f"loudness evened out (now {float(after['output_i']):.0f} LUFS)")
+            quiet = float((loud or {}).get("target", -16)) < -16.5
+            done.append(f"loudness evened out (now {float(after['output_i']):.0f} LUFS"
+                        + ("; very quiet recording, so lifted only part of the way to keep the "
+                           "background noise down)" if quiet else ")"))
         except (KeyError, TypeError, ValueError):
             done.append("loudness evened out")
     lines.append("  Done: " + ("; ".join(done) if done else
@@ -2047,6 +2093,10 @@ def parse_args(argv):
                    help="AI removal of compression speckles, blocks and noise before upscaling (default auto)")
     p.add_argument("--ai-mix", type=float, default=1.0,
                    help="1.0 = all AI detail (default). Lower, like 0.75, keeps more of the original look")
+    p.add_argument("--ai-free", action="store_true",
+                   help="let the AI upscaler draw freely (older behaviour). By default its picture is kept "
+                        "to the video's own shapes and detail strength, because left free it can add "
+                        "streaks and texture and change how faces look")
     p.add_argument("--faces", action="store_true",
                    help="turn on AI face repair (off by default). It sharpens faces, but the AI can add "
                         "detail the camera never recorded")
@@ -2087,7 +2137,7 @@ def parse_args(argv):
         args.scale = int(args.scale)
     if args.evidence:
         args.model, args.fps, args.cleanup, args.denoise = "lanczos", "keep", "off", "off"
-        args.no_color, args.sharpen, args.grain, args.ai_mix = True, 0.0, 0.0, 1.0
+        args.no_color, args.sharpen, args.grain, args.ai_mix, args.ai_free = True, 0.0, 0.0, 1.0, False
         args.faces, args.stabilize = False, False
         if not args.no_audio:
             args.keep_audio = True

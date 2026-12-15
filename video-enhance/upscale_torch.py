@@ -8,23 +8,15 @@ PyTorch (MPS) when it works, otherwise the processor.
 import argparse
 import os
 import sys
-import types
 from pathlib import Path
 
 
-def load_model(codeformer_dir, weights, device):
-    import torch
-    repo = str(Path(codeformer_dir).resolve())
-    sys.path.insert(0, repo)
-    if "basicsr" not in sys.modules:  # skip basicsr's training imports
-        pkg = types.ModuleType("basicsr")
-        pkg.__path__ = [os.path.join(repo, "basicsr")]
-        sys.modules["basicsr"] = pkg
-    from basicsr.archs.rrdbnet_arch import RRDBNet
-    net = RRDBNet(num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=2)
-    state = torch.load(weights, map_location="cpu", weights_only=True)
-    net.load_state_dict(state.get("params_ema", state.get("params", state)), strict=True)
-    return net.eval().to(device)
+def load_model(weights, device):
+    # The network code is our own copy (esr_arch.py), not CodeFormer's, whose licence
+    # allows non-commercial use only
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from esr_arch import load_x4plus
+    return load_x4plus(weights, scale=2).to(device)
 
 
 def pick_device(name):
@@ -67,7 +59,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("indir")
     ap.add_argument("outdir")
-    ap.add_argument("--codeformer-dir", required=True)
+    ap.add_argument("--codeformer-dir", help="no longer needed; accepted so older calls still work")
     ap.add_argument("--weights", required=True)
     ap.add_argument("--device", default="auto", choices=["auto", "cpu"])
     ap.add_argument("--tile", type=int, default=256)
@@ -78,7 +70,7 @@ def main():
     out = Path(a.outdir)
     out.mkdir(parents=True, exist_ok=True)
     device = pick_device(a.device)
-    net = load_model(a.codeformer_dir, a.weights, device)
+    net = load_model(a.weights, device)
     print(f"device: {device}", file=sys.stderr)
     for i, f in enumerate(files, 1):
         target = out / f.name

@@ -42,10 +42,14 @@ class RRDB(nn.Module):
 
 
 class RRDBNet(nn.Module):
-    """4x upscaler. Input and output: RGB, 0..1."""
+    """4x upscaler (scale=4), or 2x (scale=2: the picture is folded into 4 smaller ones
+    first, as the x2plus model expects). Input and output: RGB, 0..1."""
 
-    def __init__(self, num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32):
+    def __init__(self, num_in_ch=3, num_out_ch=3, num_feat=64, num_block=23, num_grow_ch=32, scale=4):
         super().__init__()
+        self.scale = scale
+        if scale == 2:
+            num_in_ch = num_in_ch * 4
         self.conv_first = nn.Conv2d(num_in_ch, num_feat, 3, 1, 1)
         self.body = nn.Sequential(*[RRDB(num_feat, num_grow_ch) for _ in range(num_block)])
         self.conv_body = nn.Conv2d(num_feat, num_feat, 3, 1, 1)
@@ -56,6 +60,8 @@ class RRDBNet(nn.Module):
         self.lrelu = nn.LeakyReLU(negative_slope=0.2, inplace=True)
 
     def forward(self, x):
+        if self.scale == 2:
+            x = F.pixel_unshuffle(x, 2)
         feat = self.conv_first(x)
         feat = feat + self.conv_body(self.body(feat))
         feat = self.lrelu(self.conv_up1(F.interpolate(feat, scale_factor=2, mode="nearest")))
@@ -63,8 +69,8 @@ class RRDBNet(nn.Module):
         return self.conv_last(self.lrelu(self.conv_hr(feat)))
 
 
-def load_x4plus(path):
-    net = RRDBNet()
+def load_x4plus(path, scale=4):
+    net = RRDBNet(scale=scale)
     state = torch.load(path, map_location="cpu", weights_only=True)
     state = state.get("params_ema", state.get("params", state))
     net.load_state_dict(state, strict=True)
