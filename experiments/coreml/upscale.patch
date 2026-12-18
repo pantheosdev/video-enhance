@@ -1,0 +1,40 @@
+--- upscale_esr.py
++++ upscale_esr.py
+@@ -174,14 +174,26 @@
+                 next_dst = os.path.join(args.outdir, os.path.basename(frames[i]))
+                 if not os.path.exists(next_dst):
+                     reader = inputs.submit(load, frames[i])
+-            x = x.unsqueeze(0).to(device)
++            x = x.unsqueeze(0)
+             h, w = x.shape[2:]
++            use_ne = (net_half is not None and scale == 2 and (h,w) == (720,1280)
++                      and (not tile or tile >= 1280))
++            if use_ne:
++                from coreml_esr import CoreML2x
++                if "ane2x" not in models:
++                    models["ane2x"] = CoreML2x(os.environ["ENHANCE_LAB_MODEL"])
++                    print("      Real-ESRGAN 2x via Core ML CPU_AND_NE",flush=True)
++            else:
++                x = x.to(device)
+             if scale == 2 and (h % 2 or w % 2):      # odd size: add one mirrored row or column
+                 x = torch.nn.functional.pad(x, (0, w % 2, 0, h % 2), mode="replicate")
+             with torch.no_grad():
+                 y = packed = None
+                 if net_half is not None:
+-                    y = run_tiled(torch, net_half, x.half(), tile, pad, scale)
++                    if use_ne:
++                        y = torch.from_numpy(models["ane2x"](x)).to(device)
++                    else:
++                        y = run_tiled(torch, net_half, x.half(), tile, pad, scale)
+                     packed = pack_bgr(y)
+                     if packed is None:
+                         y = y.float()
+@@ -194,7 +206,7 @@
+                     if y is None:
+                         if net_half is not None:
+                             net.to(device)
+-                        y = run_tiled(torch, net, x, tile, pad, scale)
++                        y = run_tiled(torch, net, x.to(device), tile, pad, scale)
+                     y = y[:, :, :h * scale, :w * scale]
+                     out = y.squeeze(0).clamp_(0, 1).mul_(255).round_().byte().permute(1, 2, 0).cpu().numpy()
+                     bgr = np.ascontiguousarray(out[:, :, ::-1])

@@ -65,28 +65,39 @@ def faithful(src, ai, r=1.0, cap=1.0, tol=10.0, noise_aware=True):
     return np.clip(lo + detail * k + 0.5, 0, 255).astype(np.uint8)
 
 
-def frames(src_dir, ai_dir, out_dir, W, H, mix=1.0, free=False, workers=4):
+def fit_frame(src, ai, W, H, mix, free):
+    """Apply the same shape and detail limits to in-memory and file-based upscales."""
+    interp = cv2.INTER_AREA if ai.shape[1] >= W else cv2.INTER_LANCZOS4
+    ai = cv2.resize(ai, (W, H), interpolation=interp)
+    out = ai if free else faithful(src, ai)
+    if mix < 0.999:
+        up = cv2.resize(src, (W, H), interpolation=cv2.INTER_LANCZOS4)
+        out = cv2.addWeighted(out, mix, up, 1.0 - mix, 0)
+    return out
+
+
+def frames(src_dir, ai_dir, out_dir, W, H, mix=1.0, free=False, workers=4, consume_ai=False):
     """For every frame: AI frame at W x H, made faithful to the source frame (unless
-    `free`), then mixed with the plainly enlarged source when mix < 1."""
+    `free`), then mixed with the plainly enlarged source when mix < 1.
+    Only consume_ai=True releases disposable upscaler PNGs as each output closes."""
     os.makedirs(out_dir, exist_ok=True)
-    names = sorted(f for f in os.listdir(ai_dir) if f.endswith(".png"))
+    if consume_ai and (os.path.samefile(ai_dir, src_dir) or os.path.samefile(ai_dir, out_dir)):
+        raise ValueError("Disposable AI frames must have their own directory")
+    names = sorted(f for f in os.listdir(ai_dir) if f.endswith(".png") and not f.startswith("."))
 
     def one(name):
         ai = cv2.imread(os.path.join(ai_dir, name), cv2.IMREAD_COLOR)
         src = cv2.imread(os.path.join(src_dir, name), cv2.IMREAD_COLOR)
         if ai is None or src is None:
             raise RuntimeError(f"Could not read frame {name}")
-        interp = cv2.INTER_AREA if ai.shape[1] >= W else cv2.INTER_LANCZOS4
-        ai = cv2.resize(ai, (W, H), interpolation=interp)
-        out = ai if free else faithful(src, ai)
-        if mix < 0.999:
-            up = cv2.resize(src, (W, H), interpolation=cv2.INTER_LANCZOS4)
-            out = cv2.addWeighted(out, mix, up, 1.0 - mix, 0)
+        out = fit_frame(src, ai, W, H, mix, free)
         ok, buf = cv2.imencode(".png", out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:
             raise RuntimeError(f"Could not write frame {name}")
         with open(os.path.join(out_dir, name), "wb") as f:
             f.write(buf.tobytes())
+        if consume_ai:
+            os.unlink(os.path.join(ai_dir, name))
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         list(pool.map(one, names))

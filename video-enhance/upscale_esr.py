@@ -18,6 +18,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 
 def fail(msg):
@@ -58,7 +59,7 @@ def run_tiled(torch, net, x, tile, pad, scale=4):
     return out
 
 
-def main():
+def main(argv=None, models=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("indir")
     ap.add_argument("outdir")
@@ -76,7 +77,12 @@ def main():
                     help="4 for RealESRGAN_x4plus.pth, 2 for RealESRGAN_x2plus.pth")
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
-    args = ap.parse_args()
+    ap.add_argument("--fit", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
+    ap.add_argument("--mix", type=float, default=1.0)
+    ap.add_argument("--free", action="store_true")
+    args = ap.parse_args(argv)
+    if models is None:
+        models = {}
 
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     try:
@@ -85,12 +91,12 @@ def main():
         import torch
     except ImportError as e:
         fail(f"A Python package is missing ({e.name}). Run install.sh again.")
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from esr_arch import load_x4plus
+
+    from esr_arch import load_x4plus, pack_bgr
 
     if not os.path.isfile(args.weights):
         fail(f"Missing model file {args.weights}. Run install.sh again.")
-    frames = sorted(glob.glob(os.path.join(args.indir, "*.png")))
+    frames = sorted(glob.glob(os.path.join(glob.escape(args.indir), "*.png")))
     if not frames:
         fail(f"No frames found in {args.indir}")
     os.makedirs(args.outdir, exist_ok=True)
@@ -108,19 +114,32 @@ def main():
         # The 2x network folds each 2x2 block of pixels into one, so every piece it
         # gets must have even sides: tiles and their overlaps are kept even
         tile, pad = tile - tile % 2, pad + pad % 2
-    try:
-        net = load_x4plus(args.weights, scale=scale).to(device)
-    except RuntimeError as e:
-        fail(f"{os.path.basename(args.weights)} doesn't fit --scale {scale}: {e}")
-    # Half precision on the graphics chip: about 1.7x faster. Measured on the Mac against
-    # full precision, frames differ by at most a step or two of 255 in a few pixels. A tile
-    # that comes out broken is redone in full precision.
-    net_half = None
-    if device.type == "mps" and not args.full_precision:
-        import copy
-        net_half = copy.deepcopy(net).half()
+    key = ("upscale", args.weights, device, args.full_precision, scale)
+    if key not in models:
+        try:
+            half = device.type == "mps" and not args.full_precision
+            net = load_x4plus(args.weights, scale=scale, mapped=half)
+            if not half:
+                net.to(device)
+        except RuntimeError as e:
+            fail(f"{os.path.basename(args.weights)} doesn't fit --scale {scale}: {e}")
+        # Half precision on the graphics chip: about 1.7x faster. Measured on the Mac against
+        # full precision, frames differ by at most a step or two of 255 in a few pixels. A tile
+        # that comes out broken is redone in full precision.
+        net_half = None
+        if half:
+            # Keep the full weights file-backed until a frame needs a retry.
+            import copy
+            net_half = copy.deepcopy(net).to(device).half()
+        models[key] = net, net_half
+    net, net_half = models[key]
 
-    def save(dst, out):
+    if args.fit:
+        from faithful import fit_frame
+
+    def save(dst, out, src):
+        if args.fit:
+            out = fit_frame(src, out, *args.fit, args.mix, args.free)
         ok, buf = cv2.imencode(".png", out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:
             raise RuntimeError(f"Could not write frame {dst}")
@@ -128,35 +147,60 @@ def main():
             f.write(buf.tobytes())
         os.replace(dst + ".part", dst)
 
+    def load(path):
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        if img is None:
+            fail(f"Could not read frame {path}")
+        x = torch.from_numpy(np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1))).float().div_(255)
+        return img, x
+
+    # Fitted video parts have a fixed source size. Read and normalize at
+    # most one extra frame on the CPU while Metal handles the current one.
+    # The separate reader drains before a failed part can be retried.
+    ahead = net_half is not None and args.fit and len(frames) > 1
     start = time.time()
     done = 0
     pending = []
-    with ThreadPoolExecutor(max_workers=3) as pool:       # PNG writing overlaps the AI work
+    reader = None
+    with ThreadPoolExecutor(max_workers=1 if args.fit else 3) as pool, (
+            ThreadPoolExecutor(max_workers=1) if ahead else nullcontext()) as inputs:
         for i, path in enumerate(frames, 1):
             dst = os.path.join(args.outdir, os.path.basename(path))
+            current, reader = reader, None
             if os.path.exists(dst):
                 continue
-            img = cv2.imread(path, cv2.IMREAD_COLOR)
-            if img is None:
-                fail(f"Could not read frame {path}")
-            x = torch.from_numpy(np.ascontiguousarray(img[:, :, ::-1].transpose(2, 0, 1))).float().div_(255)
+            img, x = current.result() if current is not None else load(path)
+            if inputs and i < len(frames) and img.size <= 3 * 1280 * 720:
+                next_dst = os.path.join(args.outdir, os.path.basename(frames[i]))
+                if not os.path.exists(next_dst):
+                    reader = inputs.submit(load, frames[i])
             x = x.unsqueeze(0).to(device)
             h, w = x.shape[2:]
             if scale == 2 and (h % 2 or w % 2):      # odd size: add one mirrored row or column
                 x = torch.nn.functional.pad(x, (0, w % 2, 0, h % 2), mode="replicate")
             with torch.no_grad():
-                y = None
+                y = packed = None
                 if net_half is not None:
-                    y = run_tiled(torch, net_half, x.half(), tile, pad, scale).float()
-                    if not torch.isfinite(y).all():
-                        y = None
-                if y is None:
-                    y = run_tiled(torch, net, x, tile, pad, scale)
-                y = y[:, :, :h * scale, :w * scale]
-                out = y.squeeze(0).clamp_(0, 1).mul_(255).round_().byte().permute(1, 2, 0).cpu().numpy()
-            pending.append(pool.submit(save, dst, np.ascontiguousarray(out[:, :, ::-1])))
+                    y = run_tiled(torch, net_half, x.half(), tile, pad, scale)
+                    packed = pack_bgr(y)
+                    if packed is None:
+                        y = y.float()
+                        if not torch.isfinite(y).all():
+                            y = None
+                if packed is not None:
+                    # Validate the entire padded frame before trimming odd sizes.
+                    bgr = np.ascontiguousarray(packed[:h * scale, :w * scale].numpy())
+                else:
+                    if y is None:
+                        if net_half is not None:
+                            net.to(device)
+                        y = run_tiled(torch, net, x, tile, pad, scale)
+                    y = y[:, :, :h * scale, :w * scale]
+                    out = y.squeeze(0).clamp_(0, 1).mul_(255).round_().byte().permute(1, 2, 0).cpu().numpy()
+                    bgr = np.ascontiguousarray(out[:, :, ::-1])
+            pending.append(pool.submit(save, dst, bgr, img))
             done += 1
-            while len(pending) > 4:          # keep memory use bounded
+            while len(pending) > (1 if args.fit else 4):          # keep memory use bounded
                 pending.pop(0).result()
             if i % 5 == 0 or i == len(frames):
                 took = max(time.time() - start, 1e-6)

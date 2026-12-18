@@ -1,0 +1,12 @@
+def eligible_size(sizes, indices, slots, j, minimum):
+    """Ignore isolated, borderline one-frame repairs within a continuous track."""
+    if sizes[j] < minimum:
+        return False
+    if 0 < j < len(sizes) - 1 and sizes[j] < minimum + 0.5:
+        center = slots[indices[j]]
+        if (slots[indices[j - 1]] == center - 1 and slots[indices[j + 1]] == center + 1
+                and sizes[j - 1] < minimum and sizes[j + 1] < minimum):
+            return False
+    return True
+
+

@@ -24,20 +24,6 @@ if [ ! -x "$PY" ] || [ ! -f "$DIR/enhance.py" ]; then
   exit 1
 fi
 
-# No video given: ask for one
-has_file=0
-for a in "$@"; do [ -f "$a" ] && has_file=1; done   # any existing file counts, even one named "-clip.mp4"
-for a in "$@"; do case "$a" in -h|--help) has_file=1 ;; esac; done
-if [ "$has_file" = 0 ]; then
-  echo "Drag a video file onto this window, then press Return:"
-  # 'read' without -r turns the backslashes macOS adds before spaces back into plain spaces
-  read -e f
-  f="${f%"${f##*[![:space:]]}"}"           # trim trailing spaces
-  f="${f#\'}"; f="${f%\'}"; f="${f#\"}"; f="${f%\"}"
-  [ -z "$f" ] && { echo "No file given."; exit 1; }
-  set -- "$@" "$f"
-fi
-
 export PYTORCH_ENABLE_MPS_FALLBACK=1
 # caffeinate keeps the Mac awake while it works (plug the Mac in for long videos)
 if command -v caffeinate >/dev/null 2>&1; then

@@ -60,7 +60,7 @@ def main():
 
     if not os.path.isfile(args.weights):
         fail(f"Missing model file {args.weights}. Run install.sh again.")
-    frames = sorted(glob.glob(os.path.join(args.indir, "*.png")))
+    frames = sorted(glob.glob(os.path.join(glob.escape(args.indir), "*.png")))
     if not frames:
         fail(f"No frames found in {args.indir}")
     os.makedirs(args.outdir, exist_ok=True)

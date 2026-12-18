@@ -1,0 +1,11 @@
+# Brightness excursion check
+
+Run the engine Python with flicker.py CONTROL RESULT for a matched pair starting on the same frame. The result may have an integer multiple of the control frame rate. The test compares three consecutive pictures at source positions and flags large, brief, widespread luma shifts that are absent in the control. It ignores most local changes and skips large motion. It does not score identity, small facial artifacts, gradual changes or frames between source positions. It prints review times and never edits the movie.
+
+Unit cases cover positive and negative shifts, local movement, scene transitions, steady corrections and flashes shared by the original. In a 99-frame test the checker found an injected brightness jump at frame 44 (1.468 seconds). It gave no alerts comparing the GPU and Neural Engine versions of the 99-frame dark preview and the 4,800-frame HD benchmark. This limited test cannot establish a false-positive rate for arbitrary footage. The script is separate from the app.
+
+## Local differences on interpolated frames
+
+Run the engine Python with local_changes.py CONTROL RESULT for aligned, zero-based constant-rate exports of equal dimensions and frame count. Verify matching content and orientation first. This offline tool checks timestamps and decodes every frame. It ranks the largest brief changes in the difference between the two luma images. Each score is the mean absolute deviation from the adjacent-frame average within one of 60 by 33 tiles after area resizing. It prints up to ten locations at least a second apart. Coordinates are approximate tile centers from the top left. This cannot determine which version looks better. Motion, encoding noise or different editing can also yield peaks. Color-only changes and persistent differences may escape detection.
+
+A synthetic 16 by 16 flash was localized to frame 17 and (328, 168) and identical controls produced no entries. Comparing the corrected 4,800-frame GPU and Neural Engine exports returned frames 1239, 1778, 2194 and 2877 first. All four were synthesized. The last three also appeared in earlier peak-error investigations. Keep this separate from the app until independently reviewed.

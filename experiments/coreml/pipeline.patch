@@ -1,0 +1,50 @@
+--- restore.py
++++ restore.py
+@@ -244,7 +244,7 @@
+     return out / weight.clamp(min=1)
+ 
+ 
+-def main(argv=None, models=None):
++def main(argv=None, models=None, on_clean=None):
+     ap = argparse.ArgumentParser(description=__doc__)
+     ap.add_argument("indir")
+     ap.add_argument("outdir")
+@@ -353,6 +353,8 @@
+         with open(dst + ".part", "wb") as f:
+             f.write(buf.tobytes())
+         os.replace(dst + ".part", dst)
++        if on_clean is not None:
++            on_clean(dst, out)
+ 
+     # Overlap per-frame CPU work with MPS. One reader and one writer bound
+     # the number of extra pictures. Drain them before a fallback can retry.
+--- enhance.py
++++ enhance.py
+@@ -25,7 +25,7 @@
+ from fractions import Fraction
+ from pathlib import Path
+ 
+-VERSION = "2.5.5-ane-lab"
++VERSION = "2.5.5-parallel-lab"
+ HERE = Path(__file__).resolve().parent
+ TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
+ ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
+@@ -1311,7 +1311,8 @@
+     for line in sys.stdin:
+         stage, argv = json.loads(line)
+         helper = {"cleanup": restore, "upscale": upscale_esr}[stage]
+-        process_image_part(stage, argv, helper, models, boundary)
++        import pipeline
++        pipeline.process(stage, argv, helper, models)
+         # Return temporary working buffers before another model uses the GPU.
+         import torch
+         if torch.backends.mps.is_available():
+@@ -1497,6 +1498,8 @@
+         with open(LOG, "a") as lf:
+             if images is not None and device == "auto":
+                 ok = images.run("cleanup", cmd[2:], lf, out_dir, n)
++                if not ok:
++                    raise Stop("Invalid trial. Parallel cleanup failed.")
+             else:
+                 ok = subprocess.run(cmd, stderr=lf, stdin=subprocess.DEVNULL).returncode == 0
+         if ok and count_files(out_dir) == n:

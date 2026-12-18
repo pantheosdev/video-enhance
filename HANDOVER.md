@@ -1,0 +1,132 @@
+# Video enhancer handover for Claude, 17 December 2026
+
+## Start here
+
+The requested fixes, substitute preview comparison and regression pass are complete. Read IMPLEMENTATION-LIST.md for timings, test cases and limitations. The personal source clip is unavailable. Keep media local. The native graphical interface is installed at ~/Applications/Video Enhance.app. Publishing was not requested. See mac/README.md for controls, build and smoke tests. The mac folder is at the root of both the installation and Git checkout.
+
+The active installation is ~/video-enhance. The Homebrew enhance-video link runs enhance.sh here. Edits take effect immediately. The separate local Git checkout is ~/video-enhance-git. Source files are in its video-enhance subdirectory, tests and handover notes at its root. Changes are uncommitted, including untracked tests. Check git status before editing. Compare both copies before synchronizing. Preserve existing work and never replace the installation with a clean checkout. The installer and CI configuration live in the Git checkout. Keep tools, model weights, venv and test media out of commits.
+
+## What changed
+
+- enhance.py owns probing, job locks, resume state, chunk hashes, source track selection, timing, audio handling and verification before publishing. Preserve output collision and staged export checks. Retry interrupted jobs with the same command. Changing VERSION affects resume keys. The active label is 2.5.5, including subsequent recovery and speed patches.
+- ffmpeg-full supplies zscale for colour conversion. Standard FFmpeg is also installed. Current export is 8-bit H.264 even for high bit-depth inputs. See README.md for options and evidence mode.
+- restore.py handles SCUNet cleanup and selective shadow lifting. restore_arch.py caches fixed inference bias. See NIGHT-CAMERA-REVIEW.md and DARK-GRAIN-REVIEW.md in the installation for real and simulated low-light cases.
+- upscale_esr.py and restore.py share a per-video worker for smaller inputs. Preserve the watchdog, CPU fallback, original precision and fidelity protection in faithful.py. Larger sources use separate processes. Speed gains vary with part size. An unexplained timing outlier is recorded in the list.
+- face_repair.py uses a separate worker, motion prediction, appearance and landmarks. Committed state excludes lookahead. Do not repair blocked frames by guessing. Face repair remains opt-in. See FACE-TEST-PARIS.md in the installation.
+
+## Verification
+
+From the installed directory run
+
+    venv/bin/python -m unittest discover -s tests -p '*.py'
+
+All 80 installed tests passed in 54.4 seconds on 17 December. Integration tests invoke the installed enhance-video command. Use the local venv and Mac GPU for model tests. GPU access may require running outside the sandbox. The suite alone does not benchmark GPU output. Compare decoded stream hashes for performance-only changes and inspect motion and shadows visually when settings differ. The local previews/paris folder contains the substitute 720p and 1080p exports, reports and matched crops. Temporary fixtures under /private/tmp may disappear.
+
+The stability pass used three minutes at 4 fps with face repair and Lanczos resizing. A 200-second 720p to 1080p run with full cleanup, upscaling, faces and interpolation passed. Feature-length jobs and fresh installs on another Mac remain unverified. Before any separately approved release, review the entire working tree, including untracked files, and verify an isolated installation.
+
+## Latest follow-up
+
+The installed app is version 1.4 build 5. The engine version key remains at 2.5.5 for checkpoint compatibility. Backups are under saved-work/2026-12-16/before-1.4 and before-metal in the installation. The stored candidates from that date have been installed. The engine streams Lanczos reference pixels for face repair and stages changed frames for retry. Keep the two scripts synchronized. Additional changes preserve high frame rates, copy compatible audio directly from the source, trim packet padding and compare matching frame times for the quality report.
+
+See mac/VERIFICATION.md for the new tests. The installed app test uses a separate history file. Do not use personal export history for tests. Reopen the app after installation if an older version was running. No active follow-up automation is required.
+
+The 1.3 engine also uses per-block channel reuse in esr_arch.py on Apple GPU half-precision single-image inference. Preserve the full-precision fallback and tests/esr_buffer.py. The 200-second retest took 51m 37s and matched the baseline MP4 byte for byte. Reports and sample logs are under previews/hd/1.3/buffered locally.
+
+The latest SCUNet change in restore_arch.py reuses temporary storage only for single-frame FP16 inference on MPS. Preserve the fallback paths and tests/cleanup_buffers.py. The full benchmark now takes 48m 06s, with identical MP4 bytes. Logs are under previews/hd/1.3/denoise.
+
+The installed face_repair.py now defers grayscale checks to eligible repair frames and skips ParseNet’s unused auxiliary reconstruction on MPS. Preserve mask output zero and the grayscale handling in facelib. See tests/face_stream.py and mac/VERIFICATION.md. The 200-second benchmark took 45m 53s with identical MP4 bytes.
+
+## Version 1.4
+
+The Mac interface now separates output and enhancement settings, marks the selected movie and shows overall and current stage progress together. The ETA uses updated Mac timings and saved frame work on resume. Runtime Metal kernels in esr_arch.py and restore_arch.py require single-frame half-precision inference and successful numerical checks. Preserve the ordinary paths and tests/metal_inference.py. The full test took 44m 37s and matched the reference MP4 exactly. See mac/VERIFICATION.md to repeat it using tests/hd_benchmark.py. The local fixtures and output records belong outside Git. A future performance investigation could profile RIFE computation and temporary file overhead separately.
+
+The 1.4 follow-up moves the final crop to encoding across eligible scene cuts. Keep the mixed-frame guard in can_defer_motion_crop and the tests in tests/motion_timing.py. See the last section of mac/VERIFICATION.md for separate multi-scene results. Most remaining continuous-shot motion time was inside the bundled RIFE process.
+
+## 1.5 overnight update
+
+Version 1.5 build 6 introduced the comparison viewer and presets. Reopen any earlier running copy when convenient. Comparison.swift and Presets.swift are required by build.sh and the control/player checks. The comparison uses native macOS frame decoding. Preserve the preview offset and round within the constant-rate result frame before seeking the source. Saved presets exclude personal file paths and preview ranges. The 1.4 app and engine backup are in saved-work/2026-12-16/pre-preview. Keep the engine resume key 2.5.5 for this output-equivalent change. The suite at that point had 75 passing tests. See OVERNIGHT.md and the latest WORK-SESSION.md in the installation for active tests.
+
+December 16 at 23:48. Installed 1.5.1 build 7. This adds direct comparison of consecutive previews of the same segment, New Name and protection for unfinished destinations. It fixes 29.97 fps frame stepping. Use mac/README.md for instructions. The older open window was left running. Quit and reopen when idle to load the new build.
+
+
+December 17. The app remains 1.5.1 build 7. The installed engine now clocks cleaned audio by sample count to prevent a 40 ms gap at loudness filter flush, checks decoded duration as well as track boundaries and timestamps brightness and colour advisories. Keep the unchanged engine key to allow reassembly from previously verified video parts. Existing published movies are never automatically replaced. A guarded Metal conversion in esr_arch.py and upscale_esr.py checks finite half values and packs BGR bytes. Preserve the ordinary conversion and full precision retry. See tests/audio_continuity.py, tests/pack_check.py and mac/VERIFICATION.md. The real-time-rate mixed-light and resume test used a derived Paris sample. The restored video is available locally in previews/hd/1.5/stress/verified.mp4. The saved original and result are test fixtures only.
+
+## December 17, 05:00 scheduled continuation
+
+Installed 1.5.2 build 8. Quit and reopen an older running copy when idle. The Review menu reads warnings from the last successful job's output. Keep the warning prefixes in enhance.py and ReviewNote in mac/Studio.swift aligned. Review positions use seconds relative to the result, while switching back to Original adds the preview offset. Video Enhance retains local processing. See mac/README.md for usage and mac/VERIFICATION.md for evidence. The three-view sampler falls back to independent reads for missing planes and large inputs. The fitted MPS upscaler preloads one eligible frame. Preserve the synchronous path and retry checks. All 84 installed tests passed. The 200-second benchmark took 41m 51s with identical output. The 99-frame low-light preview was 3.2% slower in the latest run despite the isolated stage gain. Backups under saved-work/2026-12-17 include pre-audio, pre-pack, pre-sampling, pre-review and pre-read. No external comparison or publishing was performed.
+
+## December 17, 08:13
+
+Installed and verified the signature of 1.5.3 build 9, retaining the previous running window. Quit and reopen when convenient. The new Estimate guidance is advisory. Rendering and job keys are unchanged. All 88 tests passed on the staged source. Backups under saved-work/2026-12-17/pre-suggestions. For 1.6 experiments see experiments/coreml/RESULTS.md, ROADMAP-1.6.md and the latest WORK-SESSION.md. The parallel Neural Engine backend is separate from the installed GPU app because the two outputs differ. No app dependencies were replaced.
+
+Installed 1.5.4 build 10 with moving split comparison. Reopen the app to use the new controls. The GPU backend remains the default. RIFE can amplify small backend differences during fast motion. See mac/VERIFICATION.md. Backup in saved-work/2026-12-17/pre-split.
+
+## 1.6.0 build 11 installed
+
+Queue, recent exports, split playback and the H.264 color metadata fix are installed. Quit and reopen when idle. No changes to engine resume keys. The previous bundle and engine are under saved-work/2026-12-17/pre-queue. Keep the GPU default. See mac/README.md and mac/VERIFICATION.md. Use the newest WORK-SESSION.md entries to check for benchmarks. The experimental Neural Engine pipeline and high bit-depth encoder tests remain separate from production.
+
+New face jobs use the distance between both eyes. Older saved plans keep their original detector rule, tested with identical worker PNGs. The app remains version 1.6.0 build 11. Use previews/hd/1.6/eyes/long/hd.mp4 as the current GPU comparison reference. Source tests in experiments/review identify potential brightness excursions and are not enabled in the app.
+
+December 17, 12:50. Full corrected comparison complete. The Neural Engine lab saved 21.8% but changed pixels and had one fewer face repair in part 10. Keep the installed GPU. See experiments/coreml/RESULTS.md and WORK-SESSION.md. No scheduled exports are running. Regional selection, flicker checking and high bit-depth formats are separate experiments.
+
+## December 17 afternoon · installed 1.6.1 build 12
+
+The MacBook now has optional Main 10 HEVC in Evidence mode under Advanced. See mac/README.md and mac/VERIFICATION.md. The engine version remains 2.5.5 for existing resume keys. Default H.264 jobs omit the new argument. Previous app and engine are in saved-work/2026-12-17/pre-hevc. Quit and reopen an older running window when idle. Do not interrupt exports.
+
+The single face discrepancy at 92.75 s is a threshold crossing. See experiments/coreml/threshold for the candidate tested on part 10. Keep the GPU default. The accelerated backend still changes synthesized frames. The offline experiments/review/local_changes.py ranks short local changes between aligned exports. Next research should examine frame 1239 as well as previously identified synthesis differences and validate with independent footage before any model switch. Fixed rectangles cannot guarantee identity across occlusion. ProRes and automatic quality review remain experimental.
+
+## December 17 evening · split Neural Engine work
+
+The installed app remains 1.6.1 on Metal. Read experiments/coreml/split/RESULTS.md and README.md. The separate experimental path improved agreement with the full-precision upscaler on normal and dark stills. The timed 200-second export saved 19.5% (33m50s vs 42m02s). Large localized differences in synthesized frames remain, including frame 1778. Do not promote the split implementation. An optional detector recheck subsequently resolved the two tested borderline repair-count differences, with no long benchmark of that guard. Next priority is interpolation stability, including testing on independent footage. Lab evidence is in previews/hd/1.6/precision and the working directory was /private/tmp/enhance-coreml.bAZqUgUk/hybrid.
+
+## Fast movement retries · 17 December, 21:04
+
+See experiments/coreml/split/motion/retry/README.md. Retrying entire independent tracking windows matched 50 of 50 generated frames inside the two flagged windows. Endpoint-only retries made the worst peak larger. The full export screen flagged 19 of 20 parts while missing nine of 17 high-error intervals. No automatic retry was enabled. Keep the installed GPU and pursue motion estimation stability directly before synthesis. No new full-length speed measurement.
+
+## 17 December evening, motion workers installed
+
+The live 2.5.5 engine now uses 2:2:6 RIFE workers for eligible 1080p GPU jobs. All 94 tests passed. On standard GPU inputs all 144 output PNGs were byte-identical, with 8.155 s spent versus 11.747 s. No model or resume key change. Backup in saved-work/2026-12-17/pre-flow. The experimental split run reached 31m34s and exactly matched its previous 33m50s export. It still differs from the standard GPU export. Leave split inference and all seven alternate flow graphs off. See [motion tests](experiments/coreml/split/motion/direct/README.md) and local previews/hd/1.6/direct.
+
+## Independent motion guides, 17 December evening
+
+The [MacBook guide trial](experiments/coreml/split/motion/guide/README.md) reduced the peak difference on 100 stress frames from 93 to 8 when both paths used the adaptive guide. Motion still changed relative to the installed GPU path. Against 40 withheld dark frames, large errors increased and two windows regressed. Keep 1.6.1 on standard GPU. Local logs in previews/hd/1.6/guide. No new full export or speed claim.
+
+## Night footage check, 18 December
+
+Result: mixed. Keep 1.6.1 and the standard GPU path. No app or engine change. Nine paths were scored on 28 night windows (four original, 12 further, and the same 12 darkened) against withheld real frames and the installed path. Split upscaling with stock motion stays within 0.02 levels of the app's moving-area error, but it was worse on 18 of 28 windows and moves some small bright lamps. No motion guide helped consistently. The guides improved the first four clips and then made at least 9 of the 12 further clips worse. Earlier night figures from fresh.log came from a processor fallback without Metal and are invalid. See the [corrected notes](experiments/coreml/split/motion/guide/README.md) and [per-clip tables](experiments/coreml/split/motion/guide/night/RESULTS.md).
+
+A matched 200-second GPU run took 2451.2 s against 1894.5 s split, a gap of about 21 to 23% after allowing for a brief overlapping export. The earlier 24.9% used older GPU worker settings. About 92 s of the gap is overlapped encoding, which could be tested on the standard GPU path without changing any pictures. The speed goal remains unvalidated for dark footage.
+
+## Overlapped encoding trial, 18 December
+
+A [separate trial](experiments/overlap/README.md) of the standard GPU engine encodes each finished part during the next clean-up. The 200-second export took 2317.6 s and is byte-identical to the installed one. The fair saving is about 90 to 105 s, or 4%. All 101 tests, cancel, crash, resume and low-space checks passed. Installed later that day at the user's request. Against this trial, the split Neural Engine run's remaining lead is about 18%, with picture differences.
+
+## 1.6.2 build 13 installed, 18 December
+
+Adds Close Video and a tidier settings panel. Interface only. See the end of mac/README.md and mac/VERIFICATION.md. The overlapped encoding change was installed afterwards. See below.
+
+## Overlapped encoding installed, 18 December
+
+The live engine now encodes each finished part during the next clean-up. The version label stays 2.5.5. All 101 installed tests passed. In the installed app a preview, Stop and resume worked. Cancel, crash and low-space checks on the live engine resumed to byte-identical files. To go back, restore saved-work/2026-12-18/pre-overlap/enhance.py and remove tests/part_encoder.py. Neural Engine and motion-guide experiments remain off.
+
+## 1.7.0 build 14 and Faster mode installed, 18 December
+
+The user accepted very slight face changes for an optional mode. **Faster** (`--faster`, off by default) runs the split upscaler through `faster.py` and the native helper in `tools/faster`. With it off, a 99-frame export is byte-identical to the previous engine, and the version label stays 2.5.5. With it on, the 200-second export took 1875.9 s against 2317.6 s (19% less) and is byte-identical to the earlier lab split export, so its measurements apply. Scope: 8-bit 1280×720 to 1920×1080, x2plus, Light or Full noise removal. Light was tested on one dark clip only. A killed helper, Stop and resume all passed. See [Faster](experiments/faster/README.md).
+
+Dark-scene motion guides are not included. On faces they gain about 0.02 levels in simulated darkness and they still make some clips worse.
+
+The app also gained hover tips on every control (`mac/check-tips.sh` lists them). The smallest window is now 700 points high. 110 engine tests passed after installation. To go back, restore enhance.py, restore.py and installed.app from saved-work/2026-12-18/pre-faster, and remove faster.py and tests/faster_mode.py. `experiments/coreml/split/stage.py` was written for the engine before overlapped encoding and no longer applies cleanly. `install.sh` does not fetch the Neural Engine files.
+
+## Review from baee3d4 and 1.7.1 build 15, 18 December
+
+Whole-tree review of the engine and app. Default, faces, Faster and evidence exports stayed byte-identical on short local clips, and the version label stays 2.5.5, so unfinished jobs still resume. Fixed, each with a test that failed on the old engine:
+
+- Resume asked for the space of the whole export again. It now counts only unfinished parts. Leftovers (`encoding`, `tmp`, a partial `prep.mkv`) are removed before the space check, and after a Stop or an error unless `--keep-temp` is used. Joining checks its exact need first.
+- exFAT drives: macOS adds hidden `._` files there. Use `frame_files`, `frame_path`, `remove_tree` and `drop_companions` for frame folders, never a bare `*.png` glob.
+- Folder names with `%` or square brackets.
+- A source whose picture ends over a second early gets a warning at the start and in the report. It is still exported.
+- Damage in copied sound is a warning. Damage in the finished picture is still refused.
+- A missing `faster.py` falls back to the standard way, and install.sh now copies it.
+- The app keeps an unreadable unfinished list under another name.
+
+See tests/recovery_checks.py (needs macOS for the exFAT disk image) and the end of mac/check-queue.sh. All 124 staged tests ran: 123 passed, and the installer check is skipped outside the Git checkout. To go back, restore the files from saved-work/2026-12-18/pre-review and rebuild the app there with mac/build.sh. Old app bundles, including those in earlier backups, were moved to the Trash on 18 December at the user's request. Rebuild an older app from a backup's mac folder where it has one. Feature-length jobs and network drives are still untested.

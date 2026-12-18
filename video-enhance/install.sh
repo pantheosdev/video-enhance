@@ -83,7 +83,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
 fi
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py enhance.sh; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py enhance.sh; do
   [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
 done
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
@@ -133,16 +133,20 @@ for pkg in ffmpeg python@3.12 git; do
 done
 PY="$BREW_PREFIX/opt/python@3.12/bin/python3.12"
 [ -x "$PY" ] || die "Python 3.12 not found at $PY." "Run: brew reinstall python@3.12   then run install.sh again."
+# Check the same optional HDR build preferred by enhance.py.
+if [ -x "$BREW_PREFIX/opt/ffmpeg-full/bin/ffmpeg" ] && [ -x "$BREW_PREFIX/opt/ffmpeg-full/bin/ffprobe" ]; then
+  export PATH="$BREW_PREFIX/opt/ffmpeg-full/bin:$PATH"
+fi
 command -v ffmpeg >/dev/null || die "ffmpeg isn't available." "Run: brew reinstall ffmpeg"
-for flt in bwdif idet hqdn3d deband cas loudnorm afftdn; do
+for flt in bwdif idet hqdn3d deband cas loudnorm afftdn volumedetect; do
   ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}' | grep -qx "$flt" \
     || die "Your ffmpeg is missing the '$flt' filter." "Run: brew upgrade ffmpeg"
 done
 ok "ffmpeg has everything needed ($(ffmpeg -version | head -1 | awk '{print $3}'))"
 FLT="$(ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}')"
 echo "$FLT" | grep -qx blockdetect || info "Note: this ffmpeg can't measure blockiness, so clean-up strength is judged from noise and bitrate only."
-echo "$FLT" | grep -qx zscale || info "Note: this ffmpeg can't convert HDR video, so HDR (iPhone HDR, HLG) is left as it is."
-if ! echo "$FLT" | grep -qx vidstab; then
+echo "$FLT" | grep -qx zscale || info "HDR exports will stop before processing. For HDR, run brew install ffmpeg-full and retry."
+if ! echo "$FLT" | grep -qx vidstabdetect; then
   echo "$FLT" | grep -qx deshake && info "Note: --stabilize will use ffmpeg's basic steadying (vidstab isn't included in Homebrew's ffmpeg)." \
     || info "Note: --stabilize isn't available with this ffmpeg."
 fi
@@ -228,7 +232,7 @@ if ! "$VENV/bin/python" -m pip install -q "${TESTED[@]}" 2>/dev/null; then
 fi
 ok "Python packages installed"
 
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py enhance.sh README.md; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py enhance.sh README.md; do
   if [ -f "$HERE/$f" ] && [ "$HERE" != "$INSTALL_DIR" ]; then
     cp "$HERE/$f" "$INSTALL_DIR/$f"
   fi
@@ -293,7 +297,7 @@ if "$VENV/bin/python" "$INSTALL_DIR/upscale_torch.py" "$T/in" "$T/up" \
   ok "Backup upscaler runs"
 elif [ "$ESR_BACKUP" = 1 ]; then
   tail -5 "$T/backup.log"
-  die "Neither upscaler could run." "Run install.sh again. If it fails again, send the lines above to Claude."
+  die "Neither upscaler could run." "Run install.sh again. If it fails again, save the error lines above for troubleshooting."
 else
   info "The backup upscaler didn't run, but it isn't needed on this Mac."
 fi
@@ -305,7 +309,7 @@ if "$VENV/bin/python" "$INSTALL_DIR/restore.py" "$T/in" "$T/cl" --weights "$TOOL
   ok "AI clean-up runs"
 else
   tail -5 "$T/restore.log"
-  die "The AI clean-up didn't run." "Run install.sh again. If it fails again, send the lines above to Claude."
+  die "The AI clean-up didn't run." "Run install.sh again. If it fails again, save the error lines above for troubleshooting."
 fi
 
 if [ -f "$TOOLS/upscale/RealESRGAN_x4plus.pth" ]; then

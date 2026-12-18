@@ -13,6 +13,10 @@ jobs:
         run: sw_vers; uname -m; sysctl -n machdep.cpu.brand_string; sysctl -n hw.memsize; df -h ~
       - name: Install (same command the user runs)
         run: bash video-enhance/install.sh < /dev/null
+      - name: Export safety, resume integrity, colour and audio sync
+        run: ~/video-enhance/venv/bin/python tests/export_safety.py
+      - name: Nearly full disk, external drive, folder names and damaged sources
+        run: ENHANCE_TOOLS=~/video-enhance/tools ~/video-enhance/venv/bin/python tests/recovery_checks.py
       - name: Which optional ffmpeg filters this Mac has
         run: |
           for f in blockdetect vidstabdetect deshake zscale bwdif loudnorm; do printf "%s: " $f; ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}' | grep -qx $f && echo yes || echo no; done
@@ -110,9 +114,15 @@ jobs:
           cd "$RUNNER_TEMP/t"; PY=~/video-enhance/venv/bin/python
           $PY "$GITHUB_WORKSPACE/tests/dark_areas.py" make clean_a "shade cam.mp4"
           enhance-video "shade cam.mp4" | tee shade.txt
-          grep "dark areas" shade.txt
+          grep -E "dark areas|gentle local shadow lift" shade.txt
           $PY "$GITHUB_WORKSPACE/tests/dark_areas.py" check "shade cam.mp4" "shade cam_enhanced.mp4"
           $PY "$GITHUB_WORKSPACE/tests/faithful.py" clean_a/0006.png "shade cam_enhanced.mp4" 0.66
+      - name: Face tracking, occlusion and chunk continuity
+        run: ~/video-enhance/venv/bin/python tests/face_tracking.py
+      - name: Severe shadow grain cleanup
+        run: ~/video-enhance/venv/bin/python tests/shadow_grain.py
+      - name: Local shadow and highlight protection
+        run: ~/video-enhance/venv/bin/python tests/local_shadows.py
       - name: Well-lit footage with black clothes and dark hair keeps its look (nothing brightened)
         run: |
           mkdir -p "$RUNNER_TEMP/lit" && cd "$RUNNER_TEMP/lit"; PY=~/video-enhance/venv/bin/python; L="$GITHUB_WORKSPACE/tests/well_lit.py"
@@ -136,6 +146,8 @@ jobs:
           grep -i "video AI upscale" tiny_enhanced.summary.txt
       - name: Night clip, stabilise, no faces, 720p, fast
         run: cd "$RUNNER_TEMP/t" && time enhance-video --model fast --stabilize --res 720 --chunk-seconds 1 --out "$RUNNER_TEMP/t/night stab.mp4" "night cam.mp4"
+      - name: Multiple video tracks, interlaced DVD and 4K HEVC
+        run: ~/video-enhance/venv/bin/python tests/video_formats.py
       - name: 2010-style clips (interlaced DVD, dark old phone, tiny web video)
         continue-on-error: true
         run: |

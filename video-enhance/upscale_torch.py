@@ -66,7 +66,7 @@ def main():
     a = ap.parse_args()
 
     import cv2
-    files = sorted(Path(a.indir).glob("*.png"))
+    files = sorted(Path(a.indir).glob("[!.]*.png"))
     out = Path(a.outdir)
     out.mkdir(parents=True, exist_ok=True)
     device = pick_device(a.device)

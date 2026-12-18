@@ -1,0 +1,49 @@
+#!/bin/bash
+# Ask for the hover tip at every point of the main window, the same way macOS does.
+set -euo pipefail
+cd "$(dirname "$0")"
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+sed '/^@main struct VideoEnhance/,$d' Studio.swift > "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'SWIFT'
+let app = NSApplication.shared; app.setActivationPolicy(.accessory)
+func scan<V:View>(_ name:String,_ view:V,_ size:NSSize,_ setup:()->Void) -> Set<String> {
+    let win = NSWindow(contentRect:NSRect(origin:.zero,size:size),styleMask:[.titled],backing:.buffered,defer:false)
+    win.isReleasedWhenClosed = false
+    let host = NSHostingView(rootView:view)
+    win.contentView = host; win.orderBack(nil); setup()
+    let end = Date().addingTimeInterval(1.5)
+    while Date() < end { RunLoop.main.run(until:Date().addingTimeInterval(0.04)) }
+    let manager = host.perform(Selector(("_dynamicToolTipManager")))!.takeUnretainedValue() as! NSObject
+    let ask = Selector(("dynamicToolTipStringAtPoint:trackingRect:"))
+    typealias Ask = @convention(c) (AnyObject,Selector,NSPoint,UnsafeMutablePointer<NSRect>) -> NSString?
+    let call = unsafeBitCast(manager.method(for:ask),to:Ask.self)
+    var tips = Set<String>(), rect = NSRect.zero
+    for y in stride(from:4.0,to:size.height,by:8) { for x in stride(from:4.0,to:size.width,by:8) {
+        if let t = call(manager,ask,NSPoint(x:x,y:y),&rect) { tips.insert(t as String) }
+    } }
+    print("\n"+name)
+    for t in tips.sorted() { print("  -",t.replacingOccurrences(of:"\n",with:"  |  ")) }
+    win.orderOut(nil)
+    return tips
+}
+app.finishLaunching(); setvbuf(stdout,nil,_IONBF,0)
+let s = Studio(), movie = URL(fileURLWithPath:CommandLine.arguments[1])
+var all = scan("Main window",Workspace(studio:s),NSSize(width:1060,height:760)) { s.load(movie) }
+all.formUnion(scan("With a result",Workspace(studio:s),NSSize(width:1060,height:760)) { s.result = movie; s.advanced.faster = true })
+all.formUnion(scan("Advanced",AdvancedSettings(studio:s),NSSize(width:520,height:640)) {})
+var missing = false
+for text in ["Full video can take hours","Where the preview begins","How long the preview","current player position",
+             "Size of the finished","in-between frames","evens out the volume","no AI, for footage","How a small video",
+             "Cleans speckles","Brightens dark","Sharpens blurry faces","Steadies shaky","Saves time when 720p","Fine-tune",
+             "Line up several","current export","time and space","Start the export","Clear the window","drag one into",
+             "favourite settings","unused file name","folder and file name","original video","enhanced video","side by side",
+             "AI detail","closer to the original","Makes edges crisper","light texture","original look","larger upscaler",
+             "keeps more detail","progress is saved"] {
+    if !all.contains(where:{ $0.contains(text) }) { print("MISSING",text); missing = true }
+}
+precondition(!missing,"Some controls have no tip")
+precondition(all.filter { !$0.hasPrefix("/") }.allSatisfy { $0.count <= 130 },"A tip is too long")
+print("\nPassed",all.count,"hover tips")
+SWIFT
+swiftc -swift-version 5 "$tmp/main.swift" Comparison.swift Presets.swift -o "$tmp/checks" 2>&1 | grep "error:" || true
+"$tmp/checks" "${1:-$HOME/video-enhance/previews/paris/720.mp4}"

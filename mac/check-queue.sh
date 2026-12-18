@@ -1,0 +1,102 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+sed '/^@main struct VideoEnhance/,$d' Studio.swift > "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'SWIFT'
+let application = NSApplication.shared
+application.setActivationPolicy(.accessory)
+application.finishLaunching()
+let folder = URL(fileURLWithPath:CommandLine.arguments[1])
+let history = folder.appendingPathComponent("jobs.json")
+let source = folder.appendingPathComponent("source.mp4")
+let first = Studio(historyURL:history)
+first.source = source
+first.evidence = true
+first.size = "720"
+first.start = "0.25"
+first.duration = "0.5"
+first.enqueue()
+first.enqueue()
+precondition(first.exports.waiting.count == 1)
+first.chooseNextName()
+first.preview = false
+first.advanced.hevc10 = true
+first.enqueue()
+precondition(first.exports.waiting.count == 2)
+let jobs = first.exports.waiting
+precondition(jobs[0].job.advanced?.hevc10 == nil && jobs[1].job.advanced?.hevc10 == true)
+let reopened = Studio(historyURL:history)
+precondition(!reopened.running && reopened.exports.waiting.count == 2)
+let missing = folder.appendingPathComponent("missing.mp4")
+try FileManager.default.moveItem(at:source,to:missing)
+reopened.startQueue()
+precondition(!reopened.running && reopened.exports.waiting.count == 2)
+try FileManager.default.moveItem(at:missing,to:source)
+print("PASS Paused recovery and missing input")
+let sentinel = Data("existing".utf8)
+let output = URL(fileURLWithPath:jobs[0].id)
+try sentinel.write(to:output)
+reopened.startQueue()
+let check = try Data(contentsOf:output)
+precondition(!reopened.running && check == sentinel && reopened.exports.waiting.count == 2)
+try FileManager.default.removeItem(at:output)
+reopened.startQueue()
+precondition(reopened.running)
+reopened.removeQueued(jobs[1])
+precondition(reopened.exports.waiting.count == 2)
+RunLoop.current.run(until:Date().addingTimeInterval(0.25))
+reopened.stop()
+let interrupted = Date().addingTimeInterval(15)
+while reopened.running && Date() < interrupted {
+    RunLoop.current.run(until:Date().addingTimeInterval(0.1))
+}
+precondition(!reopened.running && reopened.stopped && reopened.exports.waiting.count == 2)
+let retry = Studio(historyURL:history)
+precondition(retry.unfinished.count == 1 && retry.exports.waiting.count == 2)
+print("PASS Stop retains both entries for restart")
+retry.startQueue()
+let limit = Date().addingTimeInterval(90)
+while retry.running && Date() < limit {
+    RunLoop.current.run(until:Date().addingTimeInterval(0.1))
+}
+print(retry.status)
+print(retry.log.suffix(300))
+precondition(!retry.running && retry.exports.waiting.isEmpty)
+let saved = Studio(historyURL:history)
+precondition(saved.exports.recent.map{$0.id} == jobs.reversed().map{$0.id})
+precondition(saved.unfinished.isEmpty)
+for job in jobs { precondition(FileManager.default.fileExists(atPath:job.id)) }
+saved.clearRecent()
+precondition(Studio(historyURL:history).exports.recent.isEmpty)
+precondition(FileManager.default.fileExists(atPath:jobs[1].id))
+let file = saved.listURL!
+try sentinel.write(to:file)
+let broken = Studio(historyURL:history)
+broken.source = source
+broken.enqueue()
+let after = try Data(contentsOf:file)
+precondition(broken.listLocked && after == sentinel)
+let oldList = Data("[{\"input\":\"old.mov\"}]".utf8)
+try oldList.write(to:history)
+let recovered = Studio(historyURL:history)
+precondition(recovered.saveWarning.contains("kept as"))
+recovered.source = source
+recovered.record(PendingExport(recovered)!,finished:false)
+let copies = try FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)
+    .filter { $0.lastPathComponent.hasPrefix("jobs.damaged-") }
+let keptList = try Data(contentsOf:copies[0])
+precondition(copies.count == 1 && keptList == oldList && Studio(historyURL:history).unfinished.count == 1)
+print("PASS Unreadable unfinished list is kept beside the new one")
+print("PASS Two sequential exports, output protection, history and damaged storage")
+SWIFT
+swiftc -swift-version 5 "$tmp/main.swift" Comparison.swift Presets.swift -o "$tmp/checks"
+ffmpeg -v error -f lavfi -i testsrc2=s=320x180:r=10:d=2 -c:v libx264 "$tmp/source.mp4"
+"$tmp/checks" "$tmp"
+probe_codec() {
+    ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt -of csv=p=0 "$1"
+}
+test "$(probe_codec "$tmp/source_preview.mp4")" = "h264,yuv420p"
+test "$(probe_codec "$tmp/source_preview_2.mp4")" = "hevc,yuv420p10le"
+echo "PASS H.264 and 10-bit HEVC retained through queue restart"

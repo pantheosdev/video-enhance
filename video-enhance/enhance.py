@@ -4,21 +4,28 @@
 Normally started through enhance.sh (or the `enhance-video` command that
 install.sh sets up). Run with --help to see all options.
 """
+from concurrent.futures import ThreadPoolExecutor
 import argparse
+import errno
+import hashlib
+import fcntl
+import unicodedata
 import json
 import math
-import shlex
 import os
 import re
+import shlex
 import shutil
+import select
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from fractions import Fraction
 from pathlib import Path
 
-VERSION = "2.4"
+VERSION = "2.5.5"
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
 ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
@@ -41,9 +48,11 @@ ESR_X2_MAX = 2.25
 # Whether dark areas are shade or dark things in a lit room (black clothes, dark hair) is
 # decided once for the video from how bright the things near them are (shade_score):
 # up to SHADE_NEAR[0] it is shade and gets the full lift, from SHADE_NEAR[1] it is a lit
-# room and gets none, and in between part of it.
+# room and gets none, and in between part of it. In mixed light, also check
+# for broad dim areas hidden by bright surroundings.
 DARK_ZONE_MIN, DARK_ZONE_GAIN = 0.05, 1.1
 SHADE_NEAR = (0.50, 0.60)
+LOCAL_SHADE = {"local": True, "target": 0.32, "amount": 0.75, "max": 1.95, "size": 6}
 ZONES = {"auto": {"target": 0.42, "amount": 0.7, "max": 3.0},
          "strong": {"target": 0.5, "amount": 0.9, "max": 4.0}}
 # The whole-picture (night) lift is for video that is dark all over. When the brightest
@@ -55,14 +64,16 @@ SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
-FALLBACK = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
+INITIAL_BACKENDS = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
             "restore_cpu": False, "esr_torch": os.environ.get("ENHANCE_NO_TORCH_UPSCALE") == "1",
             "esr_cpu": False}
+FALLBACK = INITIAL_BACKENDS.copy()
 
 COPY_AUDIO = ("aac", "mp3", "alac", "ac3", "eac3")    # sound formats an MP4 can hold as they are
 
 STANDARD_RATES = [Fraction(x) for x in ("12", "15", "24000/1001", "24", "25", "30000/1001", "30",
-                                         "48", "50", "60000/1001", "60")]
+                                         "48", "50", "60000/1001", "60", "90", "100", "120000/1001",
+                                         "120", "144", "200", "240000/1001", "240")]
 
 
 # ----------------------------------------------------------------- helpers
@@ -84,8 +95,11 @@ LOG = None
 
 def log(text):
     if LOG:
-        with open(LOG, "a", errors="replace") as f:
-            f.write(text if text.endswith("\n") else text + "\n")
+        try:
+            with open(LOG, "a", errors="replace") as f:
+                f.write(text if text.endswith("\n") else text + "\n")
+        except OSError:
+            pass  # a full disk must not obscure the original failure
 
 
 def run(cmd, what, capture=False, check=True, cwd=None):
@@ -100,6 +114,8 @@ def run(cmd, what, capture=False, check=True, cwd=None):
     if err:
         log(err[-20000:])
     if check and p.returncode != 0:
+        if "no space left on device" in (out + err).lower():
+            raise Stop(f"{what} ran out of disk space. Free space on the output drive and retry.")
         tail = "\n".join((out + err).strip().splitlines()[-12:])
         raise Stop(f"{what} failed.\n--- last lines from the tool ---\n{tail}")
     return (out, err) if capture else out
@@ -158,8 +174,34 @@ def have_filter(name, _cache={}):
     return name in _cache["list"]
 
 
-def count_files(d, pattern="*.png"):
-    return len(list(Path(d).glob(pattern)))
+def frame_files(d):
+    """The frames in a folder, in order. On drives such as exFAT, macOS puts a hidden
+    "._" companion next to every file, and those are not frames."""
+    return sorted(Path(d).glob("[!.]*.png"))
+
+
+def frame_path(d):
+    """ffmpeg's name for the numbered frames in a folder. A % in the folder's own name is doubled."""
+    return str(d).replace("%", "%%") + "/%08d.png"
+
+
+def remove_tree(d):
+    """Delete a working folder. Removing a file on exFAT also removes its "._" companion,
+    so something already gone isn't a problem."""
+    def failed(_, path, exc):
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+    shutil.rmtree(d, onexc=failed)
+
+
+def drop_companions(d):
+    """RIFE and the ncnn upscaler read every .png in a folder, companions too, so remove those."""
+    for f in Path(d).glob("._*.png"):
+        f.unlink(missing_ok=True)
+
+
+def count_files(d):
+    return len(frame_files(d))
 
 
 # --------------------------------------------------------------- analysis
@@ -172,13 +214,13 @@ def np_mod():
         raise Stop("Python package numpy is missing. Run install.sh again.")
 
 
-def grab_frames(src, times, vf, pix, w, h, window):
+def grab_frames(src, times, vf, pix, w, h, window, stream="v:0"):
     """Grab single frames at the given times as numpy arrays."""
     np = np_mod()
-    frames = []
     chans = {"gray": 1, "yuv444p": 3, "rgb24": 3}[pix]
-    for t in times:
-        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}"] + window["in"] + ["-i", src, "-frames:v", "1"]
+
+    def sample(t):
+        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}"] + window["in"] + ["-i", src, "-map", f"0:{stream}", "-frames:v", "1"]
         if vf:
             cmd += ["-vf", vf]
         cmd += ["-f", "rawvideo", "-pix_fmt", pix, "-"]
@@ -187,10 +229,71 @@ def grab_frames(src, times, vf, pix, w, h, window):
         if len(p.stdout) >= size:
             a = np.frombuffer(p.stdout[:size], np.uint8)
             if chans == 1:
-                frames.append(a.reshape(h, w))
-            else:
-                frames.append(a.reshape(h, w, 3) if pix == "rgb24" else a.reshape(3, h, w))
-    return frames
+                return a.reshape(h, w)
+            return a.reshape(h, w, 3) if pix == "rgb24" else a.reshape(3, h, w)
+        return None
+
+    # Keep independent seeks and their original order, including missing
+    # samples. Cap concurrent decoders and avoid extra large raw frames.
+    times = list(times)
+    workers = min(3, os.cpu_count() or 1, len(times))
+    if workers < 2 or w * h * chans > 3 * 1920 * 1080 or window.get("serial_samples"):
+        return [a for a in map(sample, times) if a is not None]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        frames = list(pool.map(sample, times))
+    # A decoder may run short of resources under concurrency. Retry only
+    # missing samples serially, keeping the position of each successful seek.
+    for i, frame in enumerate(frames):
+        if frame is None:
+            frames[i] = sample(times[i])
+    return [frame for frame in frames if frame is not None]
+
+
+def analysis_frames(src, times, window, stream, views):
+    """Decode each timestamp once for the three independent analysis filters."""
+    def separate():
+        return tuple(grab_frames(src, times, *view, window, stream) for view in views)
+
+    # Avoid additional decoder buffers for large sources, non-POSIX systems
+    # and extreme aspect ratios. Retain the original three-pass fallback.
+    if (os.name != "posix" or window.get("serial_samples") or not times
+            or any(w * h > 1920 * 1080 for _, _, w, h in views)):
+        return separate()
+    np = np_mod()
+    (_, _, fw, fh), (_, _, w, h), _ = views
+    size = 3 * w * h
+
+    def sample(t):
+        # Keep the two small planes in private, automatically removed files.
+        # Independent output descriptors cannot interleave, unlike one pipe.
+        with tempfile.TemporaryFile() as yuv, tempfile.TemporaryFile() as rgb:
+            fds = (yuv.fileno(), rgb.fileno())
+            cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t:.3f}"] + window["in"] + ["-i", src]
+            for (vf, pix, _, _), fd in zip(views, (1, *fds)):
+                cmd += ["-map", f"0:{stream}", "-frames:v", "1"]
+                if vf:
+                    cmd += ["-vf", vf]
+                cmd += ["-f", "rawvideo", "-pix_fmt", pix, f"pipe:{fd}"]
+            run = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=fds)
+            if run.returncode or len(run.stdout) != fw * fh:
+                return None
+            yuv.seek(0)
+            rgb.seek(0)
+            a, b = yuv.read(size + 1), rgb.read(size + 1)
+            if len(a) != size or len(b) != size:
+                return None
+            return (np.frombuffer(run.stdout, np.uint8).reshape(fh, fw),
+                    np.frombuffer(a, np.uint8).reshape(3, h, w),
+                    np.frombuffer(b, np.uint8).reshape(h, w, 3))
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(3, os.cpu_count() or 1, len(times))) as pool:
+            rows = list(pool.map(sample, times))
+    except OSError:
+        return separate()
+    if any(row is None for row in rows):
+        return separate()
+    return tuple(map(list, zip(*rows)))
 
 
 def noise_sigma(gray):
@@ -211,12 +314,12 @@ def parse_idet(text):
     return tuple(int(x) for x in m[-1])
 
 
-def frame_rate_from_times(src, start, dur):
+def frame_rate_from_times(src, start, dur, stream):
     """The rate that keeps every real frame of a variable-rate video. Cameras that
     switch between rates (30 fps in daylight, 12 at night) would lose real frames at
     the average rate, so when there is a clearly faster rate in the mix, use that."""
     np = np_mod()
-    out, _ = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals",
+    out, _ = run(["ffprobe", "-v", "error", "-select_streams", str(stream), "-read_intervals",
                   f"{start:.3f}%+{min(dur, 60):.3f}", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
                   src], "Reading frame times", capture=True, check=False)
     t = []
@@ -251,14 +354,15 @@ def odd_pixels(vs):
 def analyse_video(src, info, vs, window, args):
     """Measure the source so the clean-up can be matched to it."""
     np = np_mod()
-    a = {}
+    a = {"video_index": vs["index"]}
+    video_map = f"0:{vs['index']}"
     dur = window["dur"]
     start = window["start"]
 
     # Interlacing
     mid = start + dur * 0.3
     out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{mid:.3f}", "-i", src, "-t", f"{min(dur, 20):.3f}",
-                    "-map", "0:v:0", "-vf", "idet", "-f", "null", "-"], "Checking for interlacing", capture=True)
+                    "-map", video_map, "-vf", "idet", "-f", "null", "-"], "Checking for interlacing", capture=True)
     tff, bff, prog = parse_idet(out + err)
     fo = (vs.get("field_order") or "").lower()
     combed = tff + bff
@@ -280,17 +384,27 @@ def analyse_video(src, info, vs, window, args):
     if avg <= 0:
         avg = r
     out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{start:.3f}", "-i", src,
-                    "-t", f"{min(dur, 60):.3f}", "-map", "0:v:0", "-vf", "vfrdet", "-f", "null", "-"],
+                    "-t", f"{min(dur, 60):.3f}", "-map", video_map, "-vf", "vfrdet", "-f", "null", "-"],
                    "Checking the frame rate", capture=True)
     m = re.findall(r"VFR:([\d.]+)", out + err)
     vfr_ratio = float(m[-1]) if m else 0.0
     a["vfr"] = vfr_ratio > 0.05 or (r > 0 and abs(float(r) - float(avg)) / float(r) > 0.02)
     rate = r
     if a["vfr"]:
-        rate = frame_rate_from_times(src, start, dur) or avg
-    if rate > 60:
-        rate = Fraction(60)
-    a["src_fps"] = str(snap_rate(rate))
+        rate = frame_rate_from_times(src, start, dur, vs["index"]) or avg
+    # A known constant rate is already an exact clock. Snapping 29.5 to
+    # 29.97 inserts pictures, and the old 60 fps cap discarded real ones.
+    # Keep a bound on implausible rates reported by malformed timestamps.
+    if rate <= 0:
+        rate = avg if avg > 0 else Fraction(30)
+    if rate > 240:
+        a["rate_limited"] = str(rate)
+        rate = Fraction(240)
+    elif not a["vfr"] and r == avg and r.denominator <= 1001:
+        rate = r
+    else:
+        rate = snap_rate(rate)
+    a["src_fps"] = str(rate)
 
     # Colour matrix of the source
     cs = (vs.get("color_space") or "").lower()
@@ -305,6 +419,11 @@ def analyse_video(src, info, vs, window, args):
     trc = (vs.get("color_transfer") or "").lower()
     a["hdr"] = trc in ("smpte2084", "arib-std-b67")
     a["bits"] = 10 if re.search(r"p(9|10|12|14|16)", vs.get("pix_fmt") or "") else 8
+    if getattr(args, "hevc10", False):
+        # Packed and semi-planar 10+ bit inputs lack the usual planar suffix.
+        if (re.match(r"(?:p[024](?:10|12|16)|gray(?:10|12|14|16)|rgb48|bgr48|rgba64|bgra64|x2rgb10|x2bgr10)",
+                     vs.get("pix_fmt") or "") or (finite(vs.get("bits_per_raw_sample")) or 0) > 8):
+            a["bits"] = 10
     fmt = "yuv420p10le" if a["bits"] > 8 else "yuv420p"
     # Everything after this first filter is normal-range (TV) video, so every later
     # step reads the levels the same way. Full-range cameras (yuvj, "pc") are converted
@@ -326,7 +445,7 @@ def analyse_video(src, info, vs, window, args):
     sar_fix = SAR_FIX.format(flags="") + "," if odd_pixels(vs) else ""
     probe_vf = ((head + "," if head else "") + deint + sar_fix).rstrip(",")
     # Work out the frame size after that chain
-    out, err = run(["ffmpeg", "-hide_banner", "-ss", f"{start + dur * 0.5:.3f}", "-i", src, "-frames:v", "1"]
+    out, err = run(["ffmpeg", "-hide_banner", "-ss", f"{start + dur * 0.5:.3f}", "-i", src, "-map", video_map, "-frames:v", "1"]
                    + (["-vf", probe_vf] if probe_vf else []) + ["-f", "rawvideo", "-pix_fmt", "gray", "-"],
                    "Reading a test frame", capture=True)
     m = re.findall(r"Video: rawvideo.*?, (\d+)x(\d+)", err)
@@ -335,7 +454,15 @@ def analyse_video(src, info, vs, window, args):
     else:
         fw, fh = int(vs["width"]), int(vs["height"])
     times = [start + dur * (i + 0.5) / 10 for i in range(10)]
-    grays = grab_frames(src, times, probe_vf, "gray", fw, fh, window)
+    small = f"{probe_vf + ',' if probe_vf else ''}scale=320:-2"
+    sh = even(320 * fh / fw)
+    rgb_vf = (f"{probe_vf + ',' if probe_vf else ''}scale=320:{sh}:in_color_matrix={a['matrix']}"
+              f":in_range={a['range']}:flags=area,format=rgb24")
+    grays, yuvs, rgbs = analysis_frames(src, times, window, vs["index"], (
+        (probe_vf, "gray", fw, fh),
+        (small, "yuv444p", 320, sh),
+        (rgb_vf, "rgb24", 320, sh),
+    ))
     if grays:
         sig = sorted(noise_sigma(g) for g in grays)
         a["noise"] = sig[len(sig) // 2]
@@ -343,9 +470,6 @@ def analyse_video(src, info, vs, window, args):
         a["noise"] = 0.0
 
     # Brightness, contrast and colour cast, on small copies
-    small = f"{probe_vf + ',' if probe_vf else ''}scale=320:-2"
-    sh = even(320 * fh / fw)
-    yuvs = grab_frames(src, times, small, "yuv444p", 320, sh, window)
     if yuvs:
         st = np.stack(yuvs).astype(np.float32)
         Y, U, V = st[:, 0], st[:, 1], st[:, 2]
@@ -382,20 +506,17 @@ def analyse_video(src, info, vs, window, args):
     a["block"] = 0.0
     if have_filter("blockdetect"):
         out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{start + dur * 0.4:.3f}", "-i", src,
-                        "-t", f"{min(dur, 8):.3f}", "-map", "0:v:0", "-vf",
+                        "-t", f"{min(dur, 8):.3f}", "-map", video_map, "-vf",
                         deint + "blockdetect=period_min=8:period_max=8", "-f", "null", "-"],
                        "Checking for compression blocks", capture=True, check=False)
         m = re.findall(r"block mean:\s*([\d.]+)", out + err)
         if m:
             a["block"] = float(m[-1])
     # Brightness on the same RGB picture the AI steps will see
-    rgb_vf = (f"{probe_vf + ',' if probe_vf else ''}scale=320:{sh}:in_color_matrix={a['matrix']}"
-              f":in_range={a['range']}:flags=area,format=rgb24")
-    rgbs = grab_frames(src, times, rgb_vf, "rgb24", 320, sh, window)
     if rgbs:
         lum = np.stack(rgbs).astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32) / 255.0
         a["l_lo"], a["l_mid"], a["l_p90"], a["l_hi"] = (float(v) for v in np.percentile(lum, [0.5, 50, 90, 99.8]))
-        a["zone_share"], a["shade_near"] = zone_share(np, lum)
+        a["zone_share"], a["shade_near"], a["local_share"] = zone_share(np, lum)
     else:
         a.update(l_lo=0.05, l_mid=0.45, l_p90=0.8, l_hi=0.95, zone_share=0.0, shade_near=None)
 
@@ -449,24 +570,26 @@ def curve(x, k):
 
 
 def zone_share(np, lum):
-    """(share, near): the share of the picture (0..1) that the shade lift would brighten
+    """(share, near, local): the share of the picture (0..1) that the shade lift would brighten
     by more than DARK_ZONE_GAIN, and how bright the things near the dark areas are
-    (restore.shade_score; None if there are none), measured the way restore.py works.
+    (restore.shade_score; None if there are none), and median local shade coverage across samples.
     lum: frames x H x W, 0..1."""
     try:
         import cv2
         sys.path.insert(0, str(HERE))
         from restore import zone_gain, small_lum, shade_score
     except ImportError:
-        return 0.0, None
-    shares, near = [], []
+        return 0.0, None, 0.0
+    shares, near, local = [], [], []
     for l in lum:
         small = small_lum(np, cv2, np.ascontiguousarray(l, np.float32))
         shares.append(float((zone_gain(np, cv2, small, ZONES["auto"]) > DARK_ZONE_GAIN).mean()))
+        local.append(float((zone_gain(np, cv2, small, LOCAL_SHADE) > DARK_ZONE_GAIN).mean()))
         v = shade_score(np, cv2, small)
         if v is not None:
             near.append(v)
-    return round(float(np.mean(shares)), 4), (round(float(np.median(near)), 3) if near else None)
+    return (round(float(np.mean(shares)), 4), round(float(np.median(near)), 3) if near else None,
+            round(float(np.median(local)), 4))
 
 
 def shade_weight(a):
@@ -482,7 +605,7 @@ def dark_zone_share(a, tone=None):
     return a.get("zone_share") or 0.0
 
 
-def tone_plan(a, cleaned=False):
+def tone_plan(a, cleaned=False, auto_grain=True):
     """One fixed brightness curve for the whole clip, or None if the clip isn't dark.
     Aims for a natural night look: people and surroundings readable, blacks still
     black, lights not blown out, colours not pushed, noise not blown up.
@@ -530,9 +653,20 @@ def tone_plan(a, cleaned=False):
         return None                          # partly lit (see LIT_P90): the lift faded out
     gain = mid_after / max(mid, 1e-3)        # how much the middle tones were lifted overall
     sat = 1.0          # colour is lifted less than brightness in restore.py itself
-    return {"black": round(black, 4), "white": round(white, 4), "k": round(k, 3), "top": round(top, 3),
-            "sat": round(sat, 3), "chroma_blur": 1.5 if gain > 2 else 0.0,
-            "mid_before": round(mid, 3), "mid_after": round(mid_after, 3)}
+    t = {"black": round(black, 4), "white": round(white, 4), "k": round(k, 3), "top": round(top, 3),
+         "sat": round(sat, 3), "chroma_blur": 1.5 if gain > 2 else 0.0,
+         "mid_before": round(mid, 3), "mid_after": round(mid_after, 3)}
+    # Restrict extra grain cleanup to steep lifts of genuinely dark, noisy footage.
+    # Ramp the strength so adjacent lighting phases do not get radically different treatment.
+    noise = a.get("noise", 0.0)
+    exposure = min(max((0.16 - mid) / 0.08, 0.0), 1.0)
+    noise_weight = min(max((noise - 3.5) / 5.0, 0.0), 1.0)
+    lift = min(max((gain - 1.5) / 1.5, 0.0), 1.0)
+    highlight_weight = min(max((0.48 - p90) / 0.13, 0.0), 1.0)
+    amount = round(exposure * noise_weight * lift * highlight_weight, 3)
+    if auto_grain and amount:
+        t["shadow_grain"] = amount
+    return t
 
 
 # How much picture a codec gets out of each bit, compared with H.264
@@ -557,6 +691,11 @@ def cleanup_plan(a, args, w, h):
         return None, "off"
     if args.cleanup in ("light", "full"):
         return (0.6 if args.cleanup == "light" else 1.0), args.cleanup
+    return automatic_cleanup(a, w, h)
+
+
+def automatic_cleanup(a, w, h):
+    """The automatic setting shared by processing and estimate guidance."""
     bpp = a.get("bpp")
     ebpp = bpp * CODEC_CREDIT.get(a.get("codec"), 1.0) if bpp is not None else None   # H.264-equivalent
     small = max(w, h) <= 1000
@@ -574,6 +713,50 @@ def cleanup_plan(a, args, w, h):
     if low or a["noise"] >= 1.6 or dark:
         return 0.6, "light"
     return None, "off"
+
+
+def setting_suggestions(plan, args):
+    """Offer guidance for this estimate only. Never change or persist a choice."""
+    if args.evidence:
+        return []
+    a = plan["analysis"]
+    hints = []
+    if plan.get("tone_phases") and not args.no_color and all("l_mid" in p for p in plan["tone_phases"]):
+        phases = plan["tone_phases"]
+        darkest = min(phases, key=lambda p: p["l_mid"])
+        t = max(0.0, darkest["t0"])
+        hints.append(f"Lighting changes. Preview the darker section from {fmt_time(t)} "
+                     "and check faces and highlights before exporting.")
+    elif plan.get("shadow_grain") and not args.no_color:
+        hints.append("Deep shadows contain grain. Try Automatic shadows before Strong "
+                     "and check whether skin texture survives the lift.")
+    elif plan.get("zones") and args.shadows == "auto" and not args.no_color:
+        hints.append(f"Keep Automatic shadows for uneven lighting. About "
+                     f"{plan['dark_share']:.0%} of the picture is in shade.")
+    if plan.get("ai_model") == "realbasicvsr" and (plan.get("tone") or a["l_mid"] < 0.30):
+        hints.append("Compare Photo detail on this dark footage. The Video model can smear faces in low light.")
+    if args.denoise == "auto":
+        # Reuse the planner, including its codec and compression safeguards.
+        _, level = automatic_cleanup(a, *plan["src_size"])
+        if level == "off":
+            reason = "The sample shows little damage. Skipping AI cleanup saves time and protects texture."
+        elif a["noise"] >= 3.5:
+            reason = "The sample is noisy. Check hair and fine edges for smoothing."
+        elif block_score(a) >= 1.6:
+            reason = "Compression blocks are visible in the measurements. Check sharp edges in a preview."
+        elif a["l_mid"] < 0.30:
+            reason = "The picture is dim. Check the darkest areas for noise after brightening."
+        else:
+            reason = "The source size or compression level suggests checking fine detail in a preview."
+        verb = "Keep" if args.cleanup == level else "Try"
+        if args.cleanup == "auto":
+            hints.append(f"Automatic noise removal selects {level.capitalize()}. {reason}")
+        else:
+            hints.append(f"{verb} {level.capitalize()} for noise removal. {reason}")
+    if plan.get("interp"):
+        hints.append(f"Choose Keep original at {fmt_rate(frac(plan['base_fps']))} fps to skip frame-rate conversion "
+                     "if you do not need a higher frame rate.")
+    return hints[:3]
 
 
 def analyse_audio(src, astream, window):
@@ -660,7 +843,7 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
                       SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f]
     vf += [f"fps={fps:.4f}", f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area",
            "format=rgb24"]
-    cmd = ["ffmpeg", "-v", "error"] + whole["in"] + ["-i", str(src), "-map", "0:v:0", "-vf", ",".join(vf),
+    cmd = ["ffmpeg", "-v", "error"] + whole["in"] + ["-i", str(src), "-map", f"0:{vs['index']}", "-vf", ",".join(vf),
                                                      "-f", "rawvideo", "-"]
     log("\n$ " + " ".join(cmd))
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -720,7 +903,7 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
         probe = ",".join(vf[:-3])
         rgb_vf = (f"{probe + ',' if probe else ''}scale=320:{sh}:in_color_matrix={a['matrix']}"
                   f":in_range={a['range']}:flags=area,format=rgb24")
-        rgbs = grab_frames(src, times, rgb_vf, "rgb24", 320, sh, whole)
+        rgbs = grab_frames(src, times, rgb_vf, "rgb24", 320, sh, whole, vs["index"])
         if not rgbs:
             return None
         lum = np.stack(rgbs).astype(np.float32) @ wts / 255.0
@@ -748,19 +931,34 @@ def build_plan(src, info, args, window):
     if not vstreams:
         raise Stop("This file has no video picture in it.")
     vs = vstreams[0]
+    if getattr(args, "hevc10", False):
+        wide = "2020" in (vs.get("color_space") or "") or vs.get("color_primaries") == "bt2020"
+        if wide and vs.get("color_transfer") not in ("smpte2084", "arib-std-b67"):
+            raise Stop("10-bit export cannot safely convert BT.2020 without PQ or HLG transfer metadata. "
+                       "Use a correctly tagged HDR or standard BT.709 source.")
+        caps = run(["ffmpeg", "-hide_banner", "-h", "encoder=libx265"], "Checking HEVC support", check=False)
+        if "yuv420p10le" not in caps.split():
+            raise Stop("This FFmpeg lacks 10-bit libx265 support. Turn off 10-bit HEVC or install ffmpeg-full.")
     astreams = [s for s in info["streams"] if s.get("codec_type") == "audio"]
 
     say("Measuring the video…")
     # Measure the whole video even for a preview, so the preview looks like the full run will
     whole = {"start": 0.0, "dur": float(window.get("full_dur") or window["dur"]), "limited": False,
-             "in": window["in"]}
+             "in": window["in"], "serial_samples": int(vs["width"]) * int(vs["height"]) > 1920 * 1080}
     a = analyse_video(src, info, vs, whole, args)
     plan = {"analysis": a, "notes": []}
     notes = plan["notes"]
+    if len(vstreams) > 1:
+        notes.append(f"multiple video tracks → using the first picture track (stream {vs['index']})")
 
     # --- frame rate decisions
     src_fps = Fraction(a["src_fps"])
     want = args.fps
+    if a.get("rate_limited"):
+        notes.append(f"measured rate {fmt_rate(Fraction(a['rate_limited']))} fps exceeds 240 fps, "
+                     "so some frames will be dropped")
+    elif src_fps > 60:
+        notes.append(f"preserving the high source rate of {fmt_rate(src_fps)} fps increases processing time")
     bwdif_mode = None
     if a["interlaced"]:
         # Each field becomes a frame: true, smooth motion straight from the source.
@@ -782,6 +980,8 @@ def build_plan(src, info, args, window):
         if t < base:
             notes.append(f"source is already {fmt_rate(base)} fps; not lowering it")
     interp = target > base * Fraction(101, 100)
+    if not interp:
+        target = base  # don't speed the movie up without making new frames
     ratio = Fraction(target) / Fraction(base) if interp else Fraction(1)
     if interp and ratio.denominator > 50:
         ratio = ratio.limit_denominator(50)
@@ -849,14 +1049,15 @@ def build_plan(src, info, args, window):
         pre.append(a["head_vf"])
     strength, clean_level = cleanup_plan(a, args, w, h)
     plan["cleanup"] = {"strength": strength, "level": clean_level}
-    tone = None if args.no_color else tone_plan(a, cleaned=bool(strength) and strength >= 1.0)
+    tone_options = {"cleaned": bool(strength) and strength >= 1.0, "auto_grain": args.denoise == "auto"}
+    tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
     if not args.no_color:
         phases = light_phases(src, a, vs, base, bwdif_mode, whole)
         if phases:
             for ph in phases:
                 ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in ("l_lo", "l_mid", "l_p90", "l_hi") if k in ph}),
-                                       cleaned=bool(strength) and strength >= 1.0)
+                                       **tone_options)
             lit = [ph for ph in phases if ph["tone"]]
             if lit and len(lit) < len(phases) or len({json.dumps(ph["tone"]) for ph in lit}) > 1:
                 plan["tone_phases"] = phases
@@ -864,6 +1065,10 @@ def build_plan(src, info, args, window):
                 tone = min(lit, key=lambda ph: ph["l_mid"])["tone"]
             elif not lit:
                 tone = None
+    active_tones = [ph["tone"] for ph in plan["tone_phases"]] if plan["tone_phases"] else [tone]
+    plan["shadow_grain"] = any(t and t.get("shadow_grain") for t in active_tones)
+    if plan["shadow_grain"]:
+        notes.append("very dark, grainy footage → extra shadow grain cleanup around the brightness lift")
     plan["tone"] = tone
     plan["zones"] = None
     plan["dark_share"] = dark_zone_share(a, tone)
@@ -875,6 +1080,12 @@ def build_plan(src, info, args, window):
     if args.shadows != "off" and not args.no_color and (
             args.shadows == "strong" or (not tone and plan["dark_share"] >= DARK_ZONE_MIN and weight >= 0.1)):
         plan["zones"] = dict(ZONES[args.shadows], weight=weight)
+    elif (args.shadows == "auto" and not args.no_color and not tone
+          and a["l_mid"] >= .32 and a["l_p90"] >= .65
+          and a.get("local_share", 0) >= DARK_ZONE_MIN):
+        plan["zones"] = dict(LOCAL_SHADE)
+        plan["dark_share"] = a["local_share"]
+        notes.append("mixed lighting → gentle local shadow lift")
     deblock = None
     # The AI clean-up removes blocks far better than the old filter, which only blurs them
     if args.denoise != "off" and not strength:
@@ -900,7 +1111,7 @@ def build_plan(src, info, args, window):
     # What decides which picture lands in each frame slot, to find frames the camera dropped
     # (cheap cameras skip frames in low light and repeat the last one instead). Not for
     # interlaced video, whose frames are rebuilt from fields and never repeat exactly.
-    plan["slot_filters"] = None if bwdif_mode else ",".join(
+    plan["slot_filters"] = None if bwdif_mode or args.evidence else ",".join(
         [f for f in (a.get("head_vf"), SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f]
         + [fps_vf, "setpts=N/FRAME_RATE/TB"])
     plan["stab_detect"] = None
@@ -993,7 +1204,7 @@ def build_plan(src, info, args, window):
     post.append("format=yuv420p")
     plan["post_filters"] = ",".join(post)
     if args.evidence:
-        notes.append("evidence copy: no AI, no clean-up, no colour, brightness or sound changes")
+        notes.append("evidence copy: no AI, no clean-up, no colour, brightness or audio enhancement")
         if a["hdr"] or a["interlaced"]:
             notes.append("evidence copy: the steps above for HDR or interlaced video are still needed for a "
                          "normal MP4, so keep the original file as the real evidence")
@@ -1004,9 +1215,18 @@ def build_plan(src, info, args, window):
         ast = astreams[0]
         if args.keep_audio:
             plan["audio"] = {"index": ast["index"], "clean": False, "codec": ast.get("codec_name")}
+            try:
+                aligned = abs(float(ast["start_time"]) - float(vs["start_time"])) < 0.001
+            except (KeyError, TypeError, ValueError):
+                aligned = False
+            plan["audio"]["bitrate"] = "128k" if ast.get("channels") == 1 else "192k"
+            plan["audio"]["copy"] = (aligned and not window["limited"] and window.get("v_lead", 0) < .001
+                                      and (ast.get("codec_name") or "").lower() in COPY_AUDIO)
             if (ast.get("codec_name") or "").lower() not in COPY_AUDIO:
                 notes.append(f"sound ({ast.get('codec_name')}) can't go into an MP4 as it is, so it is converted "
                              "to AAC: same sound, not the same file data")
+            elif not plan["audio"]["copy"]:
+                notes.append("sound converted to AAC for accurate timing, without cleaning")
         else:
             say("Measuring the sound…")
             # The whole video, like the picture, so a preview sounds like the full run will
@@ -1025,6 +1245,9 @@ def build_plan(src, info, args, window):
             plan["audio"] = {"index": ast["index"], "clean": True, "chain": ",".join(chain),
                              "hum": aa["hum"], "nr": nr, "analysis": aa}
     plan["faces"] = bool(args.faces) and not args.no_faces
+    # Keep older checkpoints on their original detector geometry across parts.
+    if plan["faces"]:
+        plan["eye_spacing"] = True
     return plan
 
 
@@ -1035,25 +1258,24 @@ def repeated_frames(src, window, plan, n_frames):
     real new picture; None if it can't be worked out exactly."""
     if not plan.get("slot_filters"):
         return None
-    np = np_mod()
-    w, h = 128, 72
+    # Hash every plane at native resolution. A thumbnail loses small details
+    # and a greyscale comparison cannot see changes in chroma.
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{window['start']:.3f}", "-i", str(src)]
     if window["limited"]:
         cmd += ["-t", f"{window['dur']:.3f}"]
-    cmd += ["-map", "0:v:0", "-vf", plan["slot_filters"] + f",scale={w}:{h}:flags=area,format=gray",
-            "-f", "rawvideo", "-"]
+    cmd += ["-map", f"0:{plan['analysis']['video_index']}", "-vf", plan["slot_filters"], "-f", "framehash",
+            "-hash", "sha256", "-"]
     log("\n$ " + " ".join(cmd))
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     flags, prev = [], None
-    size = w * h
-    while True:
-        buf = p.stdout.read(size)
-        if len(buf) < size:
-            break
-        cur = np.frombuffer(buf, np.uint8)
-        flags.append("1" if prev is not None and np.array_equal(cur, prev) else "0")
-        prev = cur
-    p.wait()
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        for line in proc.stdout:
+            if line.startswith(b"#"):
+                continue
+            cur = line.rsplit(b",", 1)[-1].strip()
+            flags.append("1" if cur == prev else "0")
+            prev = cur
+        if proc.wait():
+            return None
     if len(flags) != n_frames:
         log(f"repeated frames: counted {len(flags)} slots but the video has {n_frames}; not used")
         return None
@@ -1062,7 +1284,7 @@ def repeated_frames(src, window, plan, n_frames):
 
 def compact_frames(d, keep):
     """Keep only the frames at the given 0-based places and number them 1, 2, 3…"""
-    files = sorted(d.glob("*.png"))
+    files = frame_files(d)
     keep_set = set(keep)
     for i, f in enumerate(files):
         if i not in keep_set:
@@ -1073,7 +1295,7 @@ def compact_frames(d, keep):
 
 def expand_frames(d, pos, total):
     """The opposite of compact_frames: fill every slot again, repeating the last picture."""
-    files = sorted(d.glob("*.png"))
+    files = frame_files(d)
     full = d.with_name(d.name + "_full")
     shutil.rmtree(full, ignore_errors=True)
     full.mkdir()
@@ -1125,7 +1347,7 @@ def chunk_list(n, fps, ratio, cuts, seconds, repeats=None):
             b = min(b, n)
         inner = [c - a for c in cuts if a < c < b]
         overlap = b < n and b not in cutset
-        chunks.append({"start": a, "end": b, "cuts": inner, "overlap": overlap})
+        chunks.append({"start": a, "end": b, "cuts": inner, "overlap": overlap, "starts_at_cut": a in cutset})
         a = b
     return chunks
 
@@ -1139,7 +1361,7 @@ def extract(prep, start, count, fps, matrix, rng, outdir, deep=False):
     # first picture, so every part after the first started with a repeated frame
     cmd += ["-i", prep, "-frames:v", str(count), "-fps_mode", "passthrough", "-vf",
             f"scale=in_color_matrix={matrix}:in_range={rng}:flags=lanczos+accurate_rnd+full_chroma_int,format={'rgb48be' if deep else 'rgb24'}",
-            "-compression_level", "1", "-start_number", "1", str(outdir / "%08d.png")]
+            "-compression_level", "1", "-start_number", "1", frame_path(outdir)]
     run(cmd, "Taking frames out of the video")
     got = count_files(outdir)
     if got != count:
@@ -1151,32 +1373,147 @@ def gpu_problem(out):
     return any(e in low for e in GPU_ERRORS)
 
 
-def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps"):
+def process_image_part(stage, argv, helper, models, boundary):
+    # A motion part ends with a lookahead that usually starts the next
+    # part. Only reuse a byte-identical input with the same fixed options.
+    src, dst = map(Path, argv[:2])
+    files = frame_files(src)
+    opts = tuple(argv[2:])
+    cacheable = bool(files) and "--tone-list" not in opts
+    last = boundary.pop(stage, None)
+    if cacheable and last and last[0] == opts and last[1] == files[0].read_bytes():
+        target = dst / files[0].name
+        if not target.exists():
+            partial = target.with_name(target.name + ".part")
+            partial.write_bytes(last[2])
+            os.replace(partial, target)
+            print(f"      {stage}: reused verified overlap frame", flush=True)
+    helper.main(argv, models)
+    if cacheable:
+        f = files[-1]
+        boundary[stage] = (opts, f.read_bytes(), (dst / f.name).read_bytes())
+
+
+def image_worker_main():
+    import restore
+    import upscale_esr
+    models = {}
+    boundary = {}
+    for line in sys.stdin:
+        stage, argv = json.loads(line)
+        if stage == "faster":
+            import faster
+            faster.process(argv, restore, models)
+        else:
+            helper = {"cleanup": restore, "upscale": upscale_esr}[stage]
+            process_image_part(stage, argv, helper, models, boundary)
+        # Return temporary working buffers before another model uses the GPU.
+        import torch
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        print("PART_COMPLETE", flush=True)
+
+
+class ImageWorker:
+    """One process for both networks. Retain weights and one boundary frame per stage."""
+    def __init__(self):
+        self.proc = None
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p is not None:
+            p.stdin.close()
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            finally:
+                p.stdout.close()
+
+    def run(self, stage, argv, stderr, outdir, n):
+        if self.proc is None:
+            self.proc = subprocess.Popen([sys.executable, "-u", __file__, "--image-worker"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=stderr, bufsize=0)
+        p = self.proc
+        try:
+            request = memoryview((json.dumps([stage, argv]) + "\n").encode())
+            while request:
+                request = request[p.stdin.write(request):]
+            last, seen = time.monotonic(), 0
+            check_at = last + 2
+            pending = b""
+            while True:
+                if select.select([p.stdout], [], [], 2)[0]:
+                    data = p.stdout.read(4096)
+                    if not data:
+                        break
+                    pending += data.replace(b"\r", b"\n")
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        if line == b"PART_COMPLETE":
+                            if count_files(outdir) == n:
+                                return True
+                            self.close()
+                            return False
+                        if line:
+                            print(line.decode(errors="replace"), end="\r" if b"frame " in line else "\n", flush=True)
+                now = time.monotonic()
+                if stage == "upscale" and now >= check_at:
+                    check_at = now + 2
+                    got = count_files(outdir)
+                    if got != seen:
+                        last, seen = now, got
+                    elif now - last > ESR_STALL_SECONDS:
+                        log("Image worker stalled while upscaling")
+                        p.kill()
+                        break
+        except BrokenPipeError:
+            pass
+        self.close()
+        return False
+
+
+def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps", images=None, fit=None):
     """Real-ESRGAN x4plus (or x2plus) through PyTorch, on the graphics chip (device "mps") or
     the processor ("cpu"): x4plus is the same network and weights as the ncnn program, about
     twice as fast on a Mac. True if it did every frame; False if anything went wrong."""
     cmd = [sys.executable, str(ESR_TORCH_SCRIPT), str(indir), str(outdir), "--weights", str(weights),
            "--scale", str(scale), "--device", device] + (["--require-gpu"] if device == "mps" else [])
+    if fit:
+        width, height, mix, free = fit
+        cmd += ["--fit", str(width), str(height), "--mix", str(mix)]
+        if free:
+            cmd.append("--free")
     log("\n$ " + " ".join(cmd))
     with open(LOG, "a") as lf:
-        p = subprocess.Popen(cmd, stdout=None, stderr=lf, stdin=subprocess.DEVNULL)
-        last, seen = time.time(), -1
-        while p.poll() is None:
-            time.sleep(2)
-            got = count_files(outdir)
-            if got != seen:
-                last, seen = time.time(), got
-            elif time.time() - last > ESR_STALL_SECONDS:
-                # The graphics chip stopped answering (seen once while testing on a Mac)
-                p.kill()
+        if images is not None:
+            if images.run("upscale", cmd[2:], lf, outdir, n):
+                return True
+        else:
+            p = subprocess.Popen(cmd, stdout=None, stderr=lf, stdin=subprocess.DEVNULL)
+            last, seen = time.monotonic(), -1
+            while p.poll() is None:
                 try:
-                    p.wait(timeout=60)    # a process stuck inside the graphics driver can be slow to go
+                    p.wait(timeout=2)
+                    break
                 except subprocess.TimeoutExpired:
                     pass
-                log(f"torch upscaler: no new frame for {ESR_STALL_SECONDS} s, stopped")
-                break
-    if p.returncode == 0 and count_files(outdir) == n:
-        return True
+                got = count_files(outdir)
+                if got != seen:
+                    last, seen = time.monotonic(), got
+                elif time.monotonic() - last > ESR_STALL_SECONDS:
+                    # The graphics chip stopped answering (seen once while testing on a Mac)
+                    p.kill()
+                    try:
+                        p.wait(timeout=60)    # a process stuck inside the graphics driver can be slow to go
+                    except subprocess.TimeoutExpired:
+                        pass
+                    log(f"torch upscaler: no new frame for {ESR_STALL_SECONDS} s, stopped")
+                    break
+            if p.returncode == 0 and count_files(outdir) == n:
+                return True
     if device == "mps":
         FALLBACK["esr_torch"] = True
     else:
@@ -1186,14 +1523,14 @@ def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps"):
     return False
 
 
-def upscale(indir, outdir, model, scale):
+def upscale(indir, outdir, model, scale, images=None, fit=None):
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     torch_weights = {"realesrgan-x4plus": ESR_TORCH_WEIGHTS, "realesrgan-x2plus": BACKUP_WEIGHTS}.get(model)
     if (torch_weights and not FALLBACK["esr_torch"] and not FALLBACK["esr"]
             and torch_weights.exists() and ESR_TORCH_SCRIPT.exists()):
-        if upscale_torch_esr(indir, outdir, n, torch_weights, scale):
-            return
+        if upscale_torch_esr(indir, outdir, n, torch_weights, scale, images=images, fit=fit):
+            return bool(fit)
     if (model == "realesrgan-x2plus" and not FALLBACK["esr"] and not FALLBACK.get("esr_cpu_failed")
             and torch_weights.exists() and ESR_TORCH_SCRIPT.exists()):
         # The same network on the processor: the same picture, just slower. (The ncnn
@@ -1212,6 +1549,7 @@ def upscale(indir, outdir, model, scale):
         # shrinks that to the right size
         model, scale = "realesrgan-x4plus", 4
     if not FALLBACK["esr"]:
+        drop_companions(indir)
         out = run([ESR_BIN, "-i", indir, "-o", outdir, "-n", model, "-s", scale, "-m", ESR_MODELS, "-f", "png"],
                   "AI upscaling (Real-ESRGAN)", check=False)
         got = count_files(outdir)
@@ -1247,23 +1585,27 @@ def upscale_backup(indir, outdir, n):
     raise Stop(f"The backup upscaler failed. Details are in {LOG}.")
 
 
-def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu")):
+def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=None):
     """Run one of the PyTorch helpers, first on the graphics chip, then on the processor."""
     for device in devices:
         cmd = [sys.executable] + [str(c) for c in script_args] + ["--device", device]
         log("\n$ " + " ".join(cmd))
         with open(LOG, "a") as lf:
-            p = subprocess.run(cmd, stderr=lf, stdin=subprocess.DEVNULL)
-        if p.returncode == 0 and count_files(out_dir) == n:
+            if images is not None and device == "auto":
+                ok = images.run("cleanup", cmd[2:], lf, out_dir, n)
+            else:
+                ok = subprocess.run(cmd, stderr=lf, stdin=subprocess.DEVNULL).returncode == 0
+        if ok and count_files(out_dir) == n:
             return device
         if device == "auto" and len(devices) > 1:
             say(f"      {what}: the graphics chip had a problem, trying again on the processor (slower)…")
     return None
 
 
-def restore(indir, outdir, plan, tones=None):
+def restore(indir, outdir, plan, tones=None, images=None, up=None):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
-    tones: one brightness setting per frame, when the lighting changes in the video."""
+    tones: one brightness setting per frame, when the lighting changes in the video.
+    up: Faster mode puts the upscaled frames here at the same time. False if it couldn't."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     c = plan["cleanup"]
@@ -1281,7 +1623,17 @@ def restore(indir, outdir, plan, tones=None):
         args += ["--tone", json.dumps(plan["tone"])]
     if plan.get("zones"):
         args += ["--zones", json.dumps(plan["zones"])]
-    dev = torch_step(args, "clean-up", outdir, n, ("cpu",) if FALLBACK["restore_cpu"] else ("auto", "cpu"))
+    if up is not None:
+        up.mkdir()
+        cmd = [str(c) for c in args[1:]] + ["--device", "mps"]
+        log("\nfaster " + " ".join(cmd))
+        with open(LOG, "a") as lf:
+            if images.run("faster", cmd, lf, outdir, n) and count_files(up) == n:
+                return True
+        remove_tree(up)
+        remove_tree(outdir)
+        return False
+    dev = torch_step(args, "clean-up", outdir, n, ("cpu",) if FALLBACK["restore_cpu"] else ("auto", "cpu"), images=images)
     if dev is None:
         raise Stop(f"The AI clean-up failed. Details are in {LOG}.\n"
                    "You can run again with --cleanup off to skip it.")
@@ -1296,7 +1648,7 @@ def trim_frames(d, head, tail):
     """Drop helper frames from both ends of a numbered frame folder and renumber from 1."""
     if not head and not tail:
         return
-    files = sorted(d.glob("*.png"))
+    files = frame_files(d)
     keep = files[head:len(files) - tail]
     for f in files[:head] + files[len(files) - tail:]:
         f.unlink()
@@ -1335,7 +1687,8 @@ def keep_faithful(src_dir, ai_dir, out_dir, W, H, args):
     except ImportError as e:
         raise Stop(f"A Python package is missing ({e.name}). Run install.sh again.")
     try:
-        faithful.frames(str(src_dir), str(ai_dir), str(out_dir), W, H, mix=args.ai_mix, free=args.ai_free)
+        faithful.frames(str(src_dir), str(ai_dir), str(out_dir), W, H, mix=args.ai_mix, free=args.ai_free,
+                        consume_ai=True)
     except (RuntimeError, OSError, cv2_error()) as e:
         raise Stop(f"Fitting the AI frames to the video failed: {e}")
 
@@ -1350,64 +1703,107 @@ def cv2_error():
 
 def resize(indir, outdir, W, H, mix_src=None, mix=1.0):
     outdir.mkdir(parents=True, exist_ok=True)
-    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-start_number", "1", "-i", indir / "%08d.png"]
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-start_number", "1", "-i", frame_path(indir)]
     if mix_src is not None and mix < 0.999:
-        cmd += ["-start_number", "1", "-i", mix_src / "%08d.png", "-filter_complex",
+        cmd += ["-start_number", "1", "-i", frame_path(mix_src), "-filter_complex",
                 f"[0:v]scale={W}:{H}:flags=lanczos,format=gbrp[a];"
                 f"[1:v]scale={W}:{H}:flags=lanczos,format=gbrp[b];"
                 f"[a][b]blend=all_expr='A*{mix:.3f}+B*{1 - mix:.3f}',format=rgb24"]
     else:
         cmd += ["-vf", f"scale={W}:{H}:flags=lanczos,format=rgb24"]
-    cmd += ["-compression_level", "1", "-start_number", "1", outdir / "%08d.png"]
+    cmd += ["-compression_level", "1", "-start_number", "1", frame_path(outdir)]
     run(cmd, "Resizing frames")
 
 
-def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640):
+class FaceWorker:
+    """One isolated model process per video, with one request in flight."""
+    def __init__(self):
+        self.proc = None
+
+    def run_part(self, argv, stderr):
+        if self.proc is None:
+            self.proc = subprocess.Popen([sys.executable, "-u", FACE_SCRIPT, "--worker"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=stderr, text=True)
+        p = self.proc
+        try:
+            p.stdin.write(json.dumps(argv) + "\n")
+            p.stdin.flush()
+            for line in p.stdout:
+                if line.strip() == "PART_COMPLETE":
+                    return True
+                if line.strip():
+                    print("\r" + line.rstrip(), end="\n" if "repaired" in line else "", flush=True)
+        except BrokenPipeError:
+            pass
+        self.close()
+        return False
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p is None:
+            return
+        try:
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+        finally:
+            p.stdout.close()
+
+
+def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
+          worker=None, timeline=None, anchor_size=None):
     stats = workdir / "faces.json"
-    track_state = workdir / "faces_state.npz"      # follows faces from one chunk to the next
+    track_state = framedir.parent / "faces_state.npz"
+    previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
+    final_state = workdir / f"faces_state_{part:05d}.npz"
     base = [sys.executable, FACE_SCRIPT, framedir, "--codeformer-dir", CODEFORMER,
             "--fidelity", f"{args.face_fidelity}", "--stats", stats, "--src-scale", f"{src_scale:.4f}",
             "--state", track_state, "--count", str(count), "--detect-short", str(max(640, int(src_short)))]
     if anchor is not None:
         base += ["--anchor", anchor]
+        if anchor_size:
+            base += ["--anchor-size", *anchor_size]
+    if timeline is not None:
+        metadata = framedir.parent / "faces_timeline.json"
+        metadata.write_text(json.dumps(timeline))
+        base += ["--timeline", metadata]
     log("\n$ " + " ".join(map(str, base)))
-    # Face repair writes over the frames, so keep a copy: a retry must start from the
-    # untouched frames, or faces would be repaired twice
-    keep = Path(str(framedir) + "_before_faces")
-    shutil.rmtree(keep, ignore_errors=True)
-    shutil.copytree(framedir, keep)
-    # The face tracks as they were when this part started, so a resumed run that redoes
-    # this part starts from the same tracks, not from ones that already include it
-    snap = workdir / f"faces_state_in_{part:05d}.npz"
-    if not snap.exists():          # first try at this part: remember the tracks (none = empty file)
-        if part > 0 and track_state.exists():
-            shutil.copyfile(track_state, snap)
-        else:
-            snap.write_bytes(b"")
-    if snap.stat().st_size:
-        shutil.copyfile(snap, track_state)
-    else:
-        track_state.unlink(missing_ok=True)
-    saved_state = track_state.read_bytes() if track_state.exists() else None
+    # Keep the input unchanged for retries. Only repaired frames are
+    # staged, so a clip with no eligible faces needs no second copy.
+    changed = framedir.parent / "changed_faces"
+    base += ["--output", changed]
+    # Retry or rebuild from the same previous committed chunk, never its lookahead.
+    saved_state = previous_state.read_bytes() if part > 0 and previous_state.is_file() else None
     for device in ("auto", "cpu"):
-        if device == "cpu":
-            shutil.rmtree(framedir, ignore_errors=True)
-            shutil.copytree(keep, framedir)
-            if saved_state is not None:
-                track_state.write_bytes(saved_state)
-            else:
-                track_state.unlink(missing_ok=True)
+        if changed.exists():
+            remove_tree(changed)
+        changed.mkdir()
+        stats.unlink(missing_ok=True)
+        if saved_state is not None:
+            track_state.write_bytes(saved_state)
+        else:
+            track_state.unlink(missing_ok=True)
         with open(LOG, "a") as lf:
-            p = subprocess.run([str(c) for c in base + ["--device", device]], stderr=lf, stdin=subprocess.DEVNULL)
-        if p.returncode == 0:
-            shutil.rmtree(keep, ignore_errors=True)
-            for old in workdir.glob("faces_state_in_*.npz"):
-                if old != snap:
-                    old.unlink(missing_ok=True)
-            try:
-                return json.loads(stats.read_text())
-            except (OSError, ValueError):
-                return {}
+            cmd = [str(c) for c in base + ["--device", device]]
+            if worker is not None and device == "auto":
+                ok = worker.run_part(cmd[2:], lf)
+            else:
+                ok = subprocess.run(cmd, stderr=lf, stdin=subprocess.DEVNULL).returncode == 0
+        if ok:
+            if not stats.is_file() or not track_state.is_file():
+                raise Stop("Face repair did not finish writing its results. Retry the unfinished part.")
+            result = json.loads(stats.read_text())
+            for path in frame_files(changed):
+                os.replace(path, framedir / path.name)
+            changed.rmdir()
+            os.replace(track_state, final_state)
+            return result
         if device == "auto":
             say("      faces: the graphics chip had a problem, trying again on the processor (slower)…")
     raise Stop(f"Face repair failed. Details are in {LOG}.\nYou can run again without --faces to skip it.")
@@ -1422,10 +1818,29 @@ def png_size(path):
 RIFE_STEP = 64  # RIFE makes striped garbage when the width isn't a multiple of 32
 
 
-def frames_filter(src, dst, vf, what):
+def frames_filter(src, dst, vf, what, start=1, count=None):
     dst.mkdir(parents=True, exist_ok=True)
-    run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-start_number", "1", "-i", src / "%08d.png",
-         "-vf", vf + ",format=rgb24", "-compression_level", "1", "-start_number", "1", dst / "%08d.png"], what)
+    limit = ["-frames:v", str(count)] if count is not None else []
+    run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-start_number", str(start), "-i", frame_path(src),
+         *limit, "-vf", vf + ",format=rgb24", "-compression_level", "1", "-start_number", str(start),
+         frame_path(dst)], what)
+
+
+def trim_motion_frames(files, cut, width, height):
+    """Bound duplicate storage to 24 frames or about 96 MiB of RGB, whichever is smaller."""
+    batch = max(1, min(24, (96 << 20) // (3 * width * height)))
+    trimmed = []
+    for offset in range(0, len(files), batch):
+        block = files[offset:offset + batch]
+        frames_filter(block[0].parent, cut, f"crop={width}:{height}:0:0", "Trimming in-between frames",
+                      start=offset + 1, count=len(block))
+        outputs = [cut / frame.name for frame in block]
+        if not all(f.is_file() and f.stat().st_size for f in outputs):
+            raise Stop("Trimming in-between frames stopped early. Retry the unfinished part.")
+        for frame in block:
+            frame.unlink()
+        trimmed.extend(outputs)
+    return trimmed
 
 
 def link_or_copy(a, b):
@@ -1435,7 +1850,7 @@ def link_or_copy(a, b):
         shutil.copyfile(a, b)
 
 
-def rife_run(indir, numframe, workdir):
+def rife_run(indir, numframe, workdir, defer_crop=False):
     """Runs RIFE on a folder of frames numbered from 1 and returns its output frames
     (numframe of them, evenly spaced from the first frame towards the last)."""
     segout = workdir / "seg_out"
@@ -1444,7 +1859,7 @@ def rife_run(indir, numframe, workdir):
     segout.mkdir()
     # Give RIFE a frame whose sides are multiples of 64 (edges stretched to fill),
     # then cut its frames back to the real size
-    first = sorted(indir.glob("*.png"))[0]
+    first = frame_files(indir)[0]
     W, H = png_size(first)
     PW, PH = -(-W // RIFE_STEP) * RIFE_STEP, -(-H // RIFE_STEP) * RIFE_STEP
     padded = (PW, PH) != (W, H)
@@ -1455,23 +1870,35 @@ def rife_run(indir, numframe, workdir):
         if PW > W or PH > H:
             fill += f",fillborders=right={PW - W}:bottom={PH - H}:mode=smear"
         frames_filter(indir, rife_in, fill, "Preparing frames for in-between frames")
+    drop_companions(rife_in)
     cmd = [RIFE_BIN, "-i", rife_in, "-o", segout, "-m", RIFE_MODEL, "-n", numframe, "-f", "%08d.png"]
-    out = run(cmd + (["-g", "-1"] if FALLBACK["rife"] else []), "Making in-between frames (RIFE)", check=False)
-    got = sorted(segout.glob("*.png"))
+    # The 1080p RIFE worker spends appreciable time writing PNGs. Keep the
+    # same two inference threads. Only expand I/O on the tested Mac class.
+    io = []
+    if (sys.platform == "darwin" and not FALLBACK["rife"] and
+            (W, H) == (1920, 1080) and numframe >= 48 and (os.cpu_count() or 1) >= 8):
+        try:
+            if int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >= 24 * 1024**3:
+                io = ["-j", "2:2:6"]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    out = run(cmd + (["-g", "-1"] if FALLBACK["rife"] else io), "Making in-between frames (RIFE)", check=False)
+    got = frame_files(segout)
     if len(got) < numframe and not FALLBACK["rife"] and gpu_problem(out):
         FALLBACK["rife"] = True
         say("      motion: the graphics chip isn't available to it, using the processor instead (slower)…")
         shutil.rmtree(segout, ignore_errors=True)
         segout.mkdir()
         out = run(cmd + ["-g", "-1"], "Making in-between frames (RIFE, processor)", check=False)
-        got = sorted(segout.glob("*.png"))
+        got = frame_files(segout)
     if len(got) < numframe:
         raise Stop("Making in-between frames stopped early.\n--- last lines ---\n"
                    + "\n".join(out.strip().splitlines()[-8:]))
     if padded:
-        cut = workdir / "seg_cut"
-        frames_filter(segout, cut, f"crop={W}:{H}:0:0", "Trimming in-between frames")
-        got = sorted(cut.glob("*.png"))
+        # The GPU and its possible CPU retry have finished reading padded inputs.
+        remove_tree(rife_in)
+        if not defer_crop:
+            got = trim_motion_frames(got, workdir / "seg_cut", W, H)
     return got
 
 
@@ -1481,13 +1908,43 @@ def steps_per_gap(ratio, gap):
     return gap * (r.numerator if r.numerator <= 12 else 2 * math.ceil(r))
 
 
-def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None):
+def aligned_motion(files, start, ratio, count, segin, workdir, defer_crop=False):
+    # RIFE samples input position i * (input count / output count).
+    # Align each scene to the global clock with repeated edge frames.
+    # Rounding a per-scene output count changes the sample spacing,
+    # and starting every cut at zero loses its fractional offset.
+    q = ratio.denominator
+    left = start % q
+    right = -(left + len(files)) % q
+    row = [files[0]] * left + files + [files[-1]] * right
+    for i, f in enumerate(row, 1):
+        link_or_copy(f, segin / f"{i:08d}.png")
+    offset = math.ceil(left * ratio)
+    got = rife_run(segin, int(len(row) * ratio), workdir, defer_crop=defer_crop)
+    return got[offset:offset + count]
+
+
+def can_defer_motion_crop(chunk, pos, width, height):
+    """Crop once at encode when every scene comes from padded RIFE output."""
+    if pos is not None or (width % RIFE_STEP == 0 and height % RIFE_STEP == 0):
+        return False
+    # A one-frame scene is copied directly, so its size would differ from
+    # interpolated frames. Only the last scene can use a lookahead frame.
+    start = 0
+    for cut in chunk["cuts"]:
+        if cut - start < 2:
+            return False
+        start = cut
+    return chunk["end"] - chunk["start"] + int(chunk["overlap"]) - start >= 2
+
+
+def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None, defer_crop=False):
     """Make extra in-between frames with RIFE, never across a scene change.
     pos: the place (frame slot in this part) of each picture in framedir. Slots with no
     picture are frames the camera dropped: they are made from the real frames on either
     side, at the right moment, so motion stays even instead of stopping and jumping."""
     outdir.mkdir(parents=True, exist_ok=True)
-    files = sorted(framedir.glob("*.png"))
+    files = frame_files(framedir)
     if pos is None:
         pos = list(range(len(files)))
     ratio = Fraction(ratio)
@@ -1513,23 +1970,24 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None):
         if len(seg_files) == 1:
             for _ in range(M):
                 k += 1
-                shutil.copyfile(seg_files[0], outdir / f"{k:08d}.png")
+                link_or_copy(seg_files[0], outdir / f"{k:08d}.png")
             continue
         segin = workdir / "seg_in"
         shutil.rmtree(segin, ignore_errors=True)
         segin.mkdir()
         if seg_pos == list(range(top - s)):
-            # Every frame is there: one even run through the whole stretch
-            for i, f in enumerate(seg_files, 1):
-                link_or_copy(f, segin / f"{i:08d}.png")
-            Mr = max(M, int(round(len(seg_files) * ratio)))
-            got = rife_run(segin, Mr, workdir)
-            for i in range(M):
+            # A gap elsewhere in the movie doesn't require running the model
+            # on untouched slots when the frame rate stays the same.
+            if ratio == 1:
+                for f in seg_files[:M]:
+                    k += 1
+                    link_or_copy(f, outdir / f"{k:08d}.png")
+                remove_tree(segin)
+                continue
+            got = aligned_motion(seg_files, a0 + s, ratio, M, segin, workdir, defer_crop)
+            for frame in got:
                 k += 1
-                if i < len(got):
-                    os.replace(got[i], outdir / f"{k:08d}.png")
-                else:  # rounding left us one short: repeat the last frame
-                    shutil.copyfile(outdir / f"{k - 1:08d}.png", outdir / f"{k:08d}.png")
+                os.replace(frame, outdir / f"{k:08d}.png")
         else:
             # Some frames were dropped by the camera. Work out, for every output frame, the
             # two real frames around its moment and how far between them it lies.
@@ -1555,6 +2013,26 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None):
                     plan_out.append(("file", seg_files[ib]))
                 else:
                     plan_out.append(("mid", ia, ib, m, K))
+            # One dropped slot used to force a 5x run for the *entire*
+            # scene at 24 -> 30 fps. Sample ordinary pairs on the output
+            # clock instead, reserving the fine grid for the actual gaps.
+            # For frequent drops the sparse pair batch can still be cheaper.
+            ordinary = [i for i, x in enumerate(plan_out)
+                        if x[0] == "mid" and seg_pos[x[2]] == seg_pos[x[1]] + 1]
+            pairs = {plan_out[i][1] for i in ordinary}
+            if (1 < ratio.denominator and ratio.numerator <= 12
+                    and len(pairs) * ratio.numerator > (top - s + 2 * (ratio.denominator - 1)) * ratio):
+                row = []
+                for slot, path in zip(seg_pos, seg_files):
+                    row.extend([row[-1] if row else path] * (slot - len(row)))
+                    row.append(path)
+                row.extend([row[-1]] * (top - s - len(row)))
+                got = aligned_motion(row, a0 + s, ratio, M, segin, workdir)
+                for i in ordinary:
+                    # Preserve these before the next RIFE call clears seg_out.
+                    dst = outdir / f"{k + i + 1:08d}.png"
+                    os.replace(got[i], dst)
+                    plan_out[i] = ("saved",)
             made = {}
             for K in sorted({x[4] for x in plan_out if x[0] == "mid"}):
                 pairs = sorted({(x[1], x[2]) for x in plan_out if x[0] == "mid" and x[4] == K})
@@ -1582,6 +2060,8 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None):
                         made[(ia, ib, m, K)] = dst
             for x in plan_out:
                 k += 1
+                if x[0] == "saved":
+                    continue
                 if x[0] == "file":
                     link_or_copy(x[1], outdir / f"{k:08d}.png")
                 else:
@@ -1599,12 +2079,38 @@ def timescale(fps):
     return fps.numerator * max(1, 90000 // fps.numerator)
 
 
-def encode(framedir, count, fps, post, crf, out):
-    run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-framerate", str(fps), "-start_number", "1",
-         "-i", framedir / "%08d.png", "-frames:v", str(count), "-vf", post,
+def encode_command(inputs, count, fps, filters, crf, out, matrix="bt709"):
+    return ["ffmpeg", "-hide_banner", "-nostats", "-y", *inputs,
+         "-frames:v", str(count), "-vf", filters,
          "-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-profile:v", "high",
-         "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-         "-color_range", "tv", "-video_track_timescale", str(timescale(fps)), "-an", out], "Encoding video")
+         "-pix_fmt", "yuv420p", "-colorspace", matrix, "-color_primaries", matrix, "-color_trc", matrix,
+         "-color_range", "tv", "-video_track_timescale", str(timescale(fps)), "-an", out]
+
+
+def encode(inputs, count, fps, filters, crf, out, matrix="bt709"):
+    run(encode_command(inputs, count, fps, filters, crf, out, matrix), "Encoding video")
+
+
+def encode_evidence(prep, start, count, fps, size, matrix, crf, out, hevc10=False):
+    # Stay in YUV to avoid clipping saturated colours and resampling chroma
+    # through RGB. The preparation pass already normalized range and HDR.
+    inputs = ["-ss", f"{(start - 0.5) / float(fps):.6f}"] if start else []
+    inputs += ["-i", prep, "-r", str(fps)]
+    w, h = size
+    pix_fmt = "yuv420p10le" if hevc10 else "yuv420p"
+    filters = (f"setpts=N/({fps})/TB,scale={w}:{h}:in_range=tv:out_range=tv:"
+               f"flags=lanczos+accurate_rnd,format={pix_fmt}")
+    colour = "smpte170m" if matrix == "bt601" else "bt709"
+    if hevc10:
+        filters += (
+            f",setparams=range=limited:colorspace={colour}:"
+            f"color_primaries={colour}:color_trc={colour}")
+        run(["ffmpeg", "-hide_banner", "-nostats", "-y", *inputs, "-frames:v", str(count),
+             "-vf", filters, "-c:v", "libx265", "-profile:v", "main10", "-crf", str(crf),
+             "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1", "-video_track_timescale",
+             str(timescale(fps)), "-an", out], "Encoding 10-bit HEVC")
+    else:
+        encode(inputs, count, fps, filters, crf, out, colour)
 
 
 def process_audio(src, plan, window, workdir):
@@ -1620,13 +2126,12 @@ def process_audio(src, plan, window, workdir):
     # (the final join cuts it to the picture's exact length).
     sync = f"aresample=async=1:first_pts=0,atrim=start={lead:.4f},asetpts=PTS-STARTPTS"
     if not aplan["clean"]:
-        codec = (aplan.get("codec") or "").lower()
-        if lead < 0.001 and codec in COPY_AUDIO:
-            # --keep-audio: the sound goes in untouched, not even re-encoded
-            out = workdir / "audio.mka"
-            run(base + ["-c:a", "copy", out], "Copying the sound")
-            return out, None
-        run(base + ["-af", sync + ",apad=pad_dur=3", "-c:a", "aac", "-b:a", "192k", out], "Converting the sound")
+        if lead < 0.001 and aplan["copy"]:
+            # Map this exact stream from the original at mux time. Seeking to
+            # zero and copying via Matroska can discard the negative-PTS AAC
+            # priming packet and shift every remaining audio timestamp.
+            return Path(src), None
+        run(base + ["-af", sync + ",apad=pad_dur=3", "-c:a", "aac", "-b:a", aplan["bitrate"], out], "Converting the sound")
         return out, None
     chain = sync + "," + aplan["chain"]
     o, e = run(base + ["-af", chain + ",loudnorm=I=-16:TP=-1:LRA=11:print_format=json", "-f", "null", "-"],
@@ -1650,7 +2155,11 @@ def process_audio(src, plan, window, workdir):
                    f":measured_thresh={meas['input_thresh']}:offset={finite(stats.get('target_offset')) or 0}"
                    ":linear=true")
         chain = chain + "," + ln + ":print_format=json"
-    o, e = run(base + ["-af", chain + ",apad=pad_dur=3", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out],
+    # The loudnorm flush can jump ahead just before its last three seconds.
+    # Input gaps and leading silence were already handled by aresample.
+    # Clock the filtered samples consecutively, including the limiter retry.
+    finish_audio = ",apad=pad_dur=3,asettb=1/sr,asetpts=N"
+    o, e = run(base + ["-af", chain + finish_audio, "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out],
                "Cleaning the sound", capture=True)
     after = measure_loudness(out)
     # loudnorm can fall short of the target (very quiet sound with a few loud peaks, or
@@ -1663,7 +2172,7 @@ def process_audio(src, plan, window, workdir):
         now_i = before_i
     if before_i is not None and before_i > -70 and now_i is not None and abs(now_i - target) > 1.5:
         gain = max(min(target - now_i, 20.0), -20.0)
-        run(base + ["-af", chain + f",volume={gain:.2f}dB,alimiter=limit=0.89:level=disabled,apad=pad_dur=3",
+        run(base + ["-af", chain + f",volume={gain:.2f}dB,alimiter=limit=0.89:level=disabled" + finish_audio,
                     "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out], "Evening out the loudness", capture=True)
         after = measure_loudness(out)
     if after:
@@ -1702,8 +2211,8 @@ class StepTimer:
         self.t = state.setdefault("step_times", {})
 
     def add(self, key, since):
-        self.t[key] = self.t.get(key, 0.0) + time.time() - since
-        return time.time()
+        self.t[key] = self.t.get(key, 0.0) + time.monotonic() - since
+        return time.monotonic()
 
 
 def time_breakdown(times, total):
@@ -1715,8 +2224,9 @@ def time_breakdown(times, total):
     return ", ".join(parts)
 
 
-# Seconds per million pixels per frame on an Apple M-series Mac, measured while testing
-EST_CLEANUP, EST_X2, EST_X4, EST_RIFE, EST_ENCODE = 1.5, 1.6, 6.0, 0.06, 0.012
+# Seconds per million pixels on the M6. Small inputs have proportionally
+# more padding and setup work. Keep the older allowance for other models.
+EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 
 
 def estimate_seconds(plan, window, W, H, base, out_fps):
@@ -1728,20 +2238,118 @@ def estimate_seconds(plan, window, W, H, base, out_fps):
     t = 0.0
     if (plan.get("cleanup") or {}).get("strength"):
         t += EST_CLEANUP * mp_in * n_in
-    if plan["ai_model"]:
-        t += (EST_X2 if plan["ai_model"] == "realesrgan-x2plus" else EST_X4) * mp_in * n_in
+    model = plan["ai_model"]
+    if model:
+        rate = {"realesrgan-x2plus": EST_X2, "realesrgan-x4plus": EST_X4}.get(model, 6.0)
+        t += rate * mp_in * n_in
+    # A standard HD export spends about 0.085 s per frame on RIFE.
+    motion = min(0.06 * mp_out, 0.02 + 0.032 * mp_out) * n_out
     if plan["interp"]:
-        t += EST_RIFE * mp_out * n_out
+        t += motion
     elif plan.get("fill_gaps"):
-        t += EST_RIFE * mp_out * n_out * 0.3     # only where the camera skipped frames, if it did
-    return t + EST_ENCODE * mp_out * n_out + 10
+        t += motion * 0.3     # only where the camera skipped frames, if it did
+    setup = 5 if mp_in < 0.5 and not plan.get("faces") else 10
+    return t + EST_ENCODE * mp_out * n_out + setup
+
+
+def pending_frames(chunks, done):
+    """Assume saved parts will verify. Add damaged parts back as they are found."""
+    saved = set(done)
+    return sum(c["end"] - c["start"] for i, c in enumerate(chunks) if i not in saved)
+
+
+def resume_frame_estimate(state):
+    """Project remaining frame work from saved part timings, excluding downtime."""
+    chunks = state.get("chunks") or []
+    done = state.get("done") or []
+    times = state.get("step_times") or {}
+    if not chunks or not done or not times:
+        return None
+    remaining = pending_frames(chunks, done)
+    completed = chunks[-1]["end"] - remaining
+    elapsed = sum(times.get(key, 0) for key, _ in StepTimer.NAMES if key != "other")
+    if completed > 0 and remaining > 0 and elapsed > 0:
+        return elapsed * remaining / completed
+    return None
+
+
+def estimate_space(plan, duration, base, out_fps, part_frames, evidence):
+    """Approximate bytes for the lossless file, working frames and one export."""
+    w, h = plan["src_size"]
+    W, H = plan["out_size"]
+    src, dst = w * h, W * H
+    depth = 2 if plan["analysis"].get("bits", 8) > 8 else 1
+    prep = src * 0.5 * depth * float(base) * duration
+    frames = 0
+    if not evidence:
+        # Stages discard earlier PNGs. Estimate the largest simultaneous set.
+        peak = src * depth + dst
+        if plan["ai_model"]:
+            peak = max(peak, src * (1 + plan["ai_scale"] ** 2) + dst)
+        if plan["faces"]:
+            peak = max(peak, dst * (3 if plan["ai_model"] else 2))
+        if plan["interp"] or plan.get("fill_gaps"):
+            peak = max(peak, dst * (1 + float(out_fps / base)))
+        frames = part_frames * 3 * 0.6 * peak
+    export = dst * 0.15 * float(out_fps) * duration
+    if plan["audio"]:
+        export += duration * 24000
+    return prep, frames, export
+
+
+def format_space(size):
+    if size >= 1e9:
+        return f"{size / 1e9:.1f} GB"
+    return f"{math.ceil(size / 1e6)} MB"
+
+
+def faster_problem(plan, args, shared_worker):
+    """Why Faster mode can't be used for this job, or None if it can."""
+    try:
+        import faster
+    except ImportError:
+        return "its files are missing or damaged"
+    return faster.unsuitable(plan, args, shared_worker, digest)
+
+
+def show_estimates(plan, window, base, out_fps, args, parent):
+    duration = window["dur"]
+    seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
+    if getattr(args, "faster", False) and faster_problem(plan, args, True) is None:
+        # Measured: about 60% of the upscaling time is hidden behind the clean-up
+        seconds -= 0.6 * EST_X2 * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+    if plan["faces"]:
+        # M6 conversation benchmark, rounded. No detection pass during a dry run.
+        per_face = 0.40 * float(base) * duration
+        seconds += per_face
+        say(f"  Estimated total on a recent Mac with one face per frame: {fmt_estimate(seconds)}"
+            f" (two faces: {fmt_estimate(seconds + per_face)}).")
+    else:
+        say(f"  Estimated total on a recent Mac: {fmt_estimate(seconds)}.")
+    if seconds > 7200:
+        say("  For a shorter test use --preview. Keep the Mac plugged in for the full run.")
+    q = Fraction(plan["ratio"]).denominator
+    part = max(q, int(float(base) * args.chunk_seconds) // q * q)
+    count = min(math.ceil(duration * float(base)), part + 1)
+    prep, frames, export = estimate_space(plan, duration, base, out_fps, count, args.evidence)
+    # During joining, the encoded parts coexist with the final file.
+    peak = prep + export + max(frames, export)
+    free = shutil.disk_usage(parent).free
+    say(f"  Estimated peak disk use: {format_space(peak)} including the output"
+        f" (about {format_space(export)}). Free now: {format_space(free)}.")
+    if peak > free:
+        hint = "Try a smaller --chunk-seconds value." if frames > export and part > float(base) else "Try a shorter preview."
+        say(f"  The full estimate exceeds free space. {hint}")
 
 
 def fmt_estimate(sec):
+    if sec < 60:
+        return f"about {max(5, 5 * round(sec / 5))} s"
     if sec < 3600:
         return f"{max(1, round(sec / 60))} min"
     h = sec / 3600
-    return f"{h:.1f} hours".replace(".0 hours", " hours") if h < 10 else f"{round(h)} hours"
+    rounded = round(h, 1) if h < 10 else round(h)
+    return "1 hour" if rounded == 1 else f"{rounded:g} hours"
 
 
 def disk_check(path, need_bytes, hint="Free up space, or use --chunk-seconds 4 to use less temporary space."):
@@ -1751,50 +2359,241 @@ def disk_check(path, need_bytes, hint="Free up space, or use --chunk-seconds 4 t
                    f"next to the output file, and there are {free / 1e9:.1f} GB.\n{hint}")
 
 
-def enhance_one(src, args):
+def jobs_for(args):
+    """Reserve all inputs and planned outputs before processing any file."""
+    def identity(path):
+        return unicodedata.normalize("NFD", str(path.resolve())).casefold()
+
+    sources = []
+    for name in args.videos:
+        if not Path(name).expanduser().exists():
+            name = name.strip().strip("'\"")
+        sources.append(Path(name).expanduser().absolute())
+    reserved = {identity(src) for src in sources}
+    suffix = "_preview.mp4" if args.preview else "_enhanced.mp4"
+    jobs = []
+    for src in sources:
+        out = Path(args.out).expanduser().absolute() if args.out else src.with_name(src.stem + suffix)
+        for dest in (out, out.with_suffix(".summary.txt")):
+            key = identity(dest)
+            if key in reserved or dest.is_symlink() or (dest.exists() and
+                    (not dest.is_file() or any(src.exists() and dest.samefile(src) for src in sources))):
+                raise Stop(f"Input or output path conflict: {dest}. Choose another destination.")
+            if dest.exists() and not args.overwrite and not args.dry_run:
+                raise Stop(f"Already exists: {dest}. Choose another name or use --overwrite.")
+            reserved.add(key)
+        jobs.append((src, out))
+    return jobs
+
+
+def publish(tmp, dest, overwrite):
+    if overwrite:
+        os.replace(tmp, dest)
+    else:
+        # Exclusive creation even if another export finished after preflight.
+        try:
+            os.link(tmp, dest)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+                raise
+            # External volumes such as exFAT may lack hard links.
+            with dest.open("xb") as reservation:
+                try:
+                    os.replace(tmp, dest)
+                except OSError:
+                    if os.path.samestat(os.fstat(reservation.fileno()), dest.lstat()):
+                        dest.unlink()
+                    raise
+        else:
+            tmp.unlink()
+
+
+def missing_picture(vs, picture_start, window, n_frames, base):
+    """Seconds of picture the file promises but doesn't contain, as in a half-finished copy or
+    download. 0 when nothing is missing, or when the file doesn't say how long its picture is."""
+    length = finite(vs.get("duration"))
+    if length is None:       # Matroska keeps it in a tag, as 00:01:02.500
+        m = re.fullmatch(r"(\d+):(\d+):([\d.]+)", str((vs.get("tags") or {}).get("DURATION", "")))
+        if not m:
+            return 0.0
+        length = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    promised = min(window["dur"], picture_start + length - window["start"]) - window.get("v_lead", 0.0)
+    missing = promised - n_frames / float(base)
+    return missing if missing > max(1.0, 2 / float(base)) else 0.0
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def source_unchanged(src, original):
+    """Check for edits, a replaced path or a missing drive between processing stages."""
+    try:
+        current = src.stat()
+    except OSError:
+        current = None
+    if (current is None or not os.path.samestat(original, current)
+            or original.st_size != current.st_size or original.st_mtime_ns != current.st_mtime_ns):
+        raise Stop("The source changed or became unavailable. The destination was left untouched. "
+                   "Restore the original file to resume, or use a new output name for a new source.")
+
+
+def enhance_one(src, out, args):
     global LOG
-    t0 = time.time()
-    src = Path(os.path.abspath(Path(src).expanduser()))    # never starts with "-", so tools can't mistake it for an option
+    LOG = None
+    st = src.stat() if src.is_file() else None
+    if st is None:
+        raise Stop(f"Can't find the file: {src}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    options = {k: v for k, v in vars(args).items()
+               if k not in ("sources", "videos", "out", "overwrite", "dry_run", "keep_temp")}
+    job = json.dumps([VERSION, str(src.resolve()), st.st_size, st.st_mtime_ns,
+                      str(out), options], sort_keys=True)
+    token = hashlib.sha256(job.encode()).hexdigest()
+    work = out.parent / f".enhance-{token[:24]}.work"
+    try:
+        work.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        created = False
+    marker = work / ".owner"
+    if work.is_symlink() or not work.is_dir() or marker.is_symlink():
+        raise Stop(f"Unsafe work folder: {work}")
+    if not created and not marker.is_file():
+        raise Stop(f"Unrecognized work folder: {work}")
+    with marker.open("x+" if created else "r+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Stop("This job is already running.")
+        if created:
+            lock.write(token)
+            lock.flush()
+        elif lock.read() != token:
+            raise Stop(f"Unrecognized work folder: {work}")
+        if any(work.resolve() in path.resolve().parents for path in args.sources):
+            raise Stop("A video is inside the work folder. Move it before processing.")
+        worker = FaceWorker()
+        images = ImageWorker()
+        encoder = PartEncoder()
+        try:
+            process_job(src, out, args, work, not created, worker, images, st, encoder)
+        finally:
+            try:
+                encoder.close()
+            finally:
+                images.close()
+                worker.close()
+                # Frames of an unfinished part are always made again, so don't keep them
+                if not args.keep_temp:
+                    for name in ("tmp", "encoding"):
+                        if not (work / name).is_symlink():
+                            shutil.rmtree(work / name, ignore_errors=True)
+
+
+class PartEncoder:
+    """Encode one finished part while the next part's AI work starts.
+
+    The main thread alone records a part, after checking its length. FFmpeg runs in its own
+    session, so stopping the app lets the finished part be saved instead of losing it.
+    """
+    STOP_SECONDS = 20
+
+    def __init__(self):
+        self.job = None
+
+    def start(self, cmd, scratch, record):
+        self.collect()
+        log("\n$ " + " ".join(map(str, cmd)))
+        output = tempfile.TemporaryFile()
+        try:
+            proc = subprocess.Popen([str(c) for c in cmd], stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+        except BaseException:
+            output.close()
+            raise
+        self.job = proc, output, scratch, record
+
+    def collect(self, wait=True, timeout=None):
+        """Record the pending part. With wait=False, return at once if it is still encoding."""
+        if self.job is None:
+            return
+        proc, output, scratch, record = self.job
+        if not wait and proc.poll() is None:
+            return
+        proc.wait(timeout)
+        self.job = None
+        with output:
+            output.seek(0)
+            text = output.read().decode("utf-8", "replace")
+        log(text[-20000:])
+        if proc.returncode != 0:
+            if "no space left on device" in text.lower():
+                raise Stop("Encoding video ran out of disk space. Free space on the output drive and retry.")
+            tail = "\n".join(text.strip().splitlines()[-12:])
+            raise Stop(f"Encoding video failed.\n--- last lines from the tool ---\n{tail}")
+        record()
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    def close(self):
+        """After a stop or an error, keep the finished part if it can still be saved."""
+        if self.job is None:
+            return
+        proc, output, _, _ = self.job
+        try:
+            self.collect(timeout=self.STOP_SECONDS)
+        except (Exception, KeyboardInterrupt) as exc:
+            log(f"The part being encoded was not saved: {exc!r}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            output.close()
+            self.job = None
+
+
+def process_job(src, out, args, work, work_existed, worker, images, st, encoder):
+    global LOG
+    t0 = time.monotonic()
     if not src.is_file():
         raise Stop(f"Can't find the file: {src}")
-    info = ffprobe(src)
-    fmt_dur = float(info.get("format", {}).get("duration") or 0)
+    try:
+        info = ffprobe(src)
+    except Stop as exc:
+        raise Stop(f"Cannot read {src.name}. Check that it plays locally and is fully downloaded.\n{exc}") from exc
+    container = info.get("format", {})
     vs0 = next((s for s in info["streams"] if s.get("codec_type") == "video"
                 and not (s.get("disposition") or {}).get("attached_pic")), None)
     if vs0 is None:
         raise Stop("This file has no video picture in it.")
-    if fmt_dur <= 0:
-        fmt_dur = float(vs0.get("duration") or 0)
+    # Seeks are relative to the container start. Bound the preview to the first
+    # picture stream when its end is known, even if another track keeps playing.
+    file_start = finite(container.get("start_time")) or 0.0
+    video_start = finite(vs0.get("start_time"))
+    picture_start = max(0.0, video_start - file_start) if video_start is not None else 0.0
+    picture_duration = finite(vs0.get("duration"))
+    fmt_dur = (picture_start + picture_duration if picture_duration is not None and picture_duration > 0
+               else finite(container.get("duration")) or 0.0)
     if fmt_dur <= 0:
         raise Stop("Could not tell how long this video is.")
 
     # Which part of the video to work on
     if args.preview:
         start = args.start if args.start is not None else max(0.0, fmt_dur / 3 - args.preview_seconds / 2)
-        start = min(start, max(0.0, fmt_dur - 1))
+        if start >= fmt_dur:
+            raise Stop(f"Preview starts beyond the video. Choose --start below {fmt_dur:.3f} seconds.")
         dur = min(args.preview_seconds, fmt_dur - start)
+        if start + dur <= picture_start:
+            raise Stop(f"Preview ends before the first picture. Choose --start at or after {picture_start:.3f} seconds.")
         window = {"start": start, "dur": dur, "limited": True}
     else:
         window = {"start": 0.0, "dur": fmt_dur, "limited": False}
     window["in"] = []
     window["full_dur"] = fmt_dur
-    # How far the first picture comes after the point the sound is cut from (some cameras
-    # start the sound before the picture), so the sound can be lined up with the picture
-    try:
-        f_start = float(info.get("format", {}).get("start_time") or 0)
-        v_start = float(vs0.get("start_time") or f_start)
-    except ValueError:
-        f_start = v_start = 0.0
-    window["v_lead"] = max(0.0, v_start - f_start - window["start"])
+    # Some cameras start the sound before the picture.
+    window["v_lead"] = max(0.0, picture_start - window["start"])
 
-    suffix = "_preview" if args.preview else "_enhanced"
-    out = Path(args.out).expanduser() if args.out else src.with_name(src.stem + suffix + ".mp4")
-    if out.resolve() == src.resolve():
-        raise Stop("The output file would replace the original. Choose another name with --out.")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    work = (out.parent / f".{out.stem}.work").resolve()
-    work_existed = work.exists()        # an interrupted job: a dry run must leave it alone
-    work.mkdir(exist_ok=True)
     LOG = work / "log.txt"
     log(f"==== enhance {VERSION} {time.ctime()} ====\n{src}\nargs: {vars(args)}")
 
@@ -1804,7 +2603,7 @@ def enhance_one(src, args):
         + (f"  (preview: {window['dur']:.0f} s from {fmt_time(window['start'])})" if args.preview else ""))
 
     # Reuse earlier work if the same job was interrupted
-    st = src.stat()
+    source_unchanged(src, st)
     key = {"v": VERSION, "src": str(src.resolve()), "size": st.st_size, "mtime": int(st.st_mtime),
            "start": window["start"], "dur": window["dur"],
            "opts": {k: getattr(args, k) for k in ("res", "scale", "fps", "model", "cleanup", "stabilize", "no_faces", "faces",
@@ -1813,11 +2612,16 @@ def enhance_one(src, args):
                                                    "face_fidelity",
                                                    "ai_mix", "ai_free", "ai_4x", "shadows", "grain", "denoise", "no_color", "sharpen",
                                                    "chunk_seconds", "crf")}}
+    hevc10 = getattr(args, "hevc10", False)
+    if hevc10:
+        key["opts"]["hevc10"] = True
+    if getattr(args, "faster", False):
+        key["opts"]["faster"] = True
     state_file = work / "state.json"
     time_before = 0.0
 
     def save_state():
-        state["time_spent"] = time_before + time.time() - t0
+        state["time_spent"] = time_before + time.monotonic() - t0
         state["esr_fallback"] = state.get("esr_fallback") or FALLBACK["esr"]
         part = state_file.with_name("state.json.part")
         part.write_text(json.dumps(state, indent=1))
@@ -1828,7 +2632,16 @@ def enhance_one(src, args):
             state = json.loads(state_file.read_text())
         except ValueError:
             state = None
+    # The work directory token uses path, length and mtime. A copied file
+    # can preserve all three. Hash once per render attempt, never per part.
+    source_hash = None
+    if not args.dry_run:
+        source_hash = digest(src)
+        source_unchanged(src, st)
     if state and state.get("key") == key:
+        if source_hash and state.get("source_sha256") and state["source_sha256"] != source_hash:
+            raise Stop("The source changed since the interrupted job. The destination was left untouched. "
+                       "Restore the original file or choose a new output name.")
         plan = state["plan"]
         time_before = float(state.get("time_spent") or 0.0)
         say("  Picking up where the last run stopped.")
@@ -1836,11 +2649,14 @@ def enhance_one(src, args):
         plan = build_plan(str(src), info, args, window)
         state = {"key": key, "plan": plan, "done": []}
     else:
-        for p in work.iterdir():
-            if p.name != "log.txt":
-                shutil.rmtree(p) if p.is_dir() else p.unlink()
+        if state is not None or (work / "prep.done").exists():
+            raise Stop(f"Resume information is inconsistent. Preserving {work}")
         plan = build_plan(str(src), info, args, window)
         state = {"key": key, "plan": plan, "done": []}
+    if source_hash and not state.get("source_sha256"):
+        # Also upgrade checkpoints written before source hashes were saved.
+        source_unchanged(src, st)
+        state["source_sha256"] = source_hash
         save_state()
 
     a = plan["analysis"]
@@ -1850,6 +2666,10 @@ def enhance_one(src, args):
     ratio = Fraction(plan["ratio"])
 
     say("  Plan:")
+    if hevc10:
+        step("10-bit HEVC, SDR, 4:2:0. Encoding may take longer than the estimate.")
+        if a.get("bits", 8) <= 8:
+            step("The source is 8-bit. A 10-bit file cannot restore missing levels.")
     for n in plan["notes"]:
         step(n)
     cl = plan.get("cleanup") or {}
@@ -1891,7 +2711,7 @@ def enhance_one(src, args):
     if plan["audio"] is None:
         step("sound: none")
     elif not plan["audio"]["clean"]:
-        step("sound: kept as it is")
+        step("sound: copied" if plan["audio"]["copy"] else "sound: AAC, no cleaning")
     else:
         au = plan["audio"]
         bits = ["loudness levelled"]
@@ -1900,14 +2720,18 @@ def enhance_one(src, args):
         if au["nr"]:
             bits.insert(0, "hiss reduced")
         step("sound: " + ", ".join(bits))
-    est = estimate_seconds(plan, window, W, H, base, out_fps)
-    if est >= 60:
-        say(f"  Estimated time: about {fmt_estimate(est)}" + (" (longer with face repair)" if plan["faces"] else "")
-            + " on a recent Mac; older Macs take longer.")
-        if est > 2 * 3600:
-            say("  That's a long job: keep the Mac plugged in and awake. To see the result first, try\n"
-                "  --preview (10 seconds), and to go faster, --model fast (no AI upscale) or --res 720.")
+    show_estimates(plan, window, base, out_fps, args, out.parent)
+    left = resume_frame_estimate(state)
+    if left is not None:
+        say(f"  Frame processing if saved parts pass verification · about {fmt_time(left)} left in this step")
     if args.dry_run:
+        hints = setting_suggestions(plan, args)
+        if getattr(args, "faster", False):
+            reason = faster_problem(plan, args, True)
+            if reason:
+                hints = [f"Faster has no effect here: {reason}."] + hints[:2]
+        for hint in hints:
+            say("  Suggestion · " + hint)
         say("\n  (--dry-run: nothing was processed)")
         if not args.keep_temp and not work_existed:
             shutil.rmtree(work, ignore_errors=True)
@@ -1918,7 +2742,17 @@ def enhance_one(src, args):
 
     # 1. Clean-up pass → lossless intermediate
     prep = work / "prep.mkv"
-    if not (work / "prep.done").exists():
+    video_map = f"0:{a['video_index']}"
+    marker = work / "prep.done"
+    # Older jobs only wrote "ok". Recreate their intermediate once, keeping
+    # verified exports. Never use a partial replacement after another stop.
+    preparation_done = (marker.is_file() and prep.is_file()
+                        and bool(state.get("prep_sha256"))
+                        and state["prep_sha256"] == digest(prep))
+    if not preparation_done and (marker.exists() or state.get("prep_sha256")):
+        say("  Rebuilding the missing or unverified cleaned video from the source.")
+        marker.unlink(missing_ok=True)
+    if not preparation_done:
         say("\n  Step 1 of 4: cleaning up the picture…")
         cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src]
         if window["limited"]:
@@ -1927,24 +2761,39 @@ def enhance_one(src, args):
             det = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src.resolve()]
             if window["limited"]:
                 det += ["-t", f"{window['dur']:.3f}"]
-            run(det + ["-map", "0:v:0", "-vf", plan["stab_detect"], "-f", "null", "-"],
+            run(det + ["-map", video_map, "-vf", plan["stab_detect"], "-f", "null", "-"],
                 "Measuring camera shake", cwd=work)
-        cmd += ["-map", "0:v:0", "-vf", plan["pre_filters"], "-c:v", "ffv1", "-level", "3", "-g", "1",
+        cmd += ["-abort_on", "empty_output", "-map", video_map, "-vf", plan["pre_filters"], "-c:v", "ffv1", "-level", "3", "-g", "1",
                 "-slices", "4", "-an", "-sn", "-dn", prep.resolve()]
         cmd[cmd.index(src)] = src.resolve()
         # The lossless copy measured about 0.3 bytes per pixel per frame; 0.5 leaves room
         # for very noisy video, which packs less well
         est = a["size"][0] * a["size"][1] * 0.5 * float(base) * window["dur"]
+        prep.unlink(missing_ok=True)      # an unfinished copy is no use, and its space is needed again
         disk_check(out.parent, est, "Free up space, or work on part of the video (--preview --start SECONDS "
                                     "--preview-seconds LENGTH).")
-        run(cmd, "Cleaning up the picture", cwd=work)
-        (work / "prep.done").write_text("ok")
+        try:
+            run(cmd, "Cleaning up the picture", cwd=work)
+        except BaseException:
+            prep.unlink(missing_ok=True)  # don't leave a full disk full
+            raise
+    source_unchanged(src, st)
     n_frames = frame_count(prep)
     if n_frames < 1:
         raise Stop("The cleaned-up video has no frames.")
+    if not preparation_done:
+        if "n_frames" in state and n_frames != state["n_frames"]:
+            raise Stop("The rebuilt video length changed. Use --out with a new filename to start fresh.")
+        state["prep_sha256"] = digest(prep)
+        save_state()
+        marker.write_text("ok")
+    missing = missing_picture(vs0, picture_start, window, n_frames, base)
+    if missing:
+        say(f"      ⚠ The picture stops {fmt_time(missing)} early. The source may be incomplete or damaged.")
 
     if "repeats" not in state:
         state["repeats"] = repeated_frames(src, window, plan, n_frames)
+        source_unchanged(src, st)
         if state["repeats"]:
             r = state["repeats"].count("1")
             if r:
@@ -1958,7 +2807,7 @@ def enhance_one(src, args):
     motion = bool(plan["interp"] or (plan.get("fill_gaps") and repeats and "1" in repeats))
     state["filled_gaps"] = bool(motion and repeats and "1" in repeats)
     if "chunks" not in state:
-        cuts = scene_cuts(prep, base, n_frames)
+        cuts = scene_cuts(prep, base, n_frames) if motion or plan["faces"] else []
         state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds, repeats)
         state["n_frames"] = n_frames
         save_state()
@@ -1968,125 +2817,226 @@ def enhance_one(src, args):
     if state.get("esr_fallback"):
         FALLBACK["esr"] = True
 
-    # Rough temporary space for one chunk
+    # An interrupted part is regenerated from prep. Reclaim its scratch files
+    # before checking free space, keeping verified chunks and state intact.
+    tmp = work / "tmp"
+    scratch = work / "encoding"
+    for leftover in (tmp, scratch):
+        if leftover.is_dir() and not leftover.is_symlink():
+            remove_tree(leftover)
+    # Rough temporary space for one chunk. Finished parts already take up their share of the
+    # disk, so a resumed job only needs room for the parts that are left.
     per = max(c["end"] - c["start"] for c in chunks) + 1
-    sw, sh = plan["src_size"]
-    sc = plan["ai_scale"]
-    need = per * 3 * 0.6 * (sw * sh + sw * sh * sc * sc + W * H * (1 + float(ratio)))
-    need += W * H * 0.15 * float(out_fps) * window["dur"]  # finished video
-    disk_check(out.parent, need)
+    _, frames, export = estimate_space(plan, window["dur"], base, out_fps, per, args.evidence)
+    unfinished = pending_frames(chunks, state["done"]) / n_frames
+    export *= unfinished
+    if unfinished:
+        disk_check(out.parent, frames + export)
+    # Only worthwhile while a network is busy on the GPU. Two parts' frames then share the
+    # disk, so keep the one-at-a-time route when space is tight.
+    overlap = (len(chunks) > 1 and not args.evidence and
+               bool(plan["ai_model"] or (plan.get("cleanup") or {}).get("strength")) and
+               shutil.disk_usage(out.parent).free >= 2 * frames + export)
 
     # 2. Per-chunk AI work
-    say(f"\n  Step 2 of 4: AI work on {len(chunks)} part(s) of about {args.chunk_seconds} s each…")
-    t_ai = time.time()
-    done_before = len(state["done"])
-    face_stats = {"frames": 0, "frames_with_faces": 0, "faces": 0, "skipped_small": 0}
+    say(f"\n  Step 2 of 4: processing {len(chunks)} part(s) of about {args.chunk_seconds} s each…")
+    remaining = pending_frames(chunks, state["done"])
+    processing_time = 0.0
+    processed = 0
+    face_stats = {"frames": 0, "frames_with_faces": 0, "faces": 0, "skipped_small": 0, "reacquired": 0}
     timer = StepTimer(state)
+    # Bound retained GPU memory for large inputs and other model pipelines.
+    # Allow 720p with 2x ESR on higher-memory Macs. The 4x model's working
+    # buffers scale with output area and keep the original smaller limit.
+    pixels = math.prod(plan["src_size"])
+    limit = 720 * 576
+    if limit < pixels <= 1280 * 720 and sys.platform == "darwin" and plan["ai_scale"] <= 2:
+        try:
+            if int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >= 16 * 1024**3:
+                limit = 1280 * 720
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if pixels > limit or plan["ai_model"] == "realbasicvsr":
+        images = None
+    quick = getattr(args, "faster", False) and not state.get("faster_failed")
+    if quick:
+        reason = faster_problem(plan, args, images is not None)
+        state["faster_used"] = quick = reason is None
+        if reason:
+            say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
     for ci, ch in enumerate(chunks):
+        source_unchanged(src, st)
         cfile = work / f"chunk_{ci:05d}.mp4"
-        if ci in state["done"] and cfile.exists():
-            continue
-        tc = time.time()
+        hashes = state.setdefault("hashes", {})
+        tracking = work / f"faces_state_{ci:05d}.npz"
+        if ci in state["done"]:
+            encoder.collect()
+            # Legacy jobs have no tracking checksum. Their saved tracks
+            # still need to exist to carry motion across a resume boundary.
+            expected = state.get("tracking_hashes", {}).get(str(ci))
+            tracks_ok = not plan["faces"] or (tracking.is_file() and
+                         (expected is None or expected == digest(tracking)))
+            if tracks_ok and cfile.is_file() and hashes.get(str(ci)) == digest(cfile):
+                say(f"    Reused verified part {ci + 1}/{len(chunks)} ({100 * ch['end'] / n_frames:.0f}% of frames)")
+                continue
+            say(f"    Rebuilding missing or damaged part {ci + 1}")
+            remaining += ch["end"] - ch["start"]
+            state["done"].remove(ci)
+            save_state()
+        tc = time.monotonic()
         say(f"    part {ci + 1}/{len(chunks)}")
-        tmp = work / "tmp"
-        shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir()
         n = ch["end"] - ch["start"]
-        count = n + (1 if (motion and ch["overlap"]) else 0)
-        head = tail = 0
-        if plan["ai_model"] == "realbasicvsr":       # give the video upscaler history across part edges
-            head = min(VSR_CONTEXT, ch["start"])
-            tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
-        need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
-        extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
-                deep=need_restore and a.get("bits", 8) > 8)   # only restore.py reads 16-bit frames
-        cur = tmp / "in"
-        # Frames the camera only repeated: left out of the AI work (they'd cost time and
-        # come out the same), and rebuilt at the end
-        pos = None
-        if repeats and plan["ai_model"] != "realbasicvsr":
-            pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
-            if len(pos) == count:
-                pos = None
-            else:
-                compact_frames(cur, pos)
-        real_n = n if pos is None else sum(1 for q in pos if q < n)
-        if need_restore:
-            tones = None
-            if plan.get("tone_phases"):
-                slots = ([ch["start"] + q for q in pos] if pos is not None
-                         else [ch["start"] - head + i for i in range(count + head + tail)])
-                tones = phase_tones(plan, slots, base, window["start"])
-            tk = time.time()
-            restore(cur, tmp / "clean", plan, tones)
-            timer.add("clean", tk)
-            shutil.rmtree(cur, ignore_errors=True)
-            cur = tmp / "clean"
-        tk = time.time()
-        if plan["ai_model"] == "realbasicvsr":
-            upscale_video(cur, tmp / "up", head, tail)
-            trim_frames(cur, head, tail)
-            if FALLBACK["vsr"] and not state.get("vsr_fallback"):
-                state["vsr_fallback"] = True
-        elif plan["ai_model"]:
-            upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"])
-        if plan["ai_model"]:
-            timer.add("upscale", tk)
-        anchor = None
-        if plan["ai_model"] and plan["faces"]:
-            # The original frames, only enlarged (no AI): face shapes are kept from these
-            anchor = tmp / "anchor"
-            resize(cur, anchor, W, H)
-        if plan["ai_model"]:
-            shutil.rmtree(tmp / "up_src", ignore_errors=True)
-            tk = time.time()
-            keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args)
-            timer.add("upscale", tk)
-            shutil.rmtree(tmp / "up", ignore_errors=True)
-            shutil.rmtree(cur, ignore_errors=True)
-            cur = tmp / "sized"
-        elif (W, H) != tuple(plan["src_size"]):
-            resize(cur, tmp / "sized", W, H)
-            shutil.rmtree(cur, ignore_errors=True)
-            cur = tmp / "sized"
-        if plan["faces"]:
-            tk = time.time()
-            fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
-                       src_short=min(plan["src_size"]))
-            if anchor is not None:
-                shutil.rmtree(anchor, ignore_errors=True)
-            state.setdefault("face_stats_by_part", {})[str(ci)] = fs
-            timer.add("faces", tk)
-        if plan["ai_model"] == "realbasicvsr" and repeats and motion:
-            pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
-            if len(pos) == count:
-                pos = None
-            else:
-                compact_frames(cur, pos)
-        if motion:
-            tk = time.time()
-            m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos)
-            timer.add("motion", tk)
-            shutil.rmtree(cur, ignore_errors=True)
-            cur = tmp / "interp"
-        else:
+        if args.evidence:
             m = n
-            if pos is not None:
-                full = expand_frames(cur, pos, n)
+            tk = time.monotonic()
+            encode_evidence(prep, ch["start"], n, base, (W, H), a["matrix"], args.crf, cfile, hevc10)
+        else:
+            count = n + (1 if (motion and ch["overlap"]) else 0)
+            head = tail = 0
+            if plan["ai_model"] == "realbasicvsr":       # give the video upscaler history across part edges
+                head = min(VSR_CONTEXT, ch["start"])
+                tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
+            need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
+            extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
+                    deep=need_restore and a.get("bits", 8) > 8)   # only restore.py reads 16-bit frames
+            cur = tmp / "in"
+            # Frames the camera only repeated: left out of the AI work (they'd cost time and
+            # come out the same), and rebuilt at the end
+            pos = None
+            if repeats and plan["ai_model"] != "realbasicvsr":
+                pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
+                if len(pos) == count:
+                    pos = None
+                else:
+                    compact_frames(cur, pos)
+            real_n = n if pos is None else sum(1 for q in pos if q < n)
+            if need_restore:
+                tones = None
+                if plan.get("tone_phases"):
+                    slots = ([ch["start"] + q for q in pos] if pos is not None
+                             else [ch["start"] - head + i for i in range(count + head + tail)])
+                    tones = phase_tones(plan, slots, base, window["start"])
+                tk = time.monotonic()
+                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up"):
+                    say("      Faster mode had a problem. Using the standard way for the rest of this video…")
+                    quick = False
+                    state["faster_failed"] = True
+                    save_state()
+                if not quick:
+                    restore(cur, tmp / "clean", plan, tones, images)
+                timer.add("clean", tk)
+                encoder.collect(wait=False)
                 shutil.rmtree(cur, ignore_errors=True)
-                cur = full
-        tk = time.time()
-        encode(cur, m, out_fps, plan["post_filters"], args.crf, cfile)
+                cur = tmp / "clean"
+            tk = time.monotonic()
+            fitted = False
+            if plan["ai_model"] == "realbasicvsr":
+                upscale_video(cur, tmp / "up", head, tail)
+                trim_frames(cur, head, tail)
+                if FALLBACK["vsr"] and not state.get("vsr_fallback"):
+                    state["vsr_fallback"] = True
+            elif quick:
+                fitted = True       # already done during the clean-up
+            elif plan["ai_model"]:
+                # Fit the network output on the CPU while the GPU starts the
+                # next frame. Other backends still use the file-based path.
+                fit = (W, H, args.ai_mix, args.ai_free) if images and W * H <= 1920 * 1080 else None
+                fitted = upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"], images=images, fit=fit)
+            if plan["ai_model"]:
+                timer.add("upscale", tk)
+            # Settle the previous part before its face tracks are used or more frames are made
+            tk = time.monotonic()
+            encoder.collect()
+            timer.add("encode", tk)
+            anchor = None
+            if plan["ai_model"]:
+                shutil.rmtree(tmp / "up_src", ignore_errors=True)
+                tk = time.monotonic()
+                if fitted:
+                    (tmp / "up").rename(tmp / "sized")
+                else:
+                    keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args)
+                    shutil.rmtree(tmp / "up", ignore_errors=True)
+                timer.add("upscale", tk)
+                if plan["faces"]:
+                    # Stream the reference resize only when a face qualifies.
+                    anchor = cur
+                else:
+                    shutil.rmtree(cur, ignore_errors=True)
+                cur = tmp / "sized"
+            elif (W, H) != tuple(plan["src_size"]):
+                resize(cur, tmp / "sized", W, H)
+                shutil.rmtree(cur, ignore_errors=True)
+                cur = tmp / "sized"
+            if plan["faces"]:
+                tk = time.monotonic()
+                face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
+                fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
+                           src_short=min(plan["src_size"]), worker=worker if len(chunks) > 1 else None,
+                           anchor_size=(W, H) if anchor else None, timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           "eye_spacing": plan.get("eye_spacing", False)})
+                if anchor is not None:
+                    shutil.rmtree(anchor, ignore_errors=True)
+                state.setdefault("face_stats_by_part", {})[str(ci)] = fs
+                timer.add("faces", tk)
+            if plan["ai_model"] == "realbasicvsr" and repeats and motion:
+                pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
+                if len(pos) == count:
+                    pos = None
+                else:
+                    compact_frames(cur, pos)
+            filters = plan["post_filters"]
+            if motion and (ratio != 1 or pos is not None):
+                tk = time.monotonic()
+                defer = can_defer_motion_crop(ch, pos, W, H)
+                m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos, defer_crop=defer)
+                if defer:
+                    filters = f"crop={W}:{H}:0:0,format=rgb24," + filters
+                timer.add("motion", tk)
+                shutil.rmtree(cur, ignore_errors=True)
+                cur = tmp / "interp"
+            else:
+                m = n
+                if pos is not None:
+                    full = expand_frames(cur, pos, n)
+                    shutil.rmtree(cur, ignore_errors=True)
+                    cur = full
+            tk = time.monotonic()
+            inputs = ["-framerate", str(out_fps), "-start_number", "1", "-i", frame_path(cur)]
+            if not overlap:
+                encode(inputs, m, out_fps, filters, args.crf, cfile)
+
+        def record(ci=ci, m=m, cfile=cfile, tracking=tracking):
+            state.setdefault("frames_out", {})[str(ci)] = m
+            if frame_count(cfile) != m:
+                raise Stop(f"Part {ci + 1} has the wrong frame count.")
+            if plan["faces"]:
+                state.setdefault("tracking_hashes", {})[str(ci)] = digest(tracking)
+            state.setdefault("hashes", {})[str(ci)] = digest(cfile)
+            state["done"].append(ci)
+            save_state()
+
+        if overlap:
+            cur.rename(scratch)
+            inputs[-1] = frame_path(scratch)
+            encoder.start(encode_command(inputs, m, out_fps, filters, args.crf, cfile), scratch, record)
         timer.add("encode", tk)
-        shutil.rmtree(tmp, ignore_errors=True)
-        state.setdefault("frames_out", {})[str(ci)] = m
-        state["done"].append(ci)
-        save_state()
-        took = time.time() - tc
-        finished = len(state["done"]) - done_before
-        avg = (time.time() - t_ai) / max(finished, 1)
-        left = (len(chunks) - len(state["done"])) * avg
-        say(f"      done in {fmt_time(took)}" + (f" · about {fmt_time(left)} left" if left > 1 else ""))
+        remove_tree(tmp)
+        if not overlap:
+            record()
+        took = time.monotonic() - tc
+        processed += n
+        remaining -= n
+        processing_time += took
+        left = processing_time * remaining / processed
+        say(f"      {ch['end']}/{n_frames} frames ({100 * ch['end'] / n_frames:.0f}%) in step 2 · part took {fmt_time(took)}" + (f" · about {fmt_time(left)} left in this step" if left > 1 else ""))
+    tk = time.monotonic()
+    encoder.collect()
+    timer.add("encode", tk)
+    if images is not None:
+        images.close()
+    worker.close()
     for fs in (state.get("face_stats_by_part") or {}).values():
         for k in face_stats:
             face_stats[k] += fs.get(k, 0)
@@ -2094,15 +3044,17 @@ def enhance_one(src, args):
     save_state()
 
     # 3. Sound
+    source_unchanged(src, st)
     audio = None
     loud = None
     if plan["audio"]:
-        say("\n  Step 3 of 4: cleaning up the sound…")
+        say("\n  Step 3 of 4: preparing the sound…")
         audio, loud = process_audio(str(src), plan, window, work)
     else:
         say("\n  Step 3 of 4: no sound to clean")
 
     # 4. Join everything
+    source_unchanged(src, st)
     say("\n  Step 4 of 4: putting it together…")
     joined = work / "parts.txt"
     with open(joined, "w") as f:
@@ -2111,22 +3063,57 @@ def enhance_one(src, args):
             name = (work / f"chunk_{ci:05d}.mp4").as_posix().replace("'", "'\\''")
             f.write(f"file '{name}'\n"
                     f"duration {float(Fraction(frames) / out_fps):.6f}\n")
-    tmp_out = out.with_name(out.stem + ".partial.mp4")
+    tmp_out = work / "joined.mp4"
+    tmp_out.unlink(missing_ok=True)
+    parts = sum((work / f"chunk_{ci:05d}.mp4").stat().st_size for ci in range(len(chunks)))
+    disk_check(out.parent, parts * 1.02, "Free up space and retry. The finished parts are kept.")
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", joined]
-    if audio:
+    separate_audio = audio is not None and audio != src
+    if separate_audio:
         cmd += ["-i", audio]
     cmd += ["-i", src, "-map", "0:v:0"]
     if audio:
-        cmd += ["-map", "1:a:0", "-c:a", "copy"]
+        stream = "1:a:0" if separate_audio else f"1:{plan['audio']['index']}"
+        cmd += ["-map", stream, "-c:a", "copy"]
     total_frames = sum(int(state["frames_out"][str(ci)]) for ci in range(len(chunks)))
     vid_len = float(Fraction(total_frames) / out_fps)
-    cmd += ["-map_metadata", "2" if audio else "1", "-c:v", "copy", "-t", f"{vid_len:.6f}", "-movflags", "+faststart",
+    if audio:
+        # MP4 uses the last packet duration to trim encoder padding. A plain
+        # -t drops later packets but can keep a fraction of an extra block.
+        end = vid_len
+        if not separate_audio:
+            original = next(s for s in info["streams"] if s["index"] == plan["audio"]["index"])
+            original_duration = finite(original.get("duration"))
+            if original_duration and original_duration > 0:
+                end = min(end, original_duration)
+        cmd += ["-bsf:a", f"setts=duration='if(gt(DURATION,0),max(1,min(DURATION,round({end:.9f}/TB)-PTS)),DURATION)'"]
+    # Some FFmpeg builds lose the encoder's primaries and transfer tags.
+    # Set the video VUI on the final stream, including resumed older parts.
+    sd = args.evidence and a["matrix"] == "bt601"
+    colour = "smpte170m" if sd else "bt709"
+    code = 6 if sd else 1
+    if hevc10:
+        cmd += ["-tag:v", "hvc1"]
+    codec = "hevc" if hevc10 else "h264"
+    cmd += ["-bsf:v", f"{codec}_metadata=colour_primaries={code}:transfer_characteristics={code}:"
+            f"matrix_coefficients={code}:video_full_range_flag=0"]
+    cmd += ["-map_metadata", "2" if separate_audio else "1", "-c:v", "copy", "-t", f"{vid_len:.6f}", "-movflags", "+faststart",
             "-video_track_timescale", str(timescale(out_fps)),
             "-metadata", "comment=Enhanced with enhance.sh (SCUNet, RealBasicVSR, Real-ESRGAN, RIFE, CodeFormer, ffmpeg)", tmp_out]
     run(cmd, "Putting the video and sound together")
-    os.replace(tmp_out, out)
+    expected = math.ceil(n_frames * ratio)
+    if total_frames != expected:
+        raise Stop("Joined video is incomplete. The destination was left untouched.")
+    say("  Checking the full export before saving…")
+    try:
+        verified = verify_export(tmp_out, prep, dict(plan, check_start=window["start"], output_colour=colour, hevc10=hevc10,
+                                                      missing=missing), expected)
+    except Stop as exc:
+        raise Stop(f"{exc}\nThe destination was left untouched. Check the input and try a short preview.") from exc
+    source_unchanged(src, st)
+    publish(tmp_out, out, args.overwrite)
 
-    summary = write_summary(src, out, info, plan, state, loud, window, time_before + time.time() - t0)
+    summary = write_summary(src, out, info, plan, state, loud, window, time_before + time.monotonic() - t0, args.overwrite, verified)
     if not args.keep_temp:
         shutil.rmtree(work, ignore_errors=True)
         LOG = None
@@ -2134,8 +3121,133 @@ def enhance_one(src, args):
     say(f"\n✅ Saved: {out}")
 
 
-def write_summary(src, out, info, plan, state, loud, window, took):
-    o = ffprobe(out)
+def verify_export(path, prep, plan, count):
+    """Decode the staged MP4 before publishing. Keep content warnings advisory."""
+    info = ffprobe(path)
+    video = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
+    audio = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
+    if not video or [video["width"], video["height"]] != plan["out_size"]:
+        raise Stop("Export check failed. Missing picture or incorrect dimensions.")
+    if plan.get("hevc10") and (video.get("codec_name") != "hevc" or
+            video.get("codec_tag_string") != "hvc1" or video.get("pix_fmt") != "yuv420p10le"):
+        raise Stop("Export check failed. Expected 10-bit HEVC with the hvc1 tag.")
+    colour = plan.get("output_colour")
+    if colour and (video.get("color_range") != "tv" or any(
+            video.get(k) != colour for k in ("color_space", "color_transfer", "color_primaries"))):
+        raise Stop("Export check failed. The video colour tags do not match the output settings.")
+    if bool(audio) != bool(plan["audio"]):
+        raise Stop("Export check failed. Audio tracks do not match the plan.")
+    rate = float(Fraction(plan["out_fps"]))
+    duration = finite(video.get("duration"))
+    if duration is None or abs(duration - count / rate) > max(.01, .5 / rate):
+        raise Stop("Export check failed. Video duration does not match its frame count.")
+
+    filters = ["scale=160:90:flags=area"]
+    freezes = have_filter("freezedetect")
+    if freezes:
+        filters.append("freezedetect=n=-55dB:d=2")
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-xerror", "-stats_period", "30",
+           "-progress", "pipe:1", "-i", path, "-map", "0:v:0", "-vf", ",".join(filters),
+           "-fps_mode", "passthrough"]
+    sound = ["-map", "0:a:0", "-af", "volumedetect"] if audio else []
+    warnings = []
+    try:
+        progress, details = run(cmd + sound + ["-f", "null", "-"], "Decoding the finished video", capture=True)
+    except Stop:
+        if not audio or not plan["audio"].get("copy"):
+            raise
+        # Copied sound brings along any damage it already had. The picture must still be perfect.
+        progress, details = run(cmd + ["-f", "null", "-"], "Decoding the finished picture", capture=True)
+        _, heard = run(["ffmpeg", "-hide_banner", "-nostats", "-i", path, *sound, "-f", "null", "-"],
+                       "Decoding the copied sound", capture=True)
+        details += heard
+        warnings.append("The copied sound has damaged moments. Check the original, which probably has them too.")
+    frames = re.findall(r"^frame=\s*(\d+)", progress, re.M)
+    if not frames or int(frames[-1]) != count:
+        raise Stop(f"Export check failed. Expected {count} decoded frames, got {frames[-1] if frames else 0}.")
+    checks = [f"Decoded all {count} video frames. Duration {duration:.3f} s. Dimensions match."]
+    if plan.get("missing"):
+        warnings.append(f"The source picture stops {fmt_time(plan['missing'])} early, so this export is shorter too. "
+                        "The source may be incomplete or damaged. Keep it, and look for a complete copy.")
+    if audio:
+        samples = sum(int(x) for x in re.findall(r"n_samples:\s*(\d+)", details))
+        if not samples:
+            raise Stop("Export check failed. The audio track contains no decodable samples.")
+        peak = re.search(r"max_volume:\s*(-?[\d.]+)", details)
+        if peak and float(peak.group(1)) <= -85:
+            warnings.append("Audio is nearly silent. Check the original recording.")
+        start, end = finite(audio.get("start_time")), finite(audio.get("duration"))
+        if start is None or end is None:
+            warnings.append("Audio timing could not be measured.")
+        else:
+            # A packet gap can hide behind correct track boundaries.
+            # volumedetect counts samples across all channels.
+            hz, channels = finite(audio.get("sample_rate")), finite(audio.get("channels"))
+            if hz and channels:
+                decoded = samples / (hz * channels)
+                tolerance = 0.002 if plan["audio"].get("clean") else 0.035
+                if abs(decoded - end) > tolerance:
+                    warnings.append(f"Decoded sound differs from its track duration by {abs(decoded - end):.3f} s. "
+                                    "Check for audio gaps, overlaps or padding.")
+            offset = start - float(video.get("start_time", 0))
+            tail = offset + end - duration
+            checks.append(f"Decoded audio. Start and end relative to picture {offset:+.3f} s, {tail:+.3f} s.")
+            if max(abs(offset), abs(tail)) > max(.1, 1 / rate):
+                warnings.append("Audio and video boundaries differ. Review playback against the original.")
+    else:
+        checks.append("No audio requested or present in the source.")
+    still = re.findall(r"freeze_start:\s*([\d.]+)", details)
+    if still:
+        warnings.append(f"Picture still for at least 2 s in {len(still)} section(s), first at {still[0]} s. "
+                        "This may be intentional.")
+    elif freezes:
+        checks.append("No still sections of 2 s or more detected.")
+    else:
+        warnings.append("Still-frame check unavailable in this FFmpeg build.")
+
+    # Compare matched times against the prepared picture, after HDR conversion.
+    # RGB channel means are inexpensive and flag large shifts, not local detail.
+    np = np_mod()
+    # Only compare output slots that land on a source frame. Seeking on a
+    # nominal boundary can pick different frames on the millisecond MKV
+    # and the finer MP4 clock. Start half an output frame before it.
+    step = Fraction(plan.get("ratio", 1)).numerator
+    last = (count - 1) // step
+    slots = sorted({round(last * f) * step for f in (.15, .5, .85)})
+    times = [max(0.0, (slot - 0.5) / rate) for slot in slots]
+    def samples(file, matrix):
+        vf = f"scale=160:90:flags=area:in_color_matrix={matrix},format=rgb24"
+        return grab_frames(file, times, vf, "rgb24", 160, 90,
+                           {"in": [], "serial_samples": max(math.prod(plan["out_size"]),
+                                                             math.prod(plan.get("src_size", plan["out_size"]))) > 1920 * 1080})
+    before = samples(prep, plan["analysis"]["matrix"])
+    after = samples(path, "bt709" if video.get("color_space") == "bt709" else "bt601")
+    if len(before) == len(after) == len(times):
+        delta = np.mean(after, axis=(1, 2)) - np.mean(before, axis=(1, 2))
+        shifts = delta @ [.2126, .7152, .0722]
+        imbalance = np.ptp(delta, axis=1)
+        light = np.max(np.abs(shifts))
+        colour = np.max(imbalance)
+        checks.append(f"{len(times)} prepared/output sample(s). Largest mean brightness shift "
+                      f"{light:.1f}/255, channel imbalance change {colour:.1f}/255.")
+        if light > 35:
+            i = int(np.argmax(np.abs(shifts)))
+            tone = phase_tones(plan, [slots[i]], rate, plan.get("check_start", 0))[0]
+            hint = ("Shadow lifting was active here. Check faces and highlights."
+                    if tone and shifts[i] > 0 else "Review the lighting settings.")
+            warnings.append(f"Large brightness change at {slots[i] / rate:.2f} s in the result "
+                            f"({shifts[i]:+.1f}/255). {hint}")
+        if colour > 25:
+            i = int(np.argmax(imbalance))
+            warnings.append(f"Large colour change at {slots[i] / rate:.2f} s in the result. "
+                            "Review the colour settings.")
+    else:
+        warnings.append("Could not compare all picture samples.")
+    return info, checks, warnings
+
+
+def write_summary(src, out, info, plan, state, loud, window, took, overwrite, verified):
+    o, checks, warnings = verified
     ov = next(s for s in o["streams"] if s.get("codec_type") == "video")
     oa = next((s for s in o["streams"] if s.get("codec_type") == "audio"), None)
     a = plan["analysis"]
@@ -2143,8 +3255,7 @@ def write_summary(src, out, info, plan, state, loud, window, took):
               and not (s.get("disposition") or {}).get("attached_pic"))
     ia = next((s for s in info["streams"] if s.get("codec_type") == "audio"), None)
 
-    def mb(p):
-        size = Path(p).stat().st_size
+    def mb(size):
         return f"{size / 1e6:.1f} MB" if size >= 100e3 else f"{size / 1e3:.0f} KB"
 
     rows = [
@@ -2153,8 +3264,10 @@ def write_summary(src, out, info, plan, state, loud, window, took):
         ("Interlaced", "yes" if a["interlaced"] else "no", "no"),
         ("Video codec", vs.get("codec_name", "?"), f"{ov.get('codec_name')} (CRF {state['key']['opts']['crf']})"),
         ("Length", fmt_time(window["dur"]), fmt_time(float(o["format"].get("duration") or 0))),
-        ("File size", mb(src) if not window["limited"] else "(part)", mb(out)),
+        ("File size", mb(state["key"]["size"]) if not window["limited"] else "(part)", mb(out.stat().st_size)),
     ]
+    if state["key"]["opts"].get("hevc10"):
+        rows.insert(4, ("Pixel format", vs.get("pix_fmt", "?"), ov.get("pix_fmt", "?")))
     if ia or oa:
         def lufs(v):
             f = finite(v)
@@ -2172,6 +3285,16 @@ def write_summary(src, out, info, plan, state, loud, window, took):
         lines.append(f"  {k:22}{b:>17}{c:>19}")
     lines.append("  " + "-" * 58)
     done = []
+    if a.get("rate_limited"):
+        done.append("frame rate limited to 240 fps, some source frames omitted")
+    if plan.get("bwdif"):
+        done.append("deinterlaced")
+    if plan.get("stab_detect") or "deshake=" in plan["pre_filters"]:
+        done.append("stabilized")
+    if not plan["ai_model"] and plan["src_size"] != plan["out_size"]:
+        done.append("Lanczos resize")
+    if a["hdr"]:
+        done.append("HDR converted to SDR (BT.709)")
     cl = plan.get("cleanup") or {}
     if cl.get("strength"):
         done.append(f"AI compression and noise clean-up ({cl['level']})")
@@ -2185,18 +3308,27 @@ def write_summary(src, out, info, plan, state, loud, window, took):
     if plan["ai_model"]:
         done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
                      else ", kept to the video's own shapes and detail")
+        if state.get("faster_used"):
+            done[-1] += (", partly with the Neural Engine" if state.get("faster_failed")
+                         else ", with the Neural Engine")
     if plan["faces"]:
         done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames"
                     + (f" ({fstats['skipped_small']} too small to repair safely, left as they were)"
                        if fstats.get("skipped_small") else ""))
+        if fstats.get("reacquired"):
+            done.append(f"face tracks reconnected after brief gaps {fstats['reacquired']} time(s)")
+    if plan["audio"] and not plan["audio"]["clean"] and not plan["audio"]["copy"]:
+        done.append("audio converted to AAC for timing or compatibility")
     if plan["interp"]:
         done.append("AI in-between frames")
     elif state.get("filled_gaps"):
         done.append("frames the camera skipped filled with AI in-between frames")
     if plan["denoise"] != "off":
         done.append(f"{plan['denoise']} noise clean-up")
+    if plan.get("shadow_grain"):
+        done.append("extra shadow grain cleanup")
     if plan.get("zones"):
-        done.append("dark areas lifted")
+        done.append("gentle local shadow lift" if plan["zones"].get("local") else "dark areas lifted")
     if plan.get("tone"):
         done.append("brightness lift in the dark parts" if plan.get("tone_phases") else
                     "night brightness lift" if plan["tone"]["mid_before"] < 0.18 else "brightness lift")
@@ -2222,13 +3354,19 @@ def write_summary(src, out, info, plan, state, loud, window, took):
                                else "re-encoded only"))
     if not plan["faces"]:
         lines.append("  Face repair: off (add --faces to turn it on)")
+    lines.append(f"  Export checks · {len(warnings)} item(s) to review" if warnings else "  Export checks passed")
+    lines.extend(f"    ✓ {item}" for item in checks)
+    lines.extend(f"    ⚠ {item}" for item in warnings)
     split = time_breakdown(state.get("step_times"), took)
     lines.append(f"  Time taken: {fmt_time(took)}" + (f" ({split})" if split else ""))
     text = "\n".join(lines)
     try:
-        out.with_suffix(".summary.txt").write_text(f"{src.name} → {out.name}\n{text}\n")
-    except OSError:
-        pass
+        report = LOG.parent / "summary.txt"
+        report.write_text(f"{src.name} → {out.name}\n{text}\n")
+        publish(report, out.with_suffix(".summary.txt"), overwrite)
+        say(f"  Report saved to {out.with_suffix('.summary.txt')}")
+    except OSError as exc:
+        say(f"Could not save summary: {exc}")
     return text
 
 
@@ -2273,7 +3411,7 @@ def parse_args(argv):
                "  enhance-video --preview ~/Movies/old.mp4      try 10 seconds first\n"
                "  enhance-video ~/Movies/old.mp4                the whole video\n"
                "  enhance-video --fps 60 --faces old.mov        smoother motion, with face repair\n")
-    p.add_argument("videos", nargs="+", help="video file(s) to enhance")
+    p.add_argument("videos", nargs="*", help="video file(s) to enhance")
     p.add_argument("--preview", action="store_true", help="only do a short test piece (10 s) first")
     p.add_argument("--preview-seconds", type=float, default=10, help="length of the preview (default 10)")
     p.add_argument("--start", type=float, help="where the preview starts, in seconds")
@@ -2287,9 +3425,14 @@ def parse_args(argv):
                         "video (RealBasicVSR, uses neighbouring frames; much slower, try it on a preview first), "
                         "fast (fastest, smoother 'painted' look), anime (cartoons), or lanczos "
                         "(no AI: plain resizing that invents nothing)")
+    p.add_argument("--hevc10", action="store_true", default=argparse.SUPPRESS,
+                   help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")
+    p.add_argument("--faster", action="store_true", default=argparse.SUPPRESS,
+                   help="also use the Neural Engine, for 1280x720 video made 1920x1080. Faster, with "
+                        "tiny picture differences. Other videos use the standard way")
     p.add_argument("--evidence", action="store_true",
                    help="a faithful copy with no AI at all: plain resizing, no clean-up, no face repair, "
-                        "no new frames, no colour or brightness changes, no sharpening, sound untouched")
+                        "no new frames, no colour or brightness changes, no sharpening, no sound cleaning")
     p.add_argument("--cleanup", choices=["auto", "off", "light", "full"], default="auto",
                    help="AI removal of compression speckles, blocks and noise before upscaling (default auto)")
     p.add_argument("--ai-mix", type=float, default=1.0,
@@ -2323,11 +3466,22 @@ def parse_args(argv):
     p.add_argument("--keep-audio", action="store_true", help="don't clean the sound")
     p.add_argument("--no-audio", action="store_true", help="leave the sound out")
     p.add_argument("--crf", type=int, default=17, help="video quality, lower is better and bigger (default 17)")
+    p.add_argument("--overwrite", action="store_true", help="replace existing results and reports")
     p.add_argument("--out", help="output file name (only with one video)")
     p.add_argument("--chunk-seconds", type=float, default=10, help="size of each work piece (default 10)")
     p.add_argument("--keep-temp", action="store_true", help="keep temporary files (for troubleshooting)")
     p.add_argument("--dry-run", action="store_true", help="only measure the video and show the plan")
     args = p.parse_args(argv)
+    if not args.videos:
+        try:
+            raw = input("Drag a video onto this window, then press Return: ").strip()
+            args.videos = [raw] if Path(raw).expanduser().is_file() else shlex.split(raw)
+        except (EOFError, ValueError):
+            p.error("Could not read the path. Drag the video directly after enhance-video in Terminal.")
+        except KeyboardInterrupt:
+            p.exit(130, "\nCancelled.\n")
+        if not args.videos:
+            p.error("No video supplied. Try enhance-video --preview ~/Movies/clip.mp4")
     if args.out and len(args.videos) > 1:
         p.error("--out works with one video at a time")
     if not 0 <= args.face_fidelity <= 1:
@@ -2338,9 +3492,20 @@ def parse_args(argv):
         p.error("--sharpen must be between 0 and 1")
     if not 0 <= args.grain <= 10:
         p.error("--grain must be between 0 and 10")
-    if args.chunk_seconds < 1:
+    if args.start is not None and (not math.isfinite(args.start) or args.start < 0 or not args.preview):
+        p.error("Use --start with --preview and a nonnegative time in seconds")
+    if getattr(args, "faster", False) and args.evidence:
+        p.error("--faster uses AI and can't be combined with --evidence")
+    if getattr(args, "hevc10", False):
+        if not args.evidence:
+            p.error("--hevc10 requires --evidence to avoid the 8-bit AI stages")
+        if args.out and Path(args.out).suffix.lower() != ".mp4":
+            p.error("--hevc10 requires an MP4 output name")
+    if not 0 <= args.crf <= 51:
+        p.error("--crf must be between 0 and 51")
+    if not math.isfinite(args.chunk_seconds) or args.chunk_seconds < 1:
         p.error("--chunk-seconds must be at least 1")
-    if args.preview_seconds <= 0:
+    if not math.isfinite(args.preview_seconds) or args.preview_seconds <= 0:
         p.error("--preview-seconds must be more than 0")
     if args.scale:
         args.scale = int(args.scale)
@@ -2369,35 +3534,53 @@ def main(argv=None):
     argv = ["./" + v if v.startswith("-") and os.path.isfile(v) else v for v in argv]
     args = parse_args(argv)
     failed = 0
-    for v in args.videos:
+    try:
+        jobs = jobs_for(args)
+    except (Stop, OSError, ValueError) as e:
+        say(f"❌ {e}")
+        return 1
+    args.sources = [src for src, _ in jobs]
+    for index, (src, out) in enumerate(jobs, 1):
+        # A fallback belongs to the affected job. A big clip can exhaust
+        # memory even when the next file will work fine on the GPU.
+        FALLBACK.clear()
+        FALLBACK.update(INITIAL_BACKENDS)
+        if len(jobs) > 1:
+            say(f"\nVideo {index}/{len(jobs)} · {src.name}")
         try:
-            # Dragging a file into Terminal can add quotes or a space; strip them only if
-            # the name as given doesn't exist (some real names start with a quote or space)
-            enhance_one(v if os.path.exists(os.path.expanduser(v)) else v.strip().strip("'\""), args)
-        except Stop as e:
-            failed += 1
-            say(f"\n❌ {e}")
-            if LOG and Path(LOG).exists():
-                say(f"   Full details: {LOG}")
-                work = Path(LOG).parent
-                size = sum(f.stat().st_size for f in work.rglob("*") if f.is_file())
-                if size > 200e6:
-                    say(f"   The unfinished work ({size / 1e9:.1f} GB) is in the hidden folder {work}\n"
-                        "   Running the same command again carries on from it; to free the space instead:\n"
-                        f"   rm -rf {shlex.quote(str(work))}")
+            enhance_one(src, out, args)
         except KeyboardInterrupt:
-            say("\n\n⏸  Stopped. Run the same command again to carry on from where it stopped.")
+            say("\n⏸ Stopped. Retry the unfinished file with the same settings to reuse verified parts.")
             return 130
-        except Exception as e:  # anything unexpected: say so plainly and keep the details
+        except Exception as exc:
             failed += 1
-            import traceback
-            log(traceback.format_exc())
-            say(f"\n❌ Something unexpected went wrong: {e}")
-            if LOG and Path(LOG).exists():
-                say(f"   Full details: {LOG}")
+            if not isinstance(exc, Stop):
+                import traceback
+                log(traceback.format_exc())
+            if isinstance(exc, PermissionError):
+                hint = "Check file access and choose a writable folder with --out."
+            elif isinstance(exc, FileExistsError):
+                hint = "Choose another output name or use --overwrite for an existing result."
+            elif isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                hint = "Free space on the output drive and retry."
+            elif isinstance(exc, FileNotFoundError) and exc.filename in ("ffmpeg", "ffprobe"):
+                hint = "Run brew install ffmpeg, then reopen Terminal."
+            else:
+                hint = ""
+            say(f"\n❌ {src.name} · {exc}")
+            if hint:
+                say(f"   {hint}")
+            if LOG and Path(LOG).is_file():
+                say(f"   Details in {LOG}")
+                say("   After resolving the problem, retry this file with the same settings to reuse verified parts.")
+                say("   To start fresh and preserve this work, use --out with a new filename.")
+    if len(jobs) > 1:
+        say(f"\nBatch complete · {len(jobs) - failed} succeeded, {failed} failed.")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    if sys.argv[1:] == ["--image-worker"]:
+        sys.exit(image_worker_main())
     sys.exit(main())

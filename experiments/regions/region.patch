@@ -1,0 +1,33 @@
+--- face_repair.py
++++ face_repair.py
+@@ -376,7 +376,11 @@
+                     help="how sure the detector must be that it's a face (0-1)")
+     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
+     ap.add_argument("--stats", help="write a small JSON report here")
++    ap.add_argument("--region",nargs=4,type=float)
+     args = ap.parse_args(argv)
++    if args.region:
++        from region import validate,inside,restrict
++        validate(args.region)
+     if args.anchor_size and (not args.anchor or min(args.anchor_size) <= 0):
+         ap.error("--anchor-size requires --anchor and positive dimensions")
+     if args.output:
+@@ -484,7 +488,8 @@
+         to_score = det_short / min(helper.input_img.shape[:2])
+         dets.append([Detection(np.asarray(lm, np.float32), scale, face_appearance(cv2, np, helper.input_img, lm))
+                      for lm, d in candidates
+-                     if float(d[4]) * to_score >= args.min_score])
++                     if float(d[4]) * to_score >= args.min_score
++                     and (not args.region or inside(lm,args.region,helper.input_img.shape[1],helper.input_img.shape[0]))])
+         if i % 10 == 0 or i == len(frames):
+             print(f"\r      faces: looking for faces {i}/{len(frames)}   ", end="", flush=True)
+ 
+@@ -559,6 +564,8 @@
+         result = snapshot.paste_faces_to_input_image()
+         if result.shape[:2] != (h, w):
+             result = cv2.resize(result, (w, h), interpolation=cv2.INTER_AREA)
++        if args.region:
++            result = restrict(load_image(path),result,args.region)
+         if args.output:
+             path = os.path.join(args.output, os.path.basename(path))
+         if not cv2.imwrite(path, result, [cv2.IMWRITE_PNG_COMPRESSION, 1]):

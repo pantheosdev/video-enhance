@@ -1,0 +1,17 @@
+# Video Enhance 1.6 · December 17, 2026
+
+Continue work on this MacBook. The user requested proactive progress through the roadmap and two one-time continuations at 10:10 and 15:20 today, with no further automatic schedule. See the newest WORK-SESSION.md entries and local logs before resuming. Never duplicate an active benchmark or interrupt an existing app window or user export. Check the Mac clock, installed files, sibling checkout and test processes. Use local substitute clips. No external publishing, purchases, uploads or personal files. Preserve installed versions and user settings. Back up working changes and synchronize verified source to the local sibling checkout after comparing files. Report measured results, failures, untested cases and limitations. Document each checkpoint, especially before long tests.
+
+## Work in order
+
+1. **Core ML and Apple Neural Engine.** Compare real 720p moving faces and low light against the 1.5.2 GPU path, full precision and a complete export. Measure model load time, warmed performance, audio and video timing, output accuracy and motion consistency. Keep alternate precision paths isolated when results differ. Compare Core ML GPU for SCUNet and test whether its improvement survives startup and tiling. Models and local media stay out of Git.
+2. **Parallel processing.** Measure overlapping frame preparation or part encoding with inference while retaining checkpoint order, memory limits, failure recovery and exact output. Look first for repeated or avoidable operations. Keep only verified improvements.
+3. **Temporal consistency.** Measure and reduce flicker on moving faces and dark scenes. Guard scene cuts, brief occlusions and legitimate motion. Verify against an unchanged control and include a real conversation.
+4. **Adaptive processing.** Recommend settings from scene analysis. Make any changes to model selection or strength explicit, keep manual overrides, protect evidence mode, and test difficult clips. Include an automatic settings suggestion in the app.
+5. **Preview and workflow.** Add synchronized moving split playback with offset and audio handling, a persistent batch queue with sequential GPU execution and recovery, then project history and interface refinement. Preserve the working frame comparison and older unfinished jobs.
+6. **Export formats.** Explore 10-bit HEVC and ProRes, checking actual precision, transfer, colour metadata, audio and storage. Avoid claiming recovery of source precision already lost in the existing 8-bit model path.
+7. **Selective enhancement and review.** Evaluate user-selected face or region enhancement and a way to flag unstable or excessive corrections. Validate boundaries, identity and false positives. Consider longer stability and matched competitor testing when suitable inputs exist. No claims of competitor superiority without comparable exports.
+
+## Starting point
+
+The signed stable app is version 1.5.2 build 8. See HANDOVER.md and mac/VERIFICATION.md. Current work started in /private/tmp/enhance-coreml.bAZqUgUk with an isolated Python environment referencing the existing engine and PyTorch. The original GPU app and model files remain untouched. The established benchmark and clips are under previews/hd/. Use the installed Python interpreter for stable tests and isolate any Core ML conversion dependencies. Exact equality is the acceptance test for transparent performance changes. Keep alternative model backends experimental and opt-in until there is adequate evidence and the user accepts any trade-offs.

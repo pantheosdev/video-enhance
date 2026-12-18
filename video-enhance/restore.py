@@ -2,7 +2,7 @@
 """Picture restoration for a folder of video frames, before upscaling.
 
 Called by enhance.py. Reads the PNG frames in IN_DIR and writes the same
-names to OUT_DIR. Two things happen, in this order:
+names to OUT_DIR. Three things happen, in this order:
 
 1. AI clean-up (optional): SCUNet removes compression speckles, blocks and
    sensor noise while keeping real detail.
@@ -18,6 +18,8 @@ Usage:
                     [--tone '{"black":0.03,"white":0.9,"k":6,"sat":1.0}']
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import glob
 import json
 import os
@@ -75,6 +77,10 @@ def apply_tone(np, rgb, t):
     # lifted 5x too looks sunburnt. Colour grows by the square root (about 2.2x for a 5x lift),
     # close to how the same scene looks when it was lit properly.
     cgain = np.where(ratio > 1.0, np.power(np.maximum(ratio, 1e-4), 0.5), ratio)
+    if t.get("shadow_grain"):
+        # Steep lifts can turn residual sensor speckles into visible colour.
+        strength = t["shadow_grain"] * np.clip((0.28 - lum) / 0.17, 0, 1)
+        cgain -= (cgain - np.minimum(cgain, 1.55)) * strength
     out = y[..., None] + (rgb - lum[..., None]) * (cgain * sat)[..., None]
     # Keep colours inside the range by easing them toward grey, not by clipping
     peak = out.max(axis=2)
@@ -95,6 +101,41 @@ def guided(cv2, I, p, r, eps):
     return cv2.boxFilter(a, -1, k) * I + cv2.boxFilter(b, -1, k)
 
 
+def clean_shadow_chroma(np, cv2, rgb, strength):
+    """Reduce chroma speckling before denoising and lifting the picture."""
+    ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
+    # Smooth the guide slightly so sensor grain does not protect itself as an edge.
+    guide = cv2.GaussianBlur(ycc[..., 0], (3, 3), 0)
+    radius = min(8, max(3, round(min(guide.shape) / 80)))
+    blend = strength * np.clip((0.28 - guide) / 0.18, 0, 1)
+    for c in (1, 2):
+        chan = ycc[..., c]
+        smooth = guided(cv2, guide, chan, radius, (4 / 255) ** 2)
+        ycc[..., c] = chan + (smooth - chan) * blend
+    return shadow_rgb(np, cv2, ycc)
+
+
+def shadow_rgb(np, cv2, ycc):
+    """Keep the requested luma when smoothed chroma would put a channel out of range."""
+    lum = ycc[..., :1]
+    chroma = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB) - lum
+    limits = np.where(chroma >= 0, (1 - lum) / np.maximum(chroma, 1e-6),
+                      lum / np.maximum(-chroma, 1e-6))
+    return np.clip(lum + chroma * np.minimum(1, limits.min(axis=2, keepdims=True)), 0, 1)
+
+
+def calm_shadow_grain(np, cv2, rgb, strength):
+    """Calm residual luma grain ahead of a steep lift without smearing strong edges."""
+    ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
+    lum = np.ascontiguousarray(ycc[..., 0])
+    low = cv2.blur(lum, (5, 5))
+    blend = strength * np.clip((0.25 - low) / 0.14, 0, 1)
+    # Luma differences above the residual grain scale get little mixing.
+    smooth = cv2.bilateralFilter(lum, 7, (3 + 4 * strength) / 255, 2.0)
+    ycc[..., 0] = lum + (smooth - lum) * blend
+    return shadow_rgb(np, cv2, ycc)
+
+
 def zone_gain(np, cv2, small, z):
     """The lift for each area of a small (about 180 px tall) brightness picture, 0..1:
     areas darker than z["target"] as a whole get a lift that grows the darker they are,
@@ -107,6 +148,14 @@ def zone_gain(np, cv2, small, z):
     r = max(2, int(round(min(small.shape) / z.get("size", 5))))
     base = guided(cv2, small, small, r, 0.004)
     gain = np.clip(np.power(target / np.maximum(base, 0.02), amount), 1.0, gmax)
+    if z.get("local"):
+        # A small patch of black clothing should not qualify. Look for a
+        # neighbourhood mostly filled with dim, recoverable midtones. Smooth
+        # transitions avoid switching the lift on/off as objects move past.
+        dim = np.clip((small - .025) / .07, 0, 1) * np.clip((.34 - small) / .13, 0, 1)
+        density = cv2.blur(dim, (2 * r + 1, 2 * r + 1))
+        t = np.clip((density - .42) / .34, 0, 1)
+        gain = 1 + (gain - 1) * t * t * (3 - 2 * t)
     return (1.0 + (gain - 1.0) * z.get("weight", 1.0)).astype(np.float32)
 
 
@@ -148,6 +197,14 @@ def lift_dark_zones(np, cv2, rgb, z):
     gain = cv2.resize(gain, (w, h), interpolation=cv2.INTER_LINEAR)
     if float(gain.max()) <= 1.01:
         return rgb, 1.0
+    if z.get("local"):
+        # Protect deep blacks and bright edges even after gain-map resizing.
+        # Scale chroma less than luminance and never clip a colour channel.
+        mask = np.clip((lum - .02) / .05, 0, 1) * np.clip((.42 - lum) / .16, 0, 1)
+        gain = 1 + (gain - 1) * mask
+        raised = (lum * gain)[..., None] + (rgb - lum[..., None]) * np.sqrt(gain[..., None])
+        raised /= np.maximum(1.0, raised.max(axis=2, keepdims=True))
+        return np.where((gain > 1)[..., None], raised, rgb), float(np.percentile(gain, 99))
     y = lum * gain
     # Never push anything into pure white: a soft shoulder near the top
     knee = 0.85
@@ -187,7 +244,7 @@ def run_tiled(torch, net, x, tile, pad):
     return out / weight.clamp(min=1)
 
 
-def main():
+def main(argv=None, models=None, on_clean=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("indir")
     ap.add_argument("outdir")
@@ -200,7 +257,9 @@ def main():
     ap.add_argument("--tile", type=int, default=768)
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if models is None:
+        models = {}
 
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
     try:
@@ -212,7 +271,7 @@ def main():
 
     tone = json.loads(args.tone) if args.tone else None
     zones = json.loads(args.zones) if args.zones else None
-    frames = sorted(glob.glob(os.path.join(args.indir, "*.png")))
+    frames = sorted(glob.glob(os.path.join(glob.escape(args.indir), "*.png")))
     if not frames:
         fail(f"No frames found in {args.indir}")
     tones = None
@@ -226,7 +285,6 @@ def main():
     net = None
     device = torch.device("cpu")
     if args.weights:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         try:
             from restore_arch import SCUNet
         except ImportError as e:
@@ -234,58 +292,58 @@ def main():
         if not os.path.isfile(args.weights):
             fail(f"Missing model file {args.weights}. Run install.sh again.")
         device = pick_device(torch, args.device)
-        net = SCUNet(in_nc=3, config=[4, 4, 4, 4, 4, 4, 4], dim=64)
-        net.load_state_dict(torch.load(args.weights, map_location="cpu", weights_only=True), strict=True)
-        net = net.eval().to(device)
-        # Half precision on the graphics chip: about twice as fast. Measured on the Mac:
-        # results differ by under half of one brightness step (of 255) from full precision,
-        # so nothing visible changes. Any frame that comes out broken is redone in full.
-        half = device.type == "mps" and not args.full_precision
-        net_half = None
-        if half:
-            import copy
-            net_half = copy.deepcopy(net).half()
+        key = ("cleanup", args.weights, device, args.full_precision)
+        if key not in models:
+            net = SCUNet(in_nc=3, config=[4, 4, 4, 4, 4, 4, 4], dim=64)
+            half = device.type == "mps" and not args.full_precision
+            try:
+                state = torch.load(args.weights, map_location="cpu", weights_only=True, mmap=half)
+            except (OSError, RuntimeError, ValueError):
+                if not half:
+                    raise
+                # Legacy checkpoints or volumes may not support memory mapping.
+                state = torch.load(args.weights, map_location="cpu", weights_only=True)
+            net.load_state_dict(state, strict=True, assign=half)
+            del state
+            net.eval()
+            if not half:
+                net.to(device)
+            # Half precision on the graphics chip: about twice as fast. Measured on the Mac:
+            # results differ by under half of one brightness step (of 255) from full precision,
+            # so nothing visible changes. Any frame that comes out broken is redone in full.
+            net_half = None
+            if half:
+                import copy
+                # Keep the full weights file-backed until a frame needs a retry.
+                net_half = copy.deepcopy(net).to(device).half()
+            models[key] = net, net_half
+        net, net_half = models[key]
         if device.type == "cpu":
             torch.set_num_threads(max(1, os.cpu_count() or 1))
             print("      clean-up: using the processor (slower)", flush=True)
     s = min(max(args.strength, 0.0), 1.0)
 
-    start = time.time()
-    done = 0
-    for i, path in enumerate(frames, 1):
-        dst = os.path.join(args.outdir, os.path.basename(path))
-        if os.path.exists(dst):
-            continue
-        img = cv2.imread(path, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_COLOR)
-        if img is None:
-            fail(f"Could not read frame {path}")
-        # 10-bit video arrives as 16-bit frames, so the night lift spreads real shadow
-        # steps instead of stretching 8-bit ones into visible bands
-        rgb = img[:, :, ::-1].astype(np.float32) / (65535.0 if img.dtype == np.uint16 else 255.0)
-        # Clean first, then brighten: cleaning a dark picture and then lifting it keeps
-        # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
-        if net is not None:
-            x = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).unsqueeze(0).to(device)
-            y = None
-            with torch.no_grad():
-                if net_half is not None:
-                    y = run_tiled(torch, net_half, x.half(), args.tile, 32).float()
-                    if not torch.isfinite(y).all():
-                        y = None
-                if y is None:
-                    y = run_tiled(torch, net, x, args.tile, 32)
-                y = y.clamp_(0, 1)
-            y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
-            rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y
-        t = tones[i - 1] if tones is not None else tone
+    def finish(dst, rgb, t, shadow_cleanup):
+        if shadow_cleanup:
+            rgb = calm_shadow_grain(np, cv2, rgb, shadow_cleanup)
         if t:
             rgb = apply_tone(np, rgb, t)
             cb = t.get("chroma_blur", 0)
             if cb > 0:
                 # Lifted night footage has blotchy colour noise; soften colour only, not detail
                 ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
-                ycc[..., 1:] = cv2.GaussianBlur(ycc[..., 1:], (0, 0), cb)
-                rgb = np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
+                if shadow_cleanup:
+                    guide = np.ascontiguousarray(ycc[..., 0])
+                    weight = shadow_cleanup * np.clip((0.7 - guide) / 0.34, 0, 1)
+                    for c in (1, 2):
+                        chan = ycc[..., c]
+                        light = cv2.GaussianBlur(chan, (0, 0), cb)
+                        broad = guided(cv2, guide, chan, 7, (16 / 255) ** 2)
+                        ycc[..., c] = light + (broad - light) * weight
+                    rgb = shadow_rgb(np, cv2, ycc)
+                else:
+                    ycc[..., 1:] = cv2.GaussianBlur(ycc[..., 1:], (0, 0), cb)
+                    rgb = np.clip(cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB), 0, 1)
         if zones:
             rgb, _ = lift_dark_zones(np, cv2, rgb, zones)
         out = (np.clip(rgb, 0, 1) * 255.0 + 0.5).astype(np.uint8)[:, :, ::-1]
@@ -295,11 +353,70 @@ def main():
         with open(dst + ".part", "wb") as f:
             f.write(buf.tobytes())
         os.replace(dst + ".part", dst)
-        done += 1
-        if net is not None and (i % 5 == 0 or i == len(frames)):
-            took = max(time.time() - start, 1e-6)
-            speed = f"{done / took:.1f} frames/s" if done / took >= 0.5 else f"{took / done:.1f} s per frame"
-            print(f"\r      clean-up: frame {i}/{len(frames)} ({speed})   ", end="", flush=True)
+        if on_clean is not None:
+            on_clean(dst, out)
+
+    # Overlap per-frame CPU work with MPS. One reader and one writer bound
+    # the number of extra pictures. Drain them before a fallback can retry.
+    def load(path):
+        img = cv2.imread(path, cv2.IMREAD_ANYDEPTH | cv2.IMREAD_COLOR)
+        if img is None:
+            fail(f"Could not read frame {path}")
+        return img
+
+    overlap = device.type == "mps" and 1 < len(frames) and args.tile <= 768
+    with ThreadPoolExecutor(max_workers=2) if overlap else nullcontext() as pool:
+        pending = None
+        reader = None
+        start = time.time()
+        done = 0
+        for i, path in enumerate(frames, 1):
+            dst = os.path.join(args.outdir, os.path.basename(path))
+            current, reader = reader, None
+            if os.path.exists(dst):
+                continue
+            img = current.result() if current is not None else load(path)
+            if pool and i < len(frames) and img.size <= 3 * 1280 * 720:
+                reader = pool.submit(load, frames[i])
+            # 10-bit video arrives as 16-bit frames, so the night lift spreads real shadow
+            # steps instead of stretching 8-bit ones into visible bands
+            rgb = img[:, :, ::-1].astype(np.float32) / (65535.0 if img.dtype == np.uint16 else 255.0)
+            t = tones[i - 1] if tones is not None else tone
+            shadow_cleanup = t.get("shadow_grain", 0.0) if t else 0.0
+            if shadow_cleanup:
+                rgb = clean_shadow_chroma(np, cv2, rgb, shadow_cleanup)
+            # Clean first, then brighten: cleaning a dark picture and then lifting it keeps
+            # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
+            if net is not None:
+                x = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).unsqueeze(0).to(device)
+                y = None
+                with torch.no_grad():
+                    if net_half is not None:
+                        y = run_tiled(torch, net_half, x.half(), args.tile, 32).float()
+                        if not torch.isfinite(y).all():
+                            y = None
+                    if y is None:
+                        if net_half is not None:
+                            net.to(device)
+                        y = run_tiled(torch, net, x, args.tile, 32)
+                    y = y.clamp_(0, 1)
+                y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
+                rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y
+            if pending is not None:
+                pending.result()
+                pending = None
+            # on_clean uses Metal, so it has to stay on this thread
+            if pool and on_clean is None and img.size <= 3 * 1280 * 720:
+                pending = pool.submit(finish, dst, rgb, t, shadow_cleanup)
+            else:
+                finish(dst, rgb, t, shadow_cleanup)
+            done += 1
+            if net is not None and (i % 5 == 0 or i == len(frames)):
+                took = max(time.time() - start, 1e-6)
+                speed = f"{done / took:.1f} frames/s" if done / took >= 0.5 else f"{took / done:.1f} s per frame"
+                print(f"\r      clean-up: frame {i}/{len(frames)} ({speed})   ", end="", flush=True)
+        if pending is not None:
+            pending.result()
     if net is not None:
         print(f"\r      clean-up: {len(frames)} frames ({device.type})                 ", flush=True)
 

@@ -1,0 +1,343 @@
+--- enhance.py
++++ enhance.py
+@@ -25,7 +25,7 @@
+ from fractions import Fraction
+ from pathlib import Path
+ 
+-VERSION = "2.5.5-split-separate-edge-lab"
++VERSION = "2.5.5-split-overlap-edge-lab"
+ HERE = Path(__file__).resolve().parent
+ TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
+ ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
+@@ -1372,7 +1372,7 @@
+     import restore
+     import upscale_esr
+     models = {}
+-    boundary = {}
++    # The split pipeline manages its own two-output overlap cache.
+     for line in sys.stdin:
+         stage, argv = json.loads(line)
+         helper = {"cleanup": restore, "upscale": upscale_esr}[stage]
+@@ -2682,149 +2682,182 @@
+             pass
+     if pixels > limit or plan["ai_model"] == "realbasicvsr":
+         images = None
+-    for ci, ch in enumerate(chunks):
+-        source_unchanged(src, st)
+-        cfile = work / f"chunk_{ci:05d}.mp4"
+-        hashes = state.setdefault("hashes", {})
+-        tracking = work / f"faces_state_{ci:05d}.npz"
+-        if ci in state["done"]:
+-            # Legacy jobs have no tracking checksum. Their saved tracks
+-            # still need to exist to carry motion across a resume boundary.
+-            expected = state.get("tracking_hashes", {}).get(str(ci))
+-            tracks_ok = not plan["faces"] or (tracking.is_file() and
+-                         (expected is None or expected == digest(tracking)))
+-            if tracks_ok and cfile.is_file() and hashes.get(str(ci)) == digest(cfile):
+-                say(f"    Reused verified part {ci + 1}/{len(chunks)} ({100 * ch['end'] / n_frames:.0f}% of frames)")
+-                continue
+-            say(f"    Rebuilding missing or damaged part {ci + 1}")
+-            remaining += ch["end"] - ch["start"]
+-            state["done"].remove(ci)
+-            save_state()
+-        tc = time.monotonic()
+-        say(f"    part {ci + 1}/{len(chunks)}")
+-        tmp.mkdir()
+-        n = ch["end"] - ch["start"]
+-        if args.evidence:
+-            m = n
+-            tk = time.monotonic()
+-            encode_evidence(prep, ch["start"], n, base, (W, H), a["matrix"], args.crf, cfile, hevc10)
+-        else:
+-            count = n + (1 if (motion and ch["overlap"]) else 0)
+-            head = tail = 0
+-            if plan["ai_model"] == "realbasicvsr":       # give the video upscaler history across part edges
+-                head = min(VSR_CONTEXT, ch["start"])
+-                tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
+-            need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
+-            extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
+-                    deep=need_restore and a.get("bits", 8) > 8)   # only restore.py reads 16-bit frames
+-            cur = tmp / "in"
+-            # Frames the camera only repeated: left out of the AI work (they'd cost time and
+-            # come out the same), and rebuilt at the end
+-            pos = None
+-            if repeats and plan["ai_model"] != "realbasicvsr":
+-                pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
+-                if len(pos) == count:
+-                    pos = None
+-                else:
+-                    compact_frames(cur, pos)
+-            real_n = n if pos is None else sum(1 for q in pos if q < n)
+-            if need_restore:
+-                tones = None
+-                if plan.get("tone_phases"):
+-                    slots = ([ch["start"] + q for q in pos] if pos is not None
+-                             else [ch["start"] - head + i for i in range(count + head + tail)])
+-                    tones = phase_tones(plan, slots, base, window["start"])
+-                tk = time.monotonic()
+-                restore(cur, tmp / "clean", plan, tones, images)
+-                timer.add("clean", tk)
+-                shutil.rmtree(cur, ignore_errors=True)
+-                cur = tmp / "clean"
+-            tk = time.monotonic()
+-            fitted = False
+-            if plan["ai_model"] == "realbasicvsr":
+-                upscale_video(cur, tmp / "up", head, tail)
+-                trim_frames(cur, head, tail)
+-                if FALLBACK["vsr"] and not state.get("vsr_fallback"):
+-                    state["vsr_fallback"] = True
+-            elif plan["ai_model"]:
+-                # Fit the network output on the CPU while the GPU starts the
+-                # next frame. Other backends still use the file-based path.
+-                fit = (W, H, args.ai_mix, args.ai_free) if images and W * H <= 1920 * 1080 else None
+-                fitted = upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"], images=images, fit=fit)
+-            if plan["ai_model"]:
+-                timer.add("upscale", tk)
+-            anchor = None
+-            if plan["ai_model"]:
+-                shutil.rmtree(tmp / "up_src", ignore_errors=True)
++    # Lab only. At most one previous part is encoding. A checkpoint is
++    # committed by the main thread after checking both the file and the count.
++    if args.evidence or not plan["ai_model"] or images is None:
++        raise Stop("Unsupported test pipeline")
++    disk_check(out.parent, 2 * frames + export)
++    scratch = work / "encoding"
++    if scratch.is_dir() and not scratch.is_symlink():
++        shutil.rmtree(scratch)
++    pending_encode = None
++
++    def write_part(inputs, count, vf, target):
++        encode(inputs, count, out_fps, vf, args.crf, target)
++        if frame_count(target) != count:
++            raise Stop("Encoded part has the wrong frame count")
++        return digest(target)
++
++    def commit_part():
++        nonlocal pending_encode
++        if pending_encode is None:
++            return
++        future, index, count, tracks = pending_encode
++        since = time.monotonic()
++        checksum = future.result()
++        timer.add("encode", since)
++        if plan["faces"]:
++            state.setdefault("tracking_hashes", {})[str(index)] = digest(tracks)
++        state.setdefault("frames_out", {})[str(index)] = count
++        state.setdefault("hashes", {})[str(index)] = checksum
++        state["done"].append(index)
++        save_state()
++        shutil.rmtree(scratch)
++        say(f"      Verified encoded part {index + 1}")
++        pending_encode = None
++
++    def process_parts(encoder):
++        nonlocal processed, remaining, processing_time, pending_encode
++        for ci, ch in enumerate(chunks):
++            source_unchanged(src, st)
++            cfile = work / f"chunk_{ci:05d}.mp4"
++            hashes = state.setdefault("hashes", {})
++            tracking = work / f"faces_state_{ci:05d}.npz"
++            if ci in state["done"]:
++                commit_part()
++                # Legacy jobs have no tracking checksum. Their saved tracks
++                # still need to exist to carry motion across a resume boundary.
++                expected = state.get("tracking_hashes", {}).get(str(ci))
++                tracks_ok = not plan["faces"] or (tracking.is_file() and
++                             (expected is None or expected == digest(tracking)))
++                if tracks_ok and cfile.is_file() and hashes.get(str(ci)) == digest(cfile):
++                    say(f"    Reused verified part {ci + 1}/{len(chunks)} ({100 * ch['end'] / n_frames:.0f}% of frames)")
++                    continue
++                say(f"    Rebuilding missing or damaged part {ci + 1}")
++                remaining += ch["end"] - ch["start"]
++                state["done"].remove(ci)
++                save_state()
++            tc = time.monotonic()
++            say(f"    part {ci + 1}/{len(chunks)}")
++            tmp.mkdir()
++            n = ch["end"] - ch["start"]
++            if args.evidence:
++                m = n
+                 tk = time.monotonic()
+-                if fitted:
+-                    (tmp / "up").rename(tmp / "sized")
+-                else:
+-                    keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args)
+-                    shutil.rmtree(tmp / "up", ignore_errors=True)
+-                timer.add("upscale", tk)
+-                if plan["faces"]:
+-                    # Stream the reference resize only when a face qualifies.
+-                    anchor = cur
+-                else:
+-                    shutil.rmtree(cur, ignore_errors=True)
+-                cur = tmp / "sized"
+-            elif (W, H) != tuple(plan["src_size"]):
+-                resize(cur, tmp / "sized", W, H)
+-                shutil.rmtree(cur, ignore_errors=True)
+-                cur = tmp / "sized"
+-            if plan["faces"]:
++                encode_evidence(prep, ch["start"], n, base, (W, H), a["matrix"], args.crf, cfile, hevc10)
++            else:
++                count = n + (1 if (motion and ch["overlap"]) else 0)
++                head = tail = 0
++                if plan["ai_model"] == "realbasicvsr":       # give the video upscaler history across part edges
++                    head = min(VSR_CONTEXT, ch["start"])
++                    tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
++                need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
++                extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
++                        deep=need_restore and a.get("bits", 8) > 8)   # only restore.py reads 16-bit frames
++                cur = tmp / "in"
++                # Frames the camera only repeated: left out of the AI work (they'd cost time and
++                # come out the same), and rebuilt at the end
++                pos = None
++                if repeats and plan["ai_model"] != "realbasicvsr":
++                    pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
++                    if len(pos) == count:
++                        pos = None
++                    else:
++                        compact_frames(cur, pos)
++                real_n = n if pos is None else sum(1 for q in pos if q < n)
++                if need_restore:
++                    tones = None
++                    if plan.get("tone_phases"):
++                        slots = ([ch["start"] + q for q in pos] if pos is not None
++                                 else [ch["start"] - head + i for i in range(count + head + tail)])
++                        tones = phase_tones(plan, slots, base, window["start"])
++                    tk = time.monotonic()
++                    restore(cur, tmp / "clean", plan, tones, images)
++                    timer.add("clean", tk)
++                    shutil.rmtree(cur, ignore_errors=True)
++                    cur = tmp / "clean"
+                 tk = time.monotonic()
+-                face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
+-                fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
+-                           src_short=min(plan["src_size"]), worker=worker if len(chunks) > 1 else None,
+-                           anchor_size=(W, H) if anchor else None, timeline={"slots": pos, "end": n, "cuts": face_cuts,
+-                           "eye_spacing": plan.get("eye_spacing", False)})
+-                if anchor is not None:
+-                    shutil.rmtree(anchor, ignore_errors=True)
+-                state.setdefault("face_stats_by_part", {})[str(ci)] = fs
+-                timer.add("faces", tk)
+-            if plan["ai_model"] == "realbasicvsr" and repeats and motion:
+-                pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
+-                if len(pos) == count:
+-                    pos = None
+-                else:
+-                    compact_frames(cur, pos)
+-            filters = plan["post_filters"]
+-            if motion and (ratio != 1 or pos is not None):
+-                tk = time.monotonic()
+-                defer = can_defer_motion_crop(ch, pos, W, H)
+-                m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos, defer_crop=defer)
+-                if defer:
+-                    filters = f"crop={W}:{H}:0:0,format=rgb24," + filters
+-                timer.add("motion", tk)
+-                shutil.rmtree(cur, ignore_errors=True)
+-                cur = tmp / "interp"
+-            else:
+-                m = n
+-                if pos is not None:
+-                    full = expand_frames(cur, pos, n)
++                fitted = False
++                if plan["ai_model"] == "realbasicvsr":
++                    upscale_video(cur, tmp / "up", head, tail)
++                    trim_frames(cur, head, tail)
++                    if FALLBACK["vsr"] and not state.get("vsr_fallback"):
++                        state["vsr_fallback"] = True
++                elif plan["ai_model"]:
++                    # Fit the network output on the CPU while the GPU starts the
++                    # next frame. Other backends still use the file-based path.
++                    fit = (W, H, args.ai_mix, args.ai_free) if images and W * H <= 1920 * 1080 else None
++                    fitted = upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"], images=images, fit=fit)
++                if plan["ai_model"]:
++                    timer.add("upscale", tk)
++                anchor = None
++                if plan["ai_model"]:
++                    shutil.rmtree(tmp / "up_src", ignore_errors=True)
++                    tk = time.monotonic()
++                    if fitted:
++                        (tmp / "up").rename(tmp / "sized")
++                    else:
++                        keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args)
++                        shutil.rmtree(tmp / "up", ignore_errors=True)
++                    timer.add("upscale", tk)
++                    if plan["faces"]:
++                        # Stream the reference resize only when a face qualifies.
++                        anchor = cur
++                    else:
++                        shutil.rmtree(cur, ignore_errors=True)
++                    cur = tmp / "sized"
++                elif (W, H) != tuple(plan["src_size"]):
++                    resize(cur, tmp / "sized", W, H)
+                     shutil.rmtree(cur, ignore_errors=True)
+-                    cur = full
+-            tk = time.monotonic()
+-            inputs = ["-framerate", str(out_fps), "-start_number", "1", "-i", cur / "%08d.png"]
+-            encode(inputs, m, out_fps, filters, args.crf, cfile)
+-        timer.add("encode", tk)
+-        shutil.rmtree(tmp)
+-        state.setdefault("frames_out", {})[str(ci)] = m
+-        if frame_count(cfile) != m:
+-            raise Stop(f"Part {ci + 1} has the wrong frame count.")
+-        if plan["faces"]:
+-            state.setdefault("tracking_hashes", {})[str(ci)] = digest(tracking)
+-        hashes[str(ci)] = digest(cfile)
+-        state["done"].append(ci)
+-        save_state()
+-        took = time.monotonic() - tc
+-        processed += n
+-        remaining -= n
+-        processing_time += took
+-        left = processing_time * remaining / processed
+-        say(f"      {ch['end']}/{n_frames} frames ({100 * ch['end'] / n_frames:.0f}%) in step 2 · part took {fmt_time(took)}" + (f" · about {fmt_time(left)} left in this step" if left > 1 else ""))
++                    cur = tmp / "sized"
++                commit_part()
++                if plan["faces"]:
++                    tk = time.monotonic()
++                    face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
++                    fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
++                               src_short=min(plan["src_size"]), worker=worker if len(chunks) > 1 else None,
++                               anchor_size=(W, H) if anchor else None, timeline={"slots": pos, "end": n, "cuts": face_cuts,
++                               "eye_spacing": plan.get("eye_spacing", False)})
++                    if anchor is not None:
++                        shutil.rmtree(anchor, ignore_errors=True)
++                    state.setdefault("face_stats_by_part", {})[str(ci)] = fs
++                    timer.add("faces", tk)
++                if plan["ai_model"] == "realbasicvsr" and repeats and motion:
++                    pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
++                    if len(pos) == count:
++                        pos = None
++                    else:
++                        compact_frames(cur, pos)
++                filters = plan["post_filters"]
++                if motion and (ratio != 1 or pos is not None):
++                    tk = time.monotonic()
++                    defer = can_defer_motion_crop(ch, pos, W, H)
++                    m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos, defer_crop=defer)
++                    if defer:
++                        filters = f"crop={W}:{H}:0:0,format=rgb24," + filters
++                    timer.add("motion", tk)
++                    shutil.rmtree(cur, ignore_errors=True)
++                    cur = tmp / "interp"
++                else:
++                    m = n
++                    if pos is not None:
++                        full = expand_frames(cur, pos, n)
++                        shutil.rmtree(cur, ignore_errors=True)
++                        cur = full
++                cur.rename(scratch)
++                inputs = ["-framerate", str(out_fps), "-start_number", "1", "-i", scratch / "%08d.png"]
++                pending_encode = (encoder.submit(write_part, inputs, m, filters, cfile), ci, m, tracking)
++            shutil.rmtree(tmp)
++            took = time.monotonic() - tc
++            processed += n
++            remaining -= n
++            processing_time += took
++            left = processing_time * remaining / processed
++            say(f"      {ch['end']}/{n_frames} frames ({100 * ch['end'] / n_frames:.0f}%) in step 2 · part took {fmt_time(took)}" + (f" · about {fmt_time(left)} left in this step" if left > 1 else ""))
++        commit_part()
++
++    with ThreadPoolExecutor(max_workers=1) as encoder:
++        process_parts(encoder)
+     if images is not None:
+         images.close()
+     worker.close()
