@@ -28,7 +28,7 @@ Run `bash check-player.sh /absolute/path/movie1.mp4 /absolute/path/movie2.mp4` w
 - **Start at playhead** fills in the preview start time from playback, including when comparing an earlier result. Original and Result now switch to the corresponding position and preserve mute and playback state. The player can only seek accurately within the media's available timestamps.
 - The app shows the current part and the estimated time left in frame processing once a part completes. Finishing audio, assembly and verification takes extra time.
 - **Unfinished** lets you restore a stopped job's settings after reopening the app. Select the job, choose Restore Settings and check the displayed paths before clicking Resume. The engine checks whether the source and settings match, verifies saved parts and restarts the unfinished part. If the source changed, a fresh job may be necessary. The app never starts an export just because it reopened.
-- Paths and settings for unfinished jobs are saved locally in ~/Library/Application Support/Video Enhance/Unfinished.json. Successful exports remove the matching entry. Forget Settings removes the entry only. It does not erase media or the engine's work folder. Choose New Name for a separate job.
+- Paths and settings for unfinished jobs are saved locally in ~/Library/Application Support/Video Enhance/Unfinished.json. Successful exports remove the matching entry. Forget Export removes the entry and moves that export's saved parts from their hidden folder to the Trash. Your videos are not touched. Choose New Name for a separate job.
 - For smoke tests, set ENHANCE_TEST_HISTORY to an isolated file before using --test-stop and --test-resume in separate processes. Test launches never use normal history. --test-estimate uses the same argument format and leaves results untouched.
 
 ## Advanced settings in version 1.3
@@ -124,3 +124,15 @@ Run `bash check-tips.sh` to list every hover tip the window shows.
 ## Version 1.7.1
 
 If the list of unfinished exports can't be read, the app keeps the old file beside the new one (`Unfinished.damaged-….json`) instead of replacing it. Nothing else in the window changed. The engine fixes installed with it are in HANDOVER.md.
+
+## Version 1.8.0
+
+**Combine frames** averages each frame with its neighbours, wherever they show the same thing, before noise removal. Noisy video keeps more of the detail that was really recorded and flickers less. It is off by default, needs noise removal on, works up to 2560×1440 and leaves clean video alone. Estimate suggests it when a sample is noisy.
+
+**Faster** now also helps 4K video with noise removal on. It has no effect on 1080p or 1440p sources.
+
+**Forget Export**, in the Unfinished menu, replaces Forget Settings. It moves the saved parts to the Trash, where they stay until you empty it. Before, they stayed in a hidden folder beside the output. If the source video is missing or was changed, the app can't tell which folder belongs to it and says that no saved parts were found.
+
+The review notes now say when something from the source is not in the export: extra sound tracks, subtitles, or sound that goes on after the picture ends.
+
+The smallest window is 730 points high.

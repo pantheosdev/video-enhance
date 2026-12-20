@@ -89,6 +89,35 @@ let copies = try FileManager.default.contentsOfDirectory(at:folder,includingProp
 let keptList = try Data(contentsOf:copies[0])
 precondition(copies.count == 1 && keptList == oldList && Studio(historyURL:history).unfinished.count == 1)
 print("PASS Unreadable unfinished list is kept beside the new one")
+// Forgetting an export moves exactly its hidden folder to the Trash
+func hidden() -> Set<String> {
+    Set(try! FileManager.default.contentsOfDirectory(atPath:folder.path).filter { $0.hasPrefix(".enhance-") })
+}
+let idle = Studio(historyURL:folder.appendingPathComponent("forget.json"))
+idle.source = source
+idle.preview = false
+idle.advanced.sharpening = 41
+func interrupt(_ name:String) -> PendingExport {
+    idle.output = folder.appendingPathComponent(name)
+    idle.run()
+    let began = Date().addingTimeInterval(20)
+    while hidden().count < idle.unfinished.count && idle.running && Date() < began { RunLoop.current.run(until:Date().addingTimeInterval(0.05)) }
+    idle.stop()
+    while idle.running { RunLoop.current.run(until:Date().addingTimeInterval(0.05)) }
+    return PendingExport(idle)!
+}
+let keep = interrupt("keep.mp4"), kept = hidden()
+let drop = interrupt("drop.mp4"), both = hidden()
+precondition(kept.count == 1 && both.count == 2 && idle.unfinished == [drop,keep])
+idle.forget(drop)
+print(idle.status)
+precondition(hidden() == kept && idle.unfinished == [keep] && idle.status.contains("in the Trash"))
+let trash = try FileManager.default.url(for:.trashDirectory,in:.userDomainMask,appropriateFor:source,create:false)
+let moved = trash.appendingPathComponent(both.subtracting(kept).first!)
+if FileManager.default.fileExists(atPath:moved.path) { try FileManager.default.removeItem(at:moved) }
+idle.forget(drop)
+precondition(hidden() == kept && idle.status.contains("No saved parts"))
+print("PASS Forgetting one export leaves the other's parts alone")
 print("PASS Two sequential exports, output protection, history and damaged storage")
 SWIFT
 swiftc -swift-version 5 "$tmp/main.swift" Comparison.swift Presets.swift -o "$tmp/checks"

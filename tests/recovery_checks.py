@@ -219,6 +219,30 @@ class DamagedSourceTests(Base):
             with self.subTest(name=name):
                 self.assertNotIn("early", self.export(*PLAIN, self.root / name))
 
+    def test_left_out_tracks_are_reported(self):
+        src, subs = self.root / "clip.mkv", self.root / "s.srt"
+        subs.write_text("1\n00:00:00,500 --> 00:00:01,500\nHello\n")
+        ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=3", "-f", "lavfi", "-i", "sine=d=8", "-f", "lavfi", "-i", "sine=f=900:d=3",
+           "-i", subs, "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", src)
+        expected = ("has 2 sound tracks", "sound goes on for 5.0s after", "has subtitles")
+        for mode in (PLAIN, ["--evidence", "--res", "720"]):
+            self.export(*mode, "--overwrite", src)
+            report = (self.root / "clip_enhanced.summary.txt").read_text()
+            self.assertIn("3 item(s) to review", report)
+            for text in expected:
+                self.assertIn(text, report)
+        plan = self.export(*PLAIN, "--dry-run", src)
+        self.assertTrue(all(text in plan for text in expected))
+        short = self.export(*PLAIN, "--preview", "--start", "0", "--preview-seconds", "1", src)
+        self.assertNotIn("goes on for", short)
+        self.assertNotIn("sound", "".join(l for l in self.export(*PLAIN, "--no-audio", "--dry-run", src).splitlines() if "⚠" in l))
+
+    def test_ordinary_file_has_no_left_out_notice(self):
+        src = movie(self.root / "clip.mp4", 3, sound=True)
+        self.assertNotIn("⚠", self.export(*PLAIN, "--dry-run", src))
+        ff("-i", src, "-c", "copy", "-output_ts_offset", "1000", self.root / "late clock.ts")
+        self.assertNotIn("left out", self.export(*PLAIN, self.root / "late clock.ts"))
+
     def test_one_damaged_sound_packet(self):
         src = movie(self.root / "clip.mp4", 6, sound=True)
         packets = json.loads(subprocess.check_output(

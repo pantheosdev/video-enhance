@@ -130,3 +130,22 @@ Whole-tree review of the engine and app. Default, faces, Faster and evidence exp
 - The app keeps an unreadable unfinished list under another name.
 
 See tests/recovery_checks.py (needs macOS for the exFAT disk image) and the end of mac/check-queue.sh. All 124 staged tests ran: 123 passed, and the installer check is skipped outside the Git checkout. To go back, restore the files from saved-work/2026-12-18/pre-review and rebuild the app there with mac/build.sh. Old app bundles, including those in earlier backups, were moved to the Trash on 18 December at the user's request. Rebuild an older app from a backup's mac folder where it has one. Feature-length jobs and network drives are still untested.
+
+## 1.8.0 build 16, 20 December
+
+Default, faces, Faster (720p), evidence and 4K exports stayed byte-identical on short clips. The version label stays 2.5.5, so unfinished jobs still resume.
+
+Fixed:
+- The 180-second stuck timer also stopped the upscaler on the processor, where one frame can take that long. Slow Macs then got the 4x ncnn program, which can paint streaks. This was the failure in GitHub's Mac test on 15 December. The timer now applies to the graphics chip only.
+- Extra sound tracks, subtitles and sound past the end of the picture were dropped silently. `left_out` now announces them before the export and in the report.
+- Forgetting an unfinished export left its work folder on disk. `--work-folder` prints the folder for exact settings when nothing is using it, and the app moves it to the Trash.
+
+New, both off by default:
+- `--combine` (combine.py): aligned temporal averaging before SCUNet, written to `combined.mkv` in the work folder. `prep.mkv` stays the reference for the export checks. See experiments/combine.
+- `--faster` on 4K (`clean_half` in restore.py, from 6 million pixels): SCUNet at half size plus fine detail from the frame. At 1080p it lost too much detail, so it is not used there. See experiments/large. `half_clean` is stored in state.json so a resumed job keeps one look.
+
+Tests added: tests/large_clean.py, tests/combine_frames.py, more in tests/recovery_checks.py and mac/check-queue.sh. All 143 engine tests ran: one skipped (the installer check needs the Git checkout, where it passed). Every step of the GitHub workflow passed locally on the M6. It has not run on GitHub since.
+
+A 2-hour film (172,628 frames, plain resize, no AI) survived a Stop, a crash and a kill, reused its parts, and kept sound and picture within 5 ms of the source at 119 marks. Peak engine memory was 248 MB. Long jobs with the AI steps on, and network drives, are still untested.
+
+To go back, restore the files from saved-work/2026-12-20/pre-speed, remove combine.py, and copy its installed.app to ~/Applications.

@@ -93,7 +93,8 @@ Put options after `enhance-video` and before the video. For example: `enhance-vi
 | `--shadows strong` | Lifts dark areas more (a backlit room, a dark corner). `--shadows off` leaves them. |
 | `--ai-4x` | Always uses the 4× AI upscaler. Slower; on very noisy night video it can look a little smoother in plain areas. |
 | `--ai-free` | Lets the AI upscaler draw freely: crisper texture, but it can add streaks and change how faces look. Off by default. |
-| `--faster` | Also uses the Neural Engine, for 8-bit 1280×720 video made 1920×1080 with noise removal on. Tiny picture differences. Other videos, and any problem along the way, use the standard way. Off by default. Needs the files in `tools/faster`, which `install.sh` does not download. |
+| `--faster` | For 8-bit 1280×720 video made 1920×1080 with noise removal on, also uses the Neural Engine. For 4K with noise removal on, cleans a half-size picture and puts the fine detail back, about 4 times faster. Tiny picture differences; very thin, faint lines can soften. Other videos, and any problem along the way, use the standard way. Off by default. The 720p kind needs the files in `tools/faster`, which `install.sh` does not download. |
+| `--combine` | For noisy video: averages each frame with its neighbours, where they show the same thing, before noise removal. Recovers real detail and calms flicker. Up to 2560×1440. Adds a little time, and a second temporary copy on disk. Off by default. |
 | `--ai-mix 0.75` | Less "AI look": keeps some of the original texture. Default `1.0`. |
 | `--model video` | The video upscaler (RealBasicVSR): uses neighbouring frames. About 3× faster than the default on a Mac, but on dark, noisy clips it can paint dark blotches over faces and smear clothes. Only for clips where it looks right in a `--preview`. |
 | `--model fast` | Fastest, but smoother and a bit "painted" on real footage. `--model anime` is for cartoons. |

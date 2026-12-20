@@ -2,6 +2,7 @@
 
 Called by enhance.py with --faster. It handles one kind of job: 8-bit 1280x720 video, cleaned and made
 1920x1080 by Real-ESRGAN x2plus. Everything else, and any failure here, uses the standard path instead.
+Noise removal on 4K is separate: see half_clean in enhance.py and clean_half in restore.py.
 """
 import os
 import platform
@@ -30,7 +31,7 @@ def unsuitable(plan, args, shared_worker, digest):
     if sys.platform != "darwin" or platform.machine() != "arm64":
         return "it needs a Mac with Apple silicon"
     if tuple(plan["src_size"]) != (1280, 720) or tuple(plan["out_size"]) != (1920, 1080):
-        return "it only does 1280×720 video made 1920×1080"
+        return "it only helps 1280×720 video made 1920×1080, and noise removal on 4K"
     if plan["ai_model"] != "realesrgan-x2plus" or args.ai_mix != 1 or args.ai_free:
         return "it needs the standard upscaling settings"
     if plan["analysis"].get("bits", 8) > 8:

@@ -60,6 +60,8 @@ ZONES = {"auto": {"target": 0.42, "amount": 0.7, "max": 3.0},
 # dark things (clothes, hair, a sofa) or shade; between the two values the lift fades out.
 LIT_P90 = (0.45, 0.58)
 ESR_STALL_SECONDS = 180   # no new frame for this long: the graphics chip is stuck, use the ncnn program
+COMBINE_PIXELS = 2560 * 1440     # Combine frames: up to this size
+HALF_CLEAN_PIXELS = 6_000_000   # Faster: from about 4K up, noise removal works on a half-size picture
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
@@ -741,7 +743,8 @@ def setting_suggestions(plan, args):
         if level == "off":
             reason = "The sample shows little damage. Skipping AI cleanup saves time and protects texture."
         elif a["noise"] >= 3.5:
-            reason = "The sample is noisy. Check hair and fine edges for smoothing."
+            reason = ("The sample is noisy. Check hair and fine edges for smoothing." if plan.get("combine") else
+                      "The sample is noisy. Combine frames may recover detail. Check hair and fine edges.")
         elif block_score(a) >= 1.6:
             reason = "Compression blocks are visible in the measurements. Check sharp edges in a preview."
         elif a["l_mid"] < 0.30:
@@ -1248,6 +1251,8 @@ def build_plan(src, info, args, window):
     # Keep older checkpoints on their original detector geometry across parts.
     if plan["faces"]:
         plan["eye_spacing"] = True
+    if getattr(args, "combine", False) and combine_problem(plan) is None:
+        plan["combine"] = True
     return plan
 
 
@@ -1305,6 +1310,56 @@ def expand_frames(d, pos, total):
             j += 1
         link_or_copy(files[j], full / f"{slot + 1:08d}.png")
     return full
+
+
+def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats):
+    """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py)."""
+    import combine
+    np = np_mod()
+    w, h = size
+    cw, ch = (w + 1) // 2, (h + 1) // 2
+    sizes = [(h, w), (ch, cw), (ch, cw)]
+    length = 2 * sum(math.prod(s) for s in sizes)
+    # Only the bit depth changes, so name the same range on both sides
+    same = f"scale=in_range={matrix_range}:out_range={matrix_range},format=yuv420p10le"
+    read = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", same, "-f", "rawvideo", "-"]
+    write = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-r", str(fps),
+             "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "4", str(dest)]
+    log("\n$ " + " ".join(read) + " | combine | " + " ".join(write))
+    started = time.monotonic()
+    with open(LOG, "a") as lf, \
+            subprocess.Popen(read, stdout=subprocess.PIPE, stderr=lf, stdin=subprocess.DEVNULL) as source, \
+            subprocess.Popen(write, stdin=subprocess.PIPE, stdout=lf, stderr=lf) as target:
+
+        def frames():
+            while data := source.stdout.read(length):
+                if len(data) != length:
+                    raise Stop("Combining frames stopped early.")
+                values, at, planes = np.frombuffer(data, "<u2"), 0, []
+                for s in sizes:
+                    planes.append(values[at:at + math.prod(s)].reshape(s).astype(np.float32) / 4)
+                    at += math.prod(s)
+                yield planes
+        done = 0
+        try:
+            for planes in combine.stream(frames(), repeats):
+                for p in planes:
+                    target.stdin.write(np.clip(p * 4 + 0.5, 0, 1023).astype("<u2").tobytes())
+                done += 1
+                if done % 25 == 0 or done == n_frames:
+                    print(f"\r      combining: frame {done}/{n_frames}   ", end="", flush=True)
+            target.stdin.close()
+        except BaseException as exc:
+            source.kill()
+            target.kill()
+            if isinstance(exc, BrokenPipeError):
+                raise Stop("Could not save the combined frames. The disk may be full.") from exc
+            raise
+        finally:
+            print(flush=True)
+        if source.wait() or target.wait() or done != n_frames:
+            raise Stop(f"Combining frames stopped early ({done} of {n_frames} frames). Details are in {LOG}.")
+    log(f"combined {done} frames in {time.monotonic() - started:.1f} s")
 
 
 def scene_cuts(prep, fps, n_frames):
@@ -1503,8 +1558,9 @@ def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps", images=Non
                 got = count_files(outdir)
                 if got != seen:
                     last, seen = time.monotonic(), got
-                elif time.monotonic() - last > ESR_STALL_SECONDS:
-                    # The graphics chip stopped answering (seen once while testing on a Mac)
+                elif device != "cpu" and time.monotonic() - last > ESR_STALL_SECONDS:
+                    # The graphics chip stopped answering (seen once while testing on a Mac).
+                    # The processor is only slow: one frame can take minutes on an older Mac.
                     p.kill()
                     try:
                         p.wait(timeout=60)    # a process stuck inside the graphics driver can be slow to go
@@ -1602,16 +1658,19 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=No
     return None
 
 
-def restore(indir, outdir, plan, tones=None, images=None, up=None):
+def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
-    up: Faster mode puts the upscaled frames here at the same time. False if it couldn't."""
+    up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
+    half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     c = plan["cleanup"]
     args = [RESTORE_SCRIPT, indir, outdir]
     if c["strength"]:
         args += ["--weights", SCUNET_WEIGHTS, "--strength", f"{c['strength']:.2f}"]
+        if half:
+            args.append("--half-size")
     if tones is not None and len({json.dumps(t) for t in tones}) > 1:
         tl = outdir.parent / "tones.json"
         tl.write_text(json.dumps(tones))
@@ -2227,6 +2286,7 @@ def time_breakdown(times, total):
 # Seconds per million pixels on the M6. Small inputs have proportionally
 # more padding and setup work. Keep the older allowance for other models.
 EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
+EST_COMBINE = 0.2
 
 
 def estimate_seconds(plan, window, W, H, base, out_fps):
@@ -2238,6 +2298,8 @@ def estimate_seconds(plan, window, W, H, base, out_fps):
     t = 0.0
     if (plan.get("cleanup") or {}).get("strength"):
         t += EST_CLEANUP * mp_in * n_in
+    if plan.get("combine"):
+        t += EST_COMBINE * mp_in * n_in
     model = plan["ai_model"]
     if model:
         rate = {"realesrgan-x2plus": EST_X2, "realesrgan-x4plus": EST_X4}.get(model, 6.0)
@@ -2273,6 +2335,11 @@ def resume_frame_estimate(state):
     return None
 
 
+def combined_space(plan, base, duration):
+    """Bytes for the second lossless copy that Combine frames makes."""
+    return math.prod(plan["src_size"]) * 1.2 * float(base) * duration
+
+
 def estimate_space(plan, duration, base, out_fps, part_frames, evidence):
     """Approximate bytes for the lossless file, working frames and one export."""
     w, h = plan["src_size"]
@@ -2280,6 +2347,9 @@ def estimate_space(plan, duration, base, out_fps, part_frames, evidence):
     src, dst = w * h, W * H
     depth = 2 if plan["analysis"].get("bits", 8) > 8 else 1
     prep = src * 0.5 * depth * float(base) * duration
+    if plan.get("combine"):
+        prep += combined_space(plan, base, duration)
+        depth = 2
     frames = 0
     if not evidence:
         # Stages discard earlier PNGs. Estimate the largest simultaneous set.
@@ -2303,6 +2373,23 @@ def format_space(size):
     return f"{math.ceil(size / 1e6)} MB"
 
 
+def half_clean(plan, args):
+    """Faster mode for 4K and up: the AI clean-up works on a half-size picture."""
+    return bool(getattr(args, "faster", False) and (plan.get("cleanup") or {}).get("strength")
+                and math.prod(plan["src_size"]) >= HALF_CLEAN_PIXELS)
+
+
+def combine_problem(plan):
+    """Why Combine frames can't be used for this video, or None if it can."""
+    if not (plan.get("cleanup") or {}).get("strength"):
+        return "it needs noise removal on"
+    if math.prod(plan["src_size"]) > COMBINE_PIXELS:
+        return "it only does video up to 2560×1440"
+    if not (HERE / "combine.py").is_file():
+        return "its file is missing"
+    return None
+
+
 def faster_problem(plan, args, shared_worker):
     """Why Faster mode can't be used for this job, or None if it can."""
     try:
@@ -2315,7 +2402,10 @@ def faster_problem(plan, args, shared_worker):
 def show_estimates(plan, window, base, out_fps, args, parent):
     duration = window["dur"]
     seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
-    if getattr(args, "faster", False) and faster_problem(plan, args, True) is None:
+    if half_clean(plan, args):
+        # Measured: 1.9 s against 7.2 s for a 4K frame
+        seconds -= 0.7 * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+    elif getattr(args, "faster", False) and faster_problem(plan, args, True) is None:
         # Measured: about 60% of the upscaling time is hidden behind the clean-up
         seconds -= 0.6 * EST_X2 * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if plan["faces"]:
@@ -2408,15 +2498,43 @@ def publish(tmp, dest, overwrite):
             tmp.unlink()
 
 
+def stream_length(stream):
+    """How long the file says a track is, in seconds, or None."""
+    length = finite(stream.get("duration"))
+    if length is None:       # Matroska keeps it in a tag, as 00:01:02.500
+        m = re.fullmatch(r"(\d+):(\d+):([\d.]+)", str((stream.get("tags") or {}).get("DURATION", "")))
+        if m:
+            length = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    return length
+
+
+def left_out(info, plan, window, args, picture_end):
+    """Parts of the source that the finished video won't have, so nothing disappears unannounced."""
+    found = []
+    kinds = [s.get("codec_type") for s in info["streams"]]
+    sounds = kinds.count("audio")
+    if sounds and not args.no_audio:
+        if sounds > 1:
+            found.append(f"The source has {sounds} sound tracks. Only one is in this export.")
+        used = next((s for s in info["streams"] if s.get("index") == (plan["audio"] or {}).get("index")), None)
+        length = stream_length(used) if used else None
+        if length and picture_end is not None and not window["limited"]:
+            zero = finite((info.get("format") or {}).get("start_time")) or 0.0     # some recordings start at 1000 s
+            begins = finite(used.get("start_time"))
+            after = (0.0 if begins is None else begins - zero) + length - picture_end
+            if after > 1:
+                found.append(f"The sound goes on for {fmt_time(after)} after the picture ends. That part is left out.")
+    if "subtitle" in kinds:
+        found.append("The source has subtitles. They are not in this export.")
+    return found
+
+
 def missing_picture(vs, picture_start, window, n_frames, base):
     """Seconds of picture the file promises but doesn't contain, as in a half-finished copy or
     download. 0 when nothing is missing, or when the file doesn't say how long its picture is."""
-    length = finite(vs.get("duration"))
-    if length is None:       # Matroska keeps it in a tag, as 00:01:02.500
-        m = re.fullmatch(r"(\d+):(\d+):([\d.]+)", str((vs.get("tags") or {}).get("DURATION", "")))
-        if not m:
-            return 0.0
-        length = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    length = stream_length(vs)
+    if length is None:
+        return 0.0
     promised = min(window["dur"], picture_start + length - window["start"]) - window.get("v_lead", 0.0)
     missing = promised - n_frames / float(base)
     return missing if missing > max(1.0, 2 / float(base)) else 0.0
@@ -2439,6 +2557,32 @@ def source_unchanged(src, original):
                    "Restore the original file to resume, or use a new output name for a new source.")
 
 
+def work_place(src, out, args, st):
+    """The job's identity and its hidden folder beside the output."""
+    options = {k: v for k, v in vars(args).items()
+               if k not in ("sources", "videos", "out", "overwrite", "dry_run", "keep_temp", "work_folder")}
+    job = json.dumps([VERSION, str(src.resolve()), st.st_size, st.st_mtime_ns,
+                      str(out), options], sort_keys=True)
+    token = hashlib.sha256(job.encode()).hexdigest()
+    return token, out.parent / f".enhance-{token[:24]}.work"
+
+
+def unfinished_work(src, out, args):
+    """The folder an interrupted job left, or None if there is none, it isn't ours or it is in use."""
+    if not src.is_file():
+        return None
+    token, work = work_place(src, out, args, src.stat())
+    marker = work / ".owner"
+    if work.is_symlink() or not work.is_dir() or marker.is_symlink() or not marker.is_file():
+        return None
+    with marker.open("r+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        return work if lock.read() == token else None
+
+
 def enhance_one(src, out, args):
     global LOG
     LOG = None
@@ -2446,12 +2590,7 @@ def enhance_one(src, out, args):
     if st is None:
         raise Stop(f"Can't find the file: {src}")
     out.parent.mkdir(parents=True, exist_ok=True)
-    options = {k: v for k, v in vars(args).items()
-               if k not in ("sources", "videos", "out", "overwrite", "dry_run", "keep_temp")}
-    job = json.dumps([VERSION, str(src.resolve()), st.st_size, st.st_mtime_ns,
-                      str(out), options], sort_keys=True)
-    token = hashlib.sha256(job.encode()).hexdigest()
-    work = out.parent / f".enhance-{token[:24]}.work"
+    token, work = work_place(src, out, args, st)
     try:
         work.mkdir(mode=0o700)
         created = True
@@ -2617,6 +2756,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         key["opts"]["hevc10"] = True
     if getattr(args, "faster", False):
         key["opts"]["faster"] = True
+    if getattr(args, "combine", False):
+        key["opts"]["combine"] = True
     state_file = work / "state.json"
     time_before = 0.0
 
@@ -2672,9 +2813,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             step("The source is 8-bit. A 10-bit file cannot restore missing levels.")
     for n in plan["notes"]:
         step(n)
+    length = stream_length(vs0)
+    omitted = left_out(info, plan, window, args, None if length is None else picture_start + length)
+    for n in omitted:
+        step("⚠ " + n)
     cl = plan.get("cleanup") or {}
     bpp = a.get("bpp")
     squeeze = f", {bpp:.3f} bits per pixel" if bpp else ""
+    if plan.get("combine"):
+        step("each frame is combined with its neighbours first")
     if cl.get("strength"):
         step(f"AI clean-up of compression and noise: {cl['level']} (noise {a['noise']:.1f}{squeeze})")
     else:
@@ -2726,7 +2873,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say(f"  Frame processing if saved parts pass verification · about {fmt_time(left)} left in this step")
     if args.dry_run:
         hints = setting_suggestions(plan, args)
-        if getattr(args, "faster", False):
+        if getattr(args, "combine", False) and not plan.get("combine"):
+            hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
+        if getattr(args, "faster", False) and not half_clean(plan, args):
             reason = faster_problem(plan, args, True)
             if reason:
                 hints = [f"Faster has no effect here: {reason}."] + hints[:2]
@@ -2790,6 +2939,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     missing = missing_picture(vs0, picture_start, window, n_frames, base)
     if missing:
         say(f"      ⚠ The picture stops {fmt_time(missing)} early. The source may be incomplete or damaged.")
+    omitted = left_out(info, plan, window, args,
+                       None if missing else window["start"] + window.get("v_lead", 0.0) + n_frames / float(base))
 
     if "repeats" not in state:
         state["repeats"] = repeated_frames(src, window, plan, n_frames)
@@ -2806,6 +2957,21 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     # where the camera skipped frames (at the same frame rate)
     motion = bool(plan["interp"] or (plan.get("fill_gaps") and repeats and "1" in repeats))
     state["filled_gaps"] = bool(motion and repeats and "1" in repeats)
+    frames_from = prep
+    if plan.get("combine"):
+        frames_from = work / "combined.mkv"
+        if not (state.get("combined_sha256") and frames_from.is_file() and state["combined_sha256"] == digest(frames_from)):
+            say("      Combining each frame with its neighbours…")
+            frames_from.unlink(missing_ok=True)
+            disk_check(out.parent, combined_space(plan, base, window["dur"]),
+                       "Free up space, or leave out Combine frames.")
+            try:
+                combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats)
+            except BaseException:
+                frames_from.unlink(missing_ok=True)
+                raise
+            state["combined_sha256"] = digest(frames_from)
+            save_state()
     if "chunks" not in state:
         cuts = scene_cuts(prep, base, n_frames) if motion or plan["faces"] else []
         state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds, repeats)
@@ -2858,7 +3024,13 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             pass
     if pixels > limit or plan["ai_model"] == "realbasicvsr":
         images = None
-    quick = getattr(args, "faster", False) and not state.get("faster_failed")
+    # Keep one clean-up look across a resumed job, also one started before 4K was supported
+    if "half_clean" not in state:
+        state["half_clean"] = half_clean(plan, args) and not state["done"]
+    half = state["half_clean"]
+    if half:
+        say("      Faster mode: cleaning at half size, then putting fine detail back.")
+    quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
     if quick:
         reason = faster_problem(plan, args, images is not None)
         state["faster_used"] = quick = reason is None
@@ -2898,8 +3070,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 head = min(VSR_CONTEXT, ch["start"])
                 tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
             need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
-            extract(prep, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
-                    deep=need_restore and a.get("bits", 8) > 8)   # only restore.py reads 16-bit frames
+            extract(frames_from, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
+                    deep=need_restore and (a.get("bits", 8) > 8 or frames_from != prep))   # only restore.py reads 16-bit frames
             cur = tmp / "in"
             # Frames the camera only repeated: left out of the AI work (they'd cost time and
             # come out the same), and rebuilt at the end
@@ -2924,7 +3096,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     state["faster_failed"] = True
                     save_state()
                 if not quick:
-                    restore(cur, tmp / "clean", plan, tones, images)
+                    restore(cur, tmp / "clean", plan, tones, images, half=half)
                 timer.add("clean", tk)
                 encoder.collect(wait=False)
                 shutil.rmtree(cur, ignore_errors=True)
@@ -3107,7 +3279,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     say("  Checking the full export before saving…")
     try:
         verified = verify_export(tmp_out, prep, dict(plan, check_start=window["start"], output_colour=colour, hevc10=hevc10,
-                                                      missing=missing), expected)
+                                                      missing=missing, left_out=omitted), expected)
     except Stop as exc:
         raise Stop(f"{exc}\nThe destination was left untouched. Check the input and try a short preview.") from exc
     source_unchanged(src, st)
@@ -3169,6 +3341,7 @@ def verify_export(path, prep, plan, count):
     if plan.get("missing"):
         warnings.append(f"The source picture stops {fmt_time(plan['missing'])} early, so this export is shorter too. "
                         "The source may be incomplete or damaged. Keep it, and look for a complete copy.")
+    warnings += [f"{item} Keep the original." for item in plan.get("left_out", [])]
     if audio:
         samples = sum(int(x) for x in re.findall(r"n_samples:\s*(\d+)", details))
         if not samples:
@@ -3296,8 +3469,10 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
     if a["hdr"]:
         done.append("HDR converted to SDR (BT.709)")
     cl = plan.get("cleanup") or {}
+    if plan.get("combine"):
+        done.append("frames combined with their neighbours")
     if cl.get("strength"):
-        done.append(f"AI compression and noise clean-up ({cl['level']})")
+        done.append(f"AI compression and noise clean-up ({cl['level']}{', at half size' if state.get('half_clean') else ''})")
     if plan["ai_model"] == "realbasicvsr" and not FALLBACK["vsr"]:
         done.append("video AI upscale (RealBasicVSR)")
     elif plan["ai_model"]:
@@ -3428,8 +3603,13 @@ def parse_args(argv):
     p.add_argument("--hevc10", action="store_true", default=argparse.SUPPRESS,
                    help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")
     p.add_argument("--faster", action="store_true", default=argparse.SUPPRESS,
-                   help="also use the Neural Engine, for 1280x720 video made 1920x1080. Faster, with "
-                        "tiny picture differences. Other videos use the standard way")
+                   help="saves time with tiny picture differences, for 1280x720 video made 1920x1080 "
+                        "and for noise removal on 4K. Other videos use the standard way")
+    p.add_argument("--combine", action="store_true", default=argparse.SUPPRESS,
+                   help="before noise removal, average each frame with its neighbours where they show the same "
+                        "thing. Recovers real detail in noisy video. Takes a little longer")
+    p.add_argument("--work-folder", action="store_true", default=argparse.SUPPRESS,
+                   help="only print where an unfinished export with these settings keeps its parts")
     p.add_argument("--evidence", action="store_true",
                    help="a faithful copy with no AI at all: plain resizing, no clean-up, no face repair, "
                         "no new frames, no colour or brightness changes, no sharpening, no sound cleaning")
@@ -3496,6 +3676,8 @@ def parse_args(argv):
         p.error("Use --start with --preview and a nonnegative time in seconds")
     if getattr(args, "faster", False) and args.evidence:
         p.error("--faster uses AI and can't be combined with --evidence")
+    if getattr(args, "combine", False) and args.evidence:
+        p.error("--combine changes the picture and can't be used with --evidence")
     if getattr(args, "hevc10", False):
         if not args.evidence:
             p.error("--hevc10 requires --evidence to avoid the 8-bit AI stages")
@@ -3540,6 +3722,12 @@ def main(argv=None):
         say(f"❌ {e}")
         return 1
     args.sources = [src for src, _ in jobs]
+    if getattr(args, "work_folder", False):
+        for src, out in jobs:
+            work = unfinished_work(src, out, args)
+            if work:
+                say(str(work))
+        return 0
     for index, (src, out) in enumerate(jobs, 1):
         # A fallback belongs to the affected job. A big clip can exhaust
         # memory even when the next file will work fine on the GPU.

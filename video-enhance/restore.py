@@ -244,6 +244,34 @@ def run_tiled(torch, net, x, tile, pad):
     return out / weight.clamp(min=1)
 
 
+def clean_half(torch, net, x, tile, pad):
+    """Faster clean-up for 4K: the network sees the picture at half size, about four times less
+    work. Brightness detail too fine for that size comes from the frame itself, only where it
+    stands out above the noise and the cleaned picture has structure too, so grain stays out.
+    Compared with clean 4K originals it scored close to the full way. At 1080p it lost detail."""
+    F = torch.nn.functional
+    h, w = x.shape[2:]
+    x = F.pad(x.float(), (0, w % 2, 0, h % 2), mode="replicate")
+    size = x.shape[2:]
+
+    def enlarge(v):
+        return F.interpolate(v, size=size, mode="bicubic", align_corners=False)
+
+    def mean(v):
+        return F.avg_pool2d(F.pad(v, (3, 3, 3, 3), mode="reflect"), 7, 1)
+    small = F.avg_pool2d(x, 2)
+    clean = enlarge(run_tiled(torch, net, small.to(next(net.parameters()).dtype), tile, pad).float().clamp(0, 1))
+    luma = torch.tensor([0.2126, 0.7152, 0.0722], device=x.device).view(1, 3, 1, 1)
+    fine = ((x - enlarge(small)) * luma).sum(1, keepdim=True)
+    energy = mean(fine * fine)
+    calm = energy[:, :, ::4, ::4].flatten()
+    noise = 1.6 * calm.kthvalue(max(1, int(0.3 * calm.numel()))).values     # read in the calmest areas
+    y = (clean * luma).sum(1, keepdim=True)
+    structure = (mean(y * y) - mean(y) ** 2).clamp(min=0)
+    keep = (energy - noise).clamp(min=0) / (energy + 1e-8) * structure / (structure + 2 * noise + 1e-8)
+    return (clean + fine * keep)[:, :, :h, :w]
+
+
 def main(argv=None, models=None, on_clean=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("indir")
@@ -255,6 +283,8 @@ def main(argv=None, models=None, on_clean=None):
     ap.add_argument("--tone-list", help="JSON file: one curve (or null) per frame, in frame order")
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--tile", type=int, default=768)
+    ap.add_argument("--half-size", action="store_true",
+                    help="clean a half-size picture and put fine detail back (for 4K)")
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
     args = ap.parse_args(argv)
@@ -322,6 +352,7 @@ def main(argv=None, models=None, on_clean=None):
             torch.set_num_threads(max(1, os.cpu_count() or 1))
             print("      clean-up: using the processor (slower)", flush=True)
     s = min(max(args.strength, 0.0), 1.0)
+    clean = clean_half if args.half_size else run_tiled
 
     def finish(dst, rgb, t, shadow_cleanup):
         if shadow_cleanup:
@@ -376,7 +407,7 @@ def main(argv=None, models=None, on_clean=None):
             if os.path.exists(dst):
                 continue
             img = current.result() if current is not None else load(path)
-            if pool and i < len(frames) and img.size <= 3 * 1280 * 720:
+            if pool and i < len(frames) and (args.half_size or img.size <= 3 * 1280 * 720):
                 reader = pool.submit(load, frames[i])
             # 10-bit video arrives as 16-bit frames, so the night lift spreads real shadow
             # steps instead of stretching 8-bit ones into visible bands
@@ -392,13 +423,13 @@ def main(argv=None, models=None, on_clean=None):
                 y = None
                 with torch.no_grad():
                     if net_half is not None:
-                        y = run_tiled(torch, net_half, x.half(), args.tile, 32).float()
+                        y = clean(torch, net_half, x if args.half_size else x.half(), args.tile, 32).float()
                         if not torch.isfinite(y).all():
                             y = None
                     if y is None:
                         if net_half is not None:
                             net.to(device)
-                        y = run_tiled(torch, net, x, args.tile, 32)
+                        y = clean(torch, net, x, args.tile, 32)
                     y = y.clamp_(0, 1)
                 y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
                 rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y
@@ -406,7 +437,7 @@ def main(argv=None, models=None, on_clean=None):
                 pending.result()
                 pending = None
             # on_clean uses Metal, so it has to stay on this thread
-            if pool and on_clean is None and img.size <= 3 * 1280 * 720:
+            if pool and on_clean is None and (args.half_size or img.size <= 3 * 1280 * 720):
                 pending = pool.submit(finish, dst, rgb, t, shadow_cleanup)
             else:
                 finish(dst, rgb, t, shadow_cleanup)

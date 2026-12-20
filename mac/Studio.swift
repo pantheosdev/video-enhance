@@ -13,11 +13,12 @@ struct AdvancedOptions: Codable, Equatable {
     var crf = 17
     var hevc10: Bool?
     var faster: Bool?      // nil when off, so older jobs and presets still match
+    var combine: Bool?     // the same
 
-    // Faster has its own switch in the main window
+    // Faster and Combine frames have their own switches in the main window
     var customized: Bool {
         var other = self
-        other.faster = nil
+        other.faster = nil; other.combine = nil
         return other != AdvancedOptions()
     }
 
@@ -35,6 +36,7 @@ struct AdvancedOptions: Codable, Equatable {
         if filmGrain != 0 { flags += ["--grain",String(filmGrain)] }
         if originalColor { flags.append("--no-color") }
         if faster == true { flags.append("--faster") }
+        if combine == true { flags.append("--combine") }
         if force4x && ["auto","real"].contains(model) { flags.append("--ai-4x") }
         return flags
     }
@@ -311,6 +313,44 @@ final class Studio: ObservableObject {
             saveWarning = "Could not save export settings for the next launch."
         }
     }
+    // The engine names the hidden folder only for these exact settings, and only
+    // while nothing is using it. The Trash keeps it recoverable.
+    func forget(_ job: PendingExport) {
+        guard !running else { return }
+        let helper = Studio()
+        helper.adopt(job)
+        let p = Process(), pipe = Pipe()
+        p.executableURL = Studio.engine
+        p.arguments = ["--work-folder","--overwrite"] +
+            helper.arguments(URL(fileURLWithPath:job.input),URL(fileURLWithPath:job.destination))
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        var text = ""
+        if (try? p.run()) != nil {
+            text = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+            p.waitUntilExit()
+        }
+        let path = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        let work = URL(fileURLWithPath:path), name = work.lastPathComponent
+        record(job,finished:true)
+        guard p.terminationStatus == 0, path.hasPrefix("/"), name.hasPrefix(".enhance-"), name.hasSuffix(".work") else {
+            status = "Export forgotten. No saved parts were found."
+            return
+        }
+        do {
+            try FileManager.default.trashItem(at:work,resultingItemURL:nil)
+            status = "Export forgotten. Its saved parts are in the Trash."
+        } catch {
+            status = "Export forgotten. Its saved parts are still in " + path
+        }
+    }
+    func adopt(_ job: PendingExport) {
+        preview = job.preview; faces = job.faces; stabilize = job.stabilize
+        evidence = job.evidence; start = job.start; duration = job.duration
+        size = job.size; fps = job.fps; cleanup = job.cleanup; shadows = job.shadows
+        audio = job.audio; model = job.model
+        advanced = job.advanced ?? AdvancedOptions()
+    }
     func restore(_ job: PendingExport) {
         guard !running else { return }
         let url = URL(fileURLWithPath:job.input)
@@ -319,11 +359,7 @@ final class Studio: ObservableObject {
             return
         }
         load(url)
-        preview = job.preview; faces = job.faces; stabilize = job.stabilize
-        evidence = job.evidence; start = job.start; duration = job.duration
-        size = job.size; fps = job.fps; cleanup = job.cleanup; shadows = job.shadows
-        audio = job.audio; model = job.model
-        advanced = job.advanced ?? AdvancedOptions()
+        adopt(job)
         output = URL(fileURLWithPath:job.destination)
         status = "Settings restored. Resume to reuse verified parts."
     }
@@ -331,6 +367,7 @@ final class Studio: ObservableObject {
         guard let job = PendingExport(self) else { return false }
         return unfinished.contains(job)
     }
+    static let engine = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("video-enhance/enhance.sh")
     var task: Process?
     var testing = false
     var destination: URL? {
@@ -526,7 +563,7 @@ final class Studio: ObservableObject {
     // An individual cleanup pass can take minutes before the first complete
     // part. Keep stage progress separate from verified whole-part progress.
     func updateStage(_ line:String) {
-        let labels = [("clean-up: frame ","Cleanup"), ("upscaler: frame ","Upscaling"),
+        let labels = [("combining: frame ","Combining frames"), ("clean-up: frame ","Cleanup"), ("upscaler: frame ","Upscaling"),
                       ("faces: looking for faces ","Finding faces"), ("faces: frame ","Repairing faces")]
         for (prefix, title) in labels where line.hasPrefix(prefix) {
             let numbers = line.dropFirst(prefix.count).prefix { $0.isNumber || $0 == "/" }.split(separator:"/")
@@ -609,7 +646,7 @@ final class Studio: ObservableObject {
         part = ""; timeLeft = ""; resetEstimate(); errorMessage = ""
         if !planOnly && result != nil { compare(input) }
         let p = Process(), pipe = Pipe()
-        p.executableURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("video-enhance/enhance.sh")
+        p.executableURL = Studio.engine
         p.arguments = (planOnly ? ["--dry-run"] : []) + arguments(input,dest)
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = pipe; p.standardError = pipe
@@ -801,9 +838,9 @@ struct AdvancedSettings: View {
                 .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal:false,vertical:true)
             HStack {
                 Button("Reset to Defaults") {
-                    let faster = studio.draft.faster
+                    let faster = studio.draft.faster, combine = studio.draft.combine
                     studio.draft = AdvancedOptions()
-                    studio.draft.faster = faster
+                    studio.draft.faster = faster; studio.draft.combine = combine
                 }
                     .tip("Return these settings to normal.")
                 Spacer()
@@ -844,7 +881,7 @@ struct Workspace: View {
                         Menu(job.label + " · " + job.size + "p") {
                             Text(job.destination)
                             Button("Restore Settings") { studio.restore(job) }
-                            Button("Forget Settings") { studio.record(job,finished:true) }
+                            Button("Forget Export") { studio.forget(job) }
                         }
                     }
                 }.fixedSize().disabled(studio.running)
@@ -1061,6 +1098,10 @@ struct Workspace: View {
                         }
                             .tip("Brightens dark areas and leaves bright ones alone.",
                                  warning:"Strong can look flat and show more noise.")
+                        option("Combine frames",Binding(get:{ studio.advanced.combine == true },
+                                                        set:{ studio.advanced.combine = $0 ? true : nil }))
+                            .tip("Uses nearby frames to recover real detail in noisy video.",
+                                 warning:"Takes a little longer. No effect on clean or 4K video.")
                         option("Repair faces",$studio.faces)
                             .tip("Sharpens blurry faces with AI.",
                                  warning:"Can invent details and slightly change a face.")
@@ -1069,7 +1110,7 @@ struct Workspace: View {
                                  warning:"Zooms in a little, which trims the edges.")
                         option("Faster",Binding(get:{ studio.advanced.faster == true },
                                                 set:{ studio.advanced.faster = $0 ? true : nil }))
-                            .tip("Saves time when 720p video is made 1080p.",
+                            .tip("Saves time on 4K, and when 720p is made 1080p.",
                                  warning:"Tiny picture differences. No effect on other sizes.")
                     }
                 }.padding(.horizontal,2).padding(.vertical,2)
@@ -1138,7 +1179,7 @@ struct Workspace: View {
             Divider()
             if !studio.saveWarning.isEmpty { Text(studio.saveWarning).foregroundStyle(.orange) }
             footer
-        }.frame(minWidth:940,minHeight:700).background(Color(nsColor:.windowBackgroundColor))
+        }.frame(minWidth:940,minHeight:730).background(Color(nsColor:.windowBackgroundColor))
         .sheet(isPresented:$studio.showQueue) { QueueSheet(studio:studio) }
         .sheet(isPresented:$studio.showPresets) { PresetSheet(studio:studio) }
         .sheet(item:$studio.comparison) { ComparisonSheet(request:$0) }

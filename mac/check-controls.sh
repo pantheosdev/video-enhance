@@ -18,6 +18,9 @@ precondition(!quick.arguments(evidence:false,faces:true,model:"auto").contains("
 quick.faster = true
 precondition(quick.arguments(evidence:false,faces:true,model:"auto") == ["--faster"] && !quick.customized)
 precondition(quick.arguments(evidence:true,faces:false,model:"auto").isEmpty)
+quick.combine = true
+precondition(quick.arguments(evidence:false,faces:true,model:"auto") == ["--faster","--combine"] && !quick.customized)
+precondition(quick.arguments(evidence:true,faces:false,model:"auto").isEmpty)
 let s = Studio()
 let input = URL(fileURLWithPath:"/tmp/a folder/clip's sample.mov")
 s.source = input

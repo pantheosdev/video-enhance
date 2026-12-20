@@ -43,6 +43,7 @@ struct PictureSettings: Codable, Equatable {
             if stabilize { items.append("Stabilization") }
         }
         if audio == "mute" { items.append("Muted") }
+        if !evidence && advanced.combine == true { items.append("Combine frames") }
         if !evidence && advanced.faster == true { items.append("Faster") }
         if advanced.customized { items.append("Advanced") }
         return items.joined(separator:" · ")

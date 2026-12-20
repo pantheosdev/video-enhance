@@ -34,7 +34,7 @@ s.start = "1234.567"; s.result = result; s.show(result)
 shot("result", dark:false)
 s.preview = false; s.evidence = true
 shot("evidence")
-win.setContentSize(NSSize(width:940,height:700)); s.preview = true; s.evidence = false
+win.setContentSize(NSSize(width:940,height:730)); s.preview = true; s.evidence = false
 shot("small")
 SWIFT
 swiftc -swift-version 5 "$tmp/main.swift" Comparison.swift Presets.swift -o "$tmp/shots"

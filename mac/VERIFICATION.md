@@ -283,3 +283,7 @@ All 40 hover tips were read back through the same call macOS uses on a hover, in
 ## 1.7.1 build 15, 18 December
 
 `check-queue.sh` now also writes an unreadable unfinished list and confirms the app keeps it. Control, queue, comparison, player and hover-tip checks passed before installation.
+
+## 1.8.0 build 16, 20 December
+
+`check-queue.sh` now also interrupts two exports, forgets one, and confirms that only its hidden folder moved to the Trash. Control, queue, comparison, player and hover-tip checks (41 tips) passed before installation. Layout checked from a drawing at the smallest size.
