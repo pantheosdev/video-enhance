@@ -75,6 +75,19 @@ class Network(unittest.TestCase):
                 self.assertLess(float((standard - quick).abs().max()) * 255, 1.0)
                 self.assertLess(float((standard - quick).abs().mean()) * 255, 0.05)
 
+    def test_channels_last_is_close(self):
+        rng = np.random.default_rng(3)
+        picture = cv2.GaussianBlur(rng.uniform(0, 1, (360, 640, 3)).astype(np.float32), (0, 0), 2)
+        x = torch.from_numpy(picture.transpose(2, 0, 1)).unsqueeze(0).to("mps").half()
+        plain = self.run_net(x, True)
+        self.net.to(memory_format=torch.channels_last)
+        try:
+            ordered = self.run_net(x.contiguous(memory_format=torch.channels_last), True)
+        finally:
+            self.net.to(memory_format=torch.contiguous_format)
+        self.assertLess(float((plain - ordered).abs().max()) * 255, 1.0)
+        self.assertLess(float((plain - ordered).abs().mean()) * 255, 0.05)
+
     def test_standard_way_is_unchanged(self):
         x = torch.rand(1, 3, 128, 192, device="mps").half()
         before = self.run_net(x, False)
@@ -113,8 +126,12 @@ class Worker(unittest.TestCase):
                 sizes.clear()
                 quick = run("quick", "--quick")
                 self.assertEqual(sizes, [restore.WHOLE_FRAME] * 2)
+                (_, net_half), = models.values()
+                weight = next(p for p in net_half.parameters() if p.dim() == 4)
+                self.assertTrue(weight.is_contiguous(memory_format=torch.channels_last))
                 sizes.clear()
                 self.assertEqual(run("after", shared=True), fresh)
+                self.assertTrue(weight.is_contiguous())
                 self.assertEqual(sizes, [768] * 2)
                 self.assertNotEqual(quick, fresh)
             with mock.patch.object(restore, "enough_memory", return_value=False):

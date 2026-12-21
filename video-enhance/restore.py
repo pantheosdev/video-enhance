@@ -387,6 +387,12 @@ def main(argv=None, models=None, on_clean=None):
         import restore_arch
         # The worker stays open between parts, so set this every time
         restore_arch.FAST_ATTENTION = bool(args.quick)
+        # Faster also keeps the half-precision network's numbers in channels-last order: about 9%
+        # quicker on the graphics chip, under a quarter of a level different. Not for 4K's half-size way.
+        layout = (torch.channels_last if args.quick and not args.half_size and device.type == "mps"
+                  else torch.contiguous_format)
+        if net_half is not None:
+            net_half.to(memory_format=layout)
         if args.quick and device.type == "mps" and enough_memory():
             tile = max(tile, WHOLE_FRAME)
 
@@ -467,7 +473,8 @@ def main(argv=None, models=None, on_clean=None):
                 y = None
                 with torch.no_grad():
                     if net_half is not None:
-                        y = clean(torch, net_half, x if args.half_size else x.half(), tile, 32).float()
+                        y = clean(torch, net_half, x if args.half_size else x.half().contiguous(memory_format=layout),
+                                  tile, 32).float()
                         if not torch.isfinite(y).all():
                             y = None
                     if y is None:

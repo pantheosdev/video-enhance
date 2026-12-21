@@ -299,3 +299,7 @@ Engine only; the app is still 1.8.1. Exports without Repair faces, and with Repa
 ## 1.8.2 build 18, 20 December
 
 Default exports at 720p and 1080p, and default exports with Repair faces (two clips), were byte-identical to the installed engine. Faster against the standard export: 47.6 dB at 360p and 47.4 dB at 480p, the same as Faster before; faces scored the same against the true faces. Stop and resume with Faster on a 320×180 video gave an identical file. Control and hover-tip checks passed. Details in experiments/speed2/README.md.
+
+## Faster clean-up in channels-last order, 21 December
+
+Engine only; the app is still 1.8.2. Default exports at 720p and 1080p were byte-identical to the installed engine. Faster against the standard export: 47.68 dB at 720p and 48.41 dB at 1080p, the same as before. Details in experiments/speed3/README.md.

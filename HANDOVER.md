@@ -172,3 +172,7 @@ All with Faster only, except the paste below:
 - `paste_faces` in face_repair.py replaces CodeFormer's paste: the same numbers on a band of rows around each face, plus a writer thread. Byte-identical, so it is used by default too.
 
 Exports of 3-second clips: 640×360 made 1080p 1m 43s → 52s, 854×480 1m 15s → 45s; with Repair faces 3m 09s → 1m 35s (piano), 3m 31s → 1m 47s (family). Dropped: face finding at half precision (landmarks moved up to 11 pixels), cleaning only changed areas (up to 0.3 dB worse). Tests: tests/faster_mode.py, tests/face_half.py. See experiments/speed2.
+
+## Faster clean-up in channels-last order, 21 December
+
+With Faster (not 4K's half-size way), restore.py keeps the half-precision SCUNet and its input in channels-last memory order: about 9% quicker, at most 0.25 of a level different. The worker resets the order for standard parts, so they stay byte-identical. 3-second clips: 720p made 1080p 1m 28s → 1m 23s, 1080p 2m 10s → 2m 00s. torch.compile (slower), `PYTORCH_MPS_FAST_MATH` and `PYTORCH_MPS_PREFER_METAL` (no change) were dropped. In-between frames were measured at about 12% of a low frame-rate Faster export, and a PyTorch version of RIFE was not faster, so that project was not built. Tests: tests/quick_clean.py. See experiments/speed3.
