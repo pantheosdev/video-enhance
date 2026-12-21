@@ -2,6 +2,9 @@
 import argparse
 import contextlib
 import io
+import json
+import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,7 +20,7 @@ import faster
 
 
 def job(**changes):
-    plan = dict(src_size=[1280, 720], out_size=[1920, 1080], ai_model="realesrgan-x2plus",
+    plan = dict(src_size=[1280, 720], out_size=[1920, 1080], ai_model="realesrgan-x2plus", ai_scale=2,
                 analysis={"bits": 8}, cleanup={"strength": 1.0})
     plan.update(changes)
     return plan
@@ -27,7 +30,7 @@ ARGS = argparse.Namespace(ai_mix=1.0, ai_free=False)
 
 
 def good(path):
-    return faster.DIGESTS[path]
+    return faster.X4_DIGEST if path == faster.WEIGHTS_X4 else faster.DIGESTS[path]
 
 
 class Suitable(unittest.TestCase):
@@ -35,16 +38,42 @@ class Suitable(unittest.TestCase):
         for strength in (1.0, 0.6):
             self.assertIsNone(faster.unsuitable(job(cleanup={"strength": strength}), ARGS, True, good))
 
+    def test_other_sizes_and_the_4x_upscaler(self):
+        for change in (dict(src_size=[720, 1280]), dict(out_size=[2560, 1440]), dict(src_size=[960, 540]),
+                       dict(src_size=[640, 360], ai_model="realesrgan-x4plus", ai_scale=4),
+                       dict(src_size=[854, 480], ai_model="realesrgan-x4plus", ai_scale=4),
+                       dict(src_size=[720, 576], ai_model="realesrgan-x4plus", ai_scale=4)):
+            self.assertIsNone(faster.unsuitable(job(**change), ARGS, True, good), change)
+        self.assertEqual(faster.layout(job(src_size=[854, 480], ai_model="realesrgan-x4plus", ai_scale=4))[1:],
+                         (faster.WEIGHTS_X4, 480, 854))
+        self.assertEqual(faster.model_path(2, 360, 640), faster.MODEL)
+        self.assertNotEqual(faster.model_path(4, 360, 640), faster.MODEL)
+
     def test_everything_else_uses_the_standard_path(self):
-        for change in (dict(src_size=[720, 1280]), dict(out_size=[2560, 1440]), dict(ai_model="realesrgan-x4plus"),
+        for change in (dict(src_size=[1920, 1080]), dict(src_size=[1281, 720]), dict(src_size=[200, 120], ai_model="realesrgan-x4plus", ai_scale=4),
+                       dict(src_size=[1280, 720], ai_model="realesrgan-x4plus", ai_scale=4),
+                       dict(ai_model="realbasicvsr", ai_scale=4), dict(ai_model="realesrgan-x4plus-anime", ai_scale=4),
                        dict(ai_model=None), dict(analysis={"bits": 10}), dict(cleanup={"strength": 0}), dict(cleanup=None)):
             self.assertIsNotNone(faster.unsuitable(job(**change), ARGS, True, good), change)
         self.assertIsNotNone(faster.unsuitable(job(), ARGS, False, good))
         for args in (argparse.Namespace(ai_mix=0.7, ai_free=False), argparse.Namespace(ai_mix=1.0, ai_free=True)):
             self.assertIsNotNone(faster.unsuitable(job(), args, True, good))
 
+    def test_odd_sizes_are_named(self):
+        self.assertIn("size", faster.unsuitable(job(src_size=[1279, 720]), ARGS, True, good))
+        self.assertIn("settings", faster.unsuitable(job(ai_model="realesrgan-x4plus-anime"), ARGS, True, good))
+
+    def test_job_begun_before_keeps_the_old_rule(self):
+        small = job(src_size=[640, 360], ai_model="realesrgan-x4plus", ai_scale=4)
+        self.assertIsNone(faster.unsuitable(small, ARGS, True, good))
+        self.assertIsNotNone(faster.unsuitable(small, ARGS, True, good, sizes=False))
+        self.assertIsNone(faster.unsuitable(job(), ARGS, True, good, sizes=False))
+
     def test_damaged_or_missing_files(self):
         self.assertIn("damaged", faster.unsuitable(job(), ARGS, True, lambda p: "wrong"))
+        x4 = job(src_size=[640, 360], ai_model="realesrgan-x4plus", ai_scale=4)
+        self.assertIn("damaged", faster.unsuitable(x4, ARGS, True, lambda p: "wrong" if p == faster.WEIGHTS_X4 else good(p)))
+        self.assertIsNone(faster.unsuitable(job(), ARGS, True, lambda p: "wrong" if p == faster.WEIGHTS_X4 else good(p)))
         with mock.patch.object(faster, "HELPER", Path("/nowhere")):
             self.assertIn("missing", faster.unsuitable(job(), ARGS, True, good))
 
@@ -89,7 +118,7 @@ class Upscaler:
 class Order(unittest.TestCase):
     def run_frames(self, upscaler, count=4):
         saved = []
-        with mock.patch.object(faster, "save", lambda a, b, target: saved.append((int(a[0, 0, 0]), int(b[0, 0, 0]), target.name))):
+        with mock.patch.object(faster, "save", lambda a, b, target, size: saved.append((int(a[0, 0, 0]), int(b[0, 0, 0]), target.name))):
             p = faster.Pipeline(upscaler, Path("up"))
             try:
                 for n in range(count):
@@ -122,9 +151,169 @@ class Fallback(unittest.TestCase):
                     (root / "up/1.png").touch()
                     return False
             with mock.patch.object(enhance, "LOG", root / "log.txt"):
-                plan = {"cleanup": {"strength": 1.0}, "tone": None}
+                plan = dict(job(), tone=None)
                 self.assertFalse(enhance.restore(root / "in", root / "clean", plan, None, Images(), up=root / "up"))
             self.assertFalse((root / "up").exists() or (root / "clean").exists())
+
+    def test_model_that_cannot_be_made_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "in").mkdir()
+            (root / "in/1.png").touch()
+
+            class Images:
+                def run(self, *a):
+                    raise AssertionError("must not run")
+            with mock.patch.object(enhance, "LOG", root / "log.txt"), \
+                    mock.patch.object(faster, "prepare", side_effect=RuntimeError("no room")):
+                self.assertFalse(enhance.restore(root / "in", root / "clean", dict(job(), tone=None), None, Images(), up=root / "up"))
+            self.assertFalse((root / "up").exists() or (root / "clean").exists())
+
+
+@unittest.skipUnless(faster.MODEL.exists() and faster.WEIGHTS_X4.exists(), "needs the Faster files")
+class Variants(unittest.TestCase):
+    """Neural Engine copies for other sizes and the 4x upscaler, made from the installed model."""
+
+    def test_same_weights_give_the_same_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            dest = Path(d) / "x2.mlmodelc"
+            with mock.patch.object(faster, "WEIGHTS_X4", faster.WEIGHTS):
+                faster.make_variant(4, faster.WEIGHTS, 360, 640, dest)     # x2 numbers through the 4x route
+            self.assertEqual((dest / "weights/weight.bin").read_bytes(), (faster.MODEL / "weights/weight.bin").read_bytes())
+            self.assertEqual((dest / "model.mil").read_text(), (faster.MODEL / "model.mil").read_text())
+
+    def test_damaged_copy_is_made_again(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(faster, "SIZES", Path(d)):
+            plan = job(src_size=[192, 128], ai_model="realesrgan-x4plus", ai_scale=4)
+            with mock.patch.object(faster, "layout", return_value=(4, faster.WEIGHTS_X4, 128, 192)):
+                path, shape = faster.prepare(plan)
+                self.assertEqual(shape, (1, 64, 128, 192))
+                self.assertTrue(faster.variant_ok(path))
+                self.assertIn("128, 192]", (path / "model.mil").read_text())
+                blob = bytearray((path / "weights/weight.bin").read_bytes())
+                blob[5000] ^= 1
+                (path / "weights/weight.bin").write_bytes(bytes(blob))
+                self.assertFalse(faster.variant_ok(path))
+                self.assertEqual(faster.prepare(plan)[0], path)
+                self.assertTrue(faster.variant_ok(path))
+
+    def test_only_the_latest_copies_are_kept(self):
+        import os
+        import time
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(faster, "SIZES", Path(d)):
+            now = time.time()
+            for i in range(9):
+                p = Path(d) / f"x4-{200 + i}x320.mlmodelc"
+                p.mkdir()
+                (p / "made.json").write_text("{}")
+                os.utime(p / "made.json", (now - 100 * i, now - 100 * i))
+            stale = Path(d) / "x2-180x320.mlmodelc.part"
+            stale.mkdir()
+            os.utime(stale, (now - 7200, now - 7200))
+            fresh = Path(d) / "x2-190x320.mlmodelc.part"
+            fresh.mkdir()
+            oldest = Path(d) / "x4-208x320.mlmodelc"
+            faster.prune(oldest)
+            left = sorted(p.name for p in Path(d).iterdir())
+            self.assertIn(oldest.name, left)         # the one in use stays
+            self.assertNotIn(stale.name, left)
+            self.assertIn(fresh.name, left)           # may still be being written
+            self.assertEqual(len([n for n in left if n.endswith(".mlmodelc")]), faster.KEEP_SIZES)
+            self.assertIn("x4-200x320.mlmodelc", left)
+            self.assertNotIn("x4-207x320.mlmodelc", left)
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs the Neural Engine")
+    def test_4x_on_the_neural_engine_matches_the_graphics_chip(self):
+        import torch
+        from esr_arch import load_x4plus
+        if not torch.backends.mps.is_available():
+            self.skipTest("needs the graphics chip")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "x4.mlmodelc"
+            faster.make_variant(4, faster.WEIGHTS_X4, 128, 192, path)
+            up = faster.SplitUpscaler(4, faster.WEIGHTS_X4, path, (1, 64, 128, 192))
+            try:
+                y, x = np.mgrid[0:128, 0:192]
+                frame = np.stack([(x * 2.6) % 256, (y * 3.9) % 256, ((x + y) * 1.7) % 256], -1).astype(np.uint8)
+                features, start = up.begin(frame)
+                got = up.finish(features, up.middle(start))
+            finally:
+                up.middle.proc.kill()
+            net = load_x4plus(str(faster.WEIGHTS_X4), scale=4).to("mps").half()
+            with torch.no_grad():
+                t = torch.from_numpy(np.ascontiguousarray(frame[:, :, ::-1].transpose(2, 0, 1))).float().div(255)
+                ref = net(t.unsqueeze(0).to("mps").half()).float().clamp(0, 1)[0].cpu().numpy()
+            ref = np.rint(ref * 255).astype(np.uint8)[::-1].transpose(1, 2, 0)
+            self.assertEqual(got.shape, (512, 768, 3))
+            diff = np.abs(got.astype(int) - ref)
+            self.assertLess(diff.mean(), 0.5)
+            self.assertLessEqual(diff.max(), 12)
+
+
+
+@unittest.skipUnless(sys.platform == "darwin" and faster.unsuitable(
+    job(src_size=[320, 180], out_size=[1280, 720], ai_model="realesrgan-x4plus", ai_scale=4), ARGS, True,
+    enhance.digest) is None, "needs the Neural Engine and the Faster files")
+class SmallVideo(unittest.TestCase):
+    """A 320x180 video made 1280x720: the 4x upscaler with its middle on the Neural Engine."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.src = self.root / "a.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=8:d=4", "-vf",
+                        "noise=alls=12:allf=t,format=yuv420p", "-c:v", "libx264", str(self.src)], check=True)
+        # Its own tools folder, so the copy made for this size isn't left in the real one
+        tools = self.root / "tools"
+        (tools / "faster").mkdir(parents=True)
+        for item in faster.TOOLS.iterdir():
+            if item.name != "faster":
+                (tools / item.name).symlink_to(item)
+        for item in ("neural", "body.mlmodelc"):
+            (tools / "faster" / item).symlink_to(faster.TOOLS / "faster" / item)
+        self.env = dict(os.environ, ENHANCE_TOOLS=str(tools))
+
+    def run_engine(self, out, *extra, stop_after=None):
+        cmd = [sys.executable, enhance.__file__, "--cleanup", "light", "--res", "720", "--fps", "keep",
+               "--chunk-seconds", "1", *extra, "--out", str(out), str(self.src)]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=self.env)
+        text = ""
+        for line in p.stdout:
+            text += line
+            if stop_after and stop_after in line:
+                p.send_signal(2)
+        p.wait()
+        return p.returncode, text
+
+    def test_faster_matches_and_resumes(self):
+        code, text = self.run_engine(self.root / "standard.mp4")
+        self.assertEqual(code, 0, text[-3000:])
+        code, text = self.run_engine(self.root / "whole.mp4", "--faster")
+        self.assertEqual(code, 0, text[-3000:])
+        self.assertIn("realesrgan-x4plus", (self.root / "whole.summary.txt").read_text())
+        self.assertIn("with the Neural Engine", (self.root / "whole.summary.txt").read_text())
+        self.assertTrue((self.root / "tools/faster/sizes/x4-180x320.mlmodelc/made.json").exists())
+        psnr = subprocess.run(["ffmpeg", "-i", str(self.root / "whole.mp4"), "-i", str(self.root / "standard.mp4"),
+                               "-lavfi", "psnr", "-f", "null", "-"], capture_output=True, text=True).stderr
+        self.assertGreater(float(psnr.split("average:")[1].split()[0]), 40)
+        # Stopped and continued: the same file as without the stop
+        code, text = self.run_engine(self.root / "c.mp4", "--faster", stop_after="part 3/4")
+        self.assertEqual(code, 130, text[-3000:])
+        code, text = self.run_engine(self.root / "c.mp4", "--faster")
+        self.assertEqual(code, 0, text[-3000:])
+        self.assertEqual((self.root / "c.mp4").read_bytes(), (self.root / "whole.mp4").read_bytes())
+        # A job begun before this version doesn't switch to the Neural Engine halfway
+        code, text = self.run_engine(self.root / "b.mp4", "--faster", stop_after="part 2/4")
+        self.assertEqual(code, 130, text[-3000:])
+        work, = self.root.glob(".enhance-*.work")
+        state = json.loads((work / "state.json").read_text())
+        self.assertTrue(state["done"])
+        del state["faster_sizes"]
+        (work / "state.json").write_text(json.dumps(state))
+        code, text = self.run_engine(self.root / "b.mp4", "--faster")
+        self.assertEqual(code, 0, text[-3000:])
+        self.assertNotIn("Neural Engine", (self.root / "b.summary.txt").read_text())
 
 
 if __name__ == "__main__":

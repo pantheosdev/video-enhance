@@ -291,3 +291,11 @@ All 40 hover tips were read back through the same call macOS uses on a hover, in
 ## 1.8.1 build 17, 20 December
 
 Control and hover-tip checks (41 tips) passed before installation. Default exports at 720p, 1080p and 4K were byte-identical to 1.8.0. Timings and comparisons are in experiments/quick/README.md.
+
+## Face repair from the source, 20 December
+
+Engine only; the app is still 1.8.1. Exports without Repair faces, and with Repair faces but noise removal off, were byte-identical to the installed engine. Whole exports: piano face 27.56 → 27.81 dB with less shimmer, family close-up 25.31 → 25.33 dB, the same time as before. Details in experiments/faces-source/README.md.
+
+## 1.8.2 build 18, 20 December
+
+Default exports at 720p and 1080p, and default exports with Repair faces (two clips), were byte-identical to the installed engine. Faster against the standard export: 47.6 dB at 360p and 47.4 dB at 480p, the same as Faster before; faces scored the same against the true faces. Stop and resume with Faster on a 320×180 video gave an identical file. Control and hover-tip checks passed. Details in experiments/speed2/README.md.

@@ -1,39 +1,188 @@
-"""Optional Faster mode: clean-up on the graphics chip while the 2x upscaler's middle runs on the Neural Engine.
+"""Optional Faster mode: clean-up on the graphics chip while the upscaler's middle runs on the Neural Engine.
 
-Called by enhance.py with --faster. It handles one kind of job: 8-bit 1280x720 video, cleaned and made
-1920x1080 by Real-ESRGAN x2plus. Everything else, and any failure here, uses the standard path instead.
+Called by enhance.py with --faster, for 8-bit video cleaned and upscaled by Real-ESRGAN x2plus or x4plus.
+The middle (23 blocks) is a compiled Core ML model. The one in tools/faster is x2plus for 1280x720 video;
+other sizes, and x4plus, are copies of it with other numbers (make_variant), built once and checked by
+checksum. Anything else, and any failure here, uses the standard path instead.
 The rest of Faster mode is in restore.py (--quick, --half-size): see quick_clean and half_clean in enhance.py.
 """
+import hashlib
+import json
 import os
 import platform
+import re
+import shutil
+import struct
 import select
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", Path(__file__).resolve().parent / "tools"))
 WEIGHTS = TOOLS / "backup" / "RealESRGAN_x2plus.pth"
+WEIGHTS_X4 = TOOLS / "upscale" / "RealESRGAN_x4plus.pth"
 HELPER = TOOLS / "faster" / "neural"
 MODEL = TOOLS / "faster" / "body.mlmodelc"
+SIZES = TOOLS / "faster" / "sizes"      # variants made on this Mac
+KEEP_SIZES = 6                          # about 33 MB each; the least recently used go first
 SHAPE = (1, 64, 360, 640)
-REPLY_SECONDS = 120     # the first prediction also prepares the model
+REPLY_SECONDS = 300     # the first prediction also prepares the model, longer for a new size
 DIGESTS = {
     WEIGHTS: "49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb",
     MODEL / "weights" / "weight.bin": "fbf0fdc0a43b6f78b8d4eabe91c2338a88b3dc804d1b95939548cba3be487e66",
     MODEL / "model.mil": "11ae7356dac9629628abce5c2a0be115862a054dd29c14edd4bb760b3281f0dc",
 }
+X4_DIGEST = "4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1"
+MODELS = {"realesrgan-x2plus": 2, "realesrgan-x4plus": 4}
 
 
-def unsuitable(plan, args, shared_worker, digest):
-    """Why this job has to use the standard path, or None if Faster can do it."""
+def layout(plan):
+    """(scale, weights, height, width) of the middle for this job, or None."""
+    scale = MODELS.get(plan.get("ai_model"))
+    if scale is None:
+        return None
+    w, h = plan["src_size"]
+    if scale == 2:
+        if w % 2 or h % 2:
+            return None
+        return 2, WEIGHTS, h // 2, w // 2
+    return 4, WEIGHTS_X4, h, w
+
+
+def model_path(scale, h, w):
+    return MODEL if (scale, h, w) == (2, 360, 640) else SIZES / f"x{scale}-{h}x{w}.mlmodelc"
+
+
+def _sha(path):
+    d = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            d.update(block)
+    return d.hexdigest()
+
+
+def _varint(n):
+    out = bytearray()
+    while True:
+        b, n = n & 0x7F, n >> 7
+        out.append(b | (0x80 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+VARIANT_FILES = ("model.mil", "coremldata.bin", "weights/weight.bin")
+
+
+def make_variant(scale, weights, h, w, dest):
+    """Copy the compiled x2plus middle with other weights and/or another picture size. The program text,
+    and every weight block's header (0xDEADBEEF, type, size, position), stay; only numbers change."""
+    import numpy as np
+    import torch
+    tmp = dest.with_name(dest.name + ".part")
+    shutil.rmtree(tmp, ignore_errors=True)
+    shutil.copytree(MODEL, tmp, ignore=shutil.ignore_patterns("analytics"))
+    mil = (tmp / "model.mil").read_text()
+    if scale == 4:
+        state = torch.load(weights, map_location="cpu", weights_only=True)
+        state = state.get("params_ema", state.get("params", state))
+        pattern = re.compile(r'tensor<fp16, \[([0-9, ]+)\]> \w+ = const\(\)\[name = string\("op_([0-9a-z_]+)_to_fp16"\), '
+                             r'val = tensor<fp16, \[[0-9, ]+\]>\(BLOBFILE\(path = string\("@model_path/weights/weight.bin"\), '
+                             r'offset = uint64\((\d+)\)\)\)\]')
+        blob = bytearray((tmp / "weights" / "weight.bin").read_bytes())
+        done = set()
+        for shape, name, offset in pattern.findall(mil):
+            parts = name.split("_")
+            key = ("body." + ".".join(parts[1:-1]) if parts[0] == "0" else "conv_body") + "." + parts[-1]
+            value = state[key].numpy().astype(np.float16)
+            if value.shape != tuple(int(s) for s in shape.split(",")):
+                raise RuntimeError(f"{key} has another shape")
+            sentinel, _, size, data = struct.unpack_from("<IIQQ", blob, int(offset))
+            if sentinel != 0xDEADBEEF or size != value.nbytes:
+                raise RuntimeError(f"{key}: unexpected block")
+            blob[data:data + size] = value.tobytes()
+            done.add(key)
+        if done != {k for k in state if k.startswith(("body.", "conv_body."))}:
+            raise RuntimeError("not every weight was replaced")
+        (tmp / "weights" / "weight.bin").write_bytes(bytes(blob))
+    if (h, w) != (360, 640):
+        old, new = _varint(360) + _varint(640), _varint(h) + _varint(w)
+        meta = (tmp / "coremldata.bin").read_bytes()
+        if len(old) != len(new) or meta.count(old) != 2:
+            raise RuntimeError("this size can't be written into the model")
+        (tmp / "coremldata.bin").write_bytes(meta.replace(old, new))
+        (tmp / "model.mil").write_text(mil.replace("360, 640]", f"{h}, {w}]"))
+    (tmp / "made.json").write_text(json.dumps({f: _sha(tmp / f) for f in VARIANT_FILES}))
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(tmp, dest)
+
+
+def variant_ok(path):
+    try:
+        made = json.loads((path / "made.json").read_text())
+        return all(_sha(path / f) == made[f] for f in VARIANT_FILES)
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def prune(keep):
+    """Remove the least recently used copies beyond KEEP_SIZES (never `keep`), and unfinished ones."""
+    try:
+        found = list(SIZES.iterdir())
+    except OSError:
+        return
+
+    def used(path):
+        try:
+            return (path / "made.json").stat().st_mtime
+        except OSError:
+            return 0.0
+    copies = [p for p in found if p.suffix == ".mlmodelc" and p != keep]
+    for old in sorted(copies, key=used, reverse=True)[KEEP_SIZES - 1:]:
+        shutil.rmtree(old, ignore_errors=True)
+    for part in found:
+        try:
+            if part.name.endswith(".part") and time.time() - part.stat().st_mtime > 3600:
+                shutil.rmtree(part, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def prepare(plan):
+    """Make sure the middle for this job exists. Returns its model path and shape."""
+    found = layout(plan)
+    if found is None:
+        raise ValueError("no Neural Engine upscaler for this job")
+    scale, weights, h, w = found
+    path = model_path(scale, h, w)
+    if path != MODEL and not variant_ok(path):
+        SIZES.mkdir(parents=True, exist_ok=True)
+        make_variant(scale, weights, h, w, path)
+        if not variant_ok(path):
+            raise RuntimeError("the Neural Engine copy could not be checked")
+    if path != MODEL:
+        try:
+            os.utime(path / "made.json")
+        except OSError:
+            pass
+        prune(path)
+    return path, (1, 64, h, w)
+
+
+def unsuitable(plan, args, shared_worker, digest, sizes=True):
+    """Why this job has to use the standard path, or None if Faster can do it.
+    sizes=False: a job begun before other sizes and the 4x upscaler were added keeps the old rule."""
     if sys.platform != "darwin" or platform.machine() != "arm64":
         return "it needs a Mac with Apple silicon"
-    if tuple(plan["src_size"]) != (1280, 720) or tuple(plan["out_size"]) != (1920, 1080):
+    if not sizes and (tuple(plan["src_size"]) != (1280, 720) or tuple(plan["out_size"]) != (1920, 1080)):
         return "it only helps 1280×720 video made 1920×1080, and noise removal on 4K"
-    if plan["ai_model"] != "realesrgan-x2plus" or args.ai_mix != 1 or args.ai_free:
+    found = layout(plan)
+    if MODELS.get(plan.get("ai_model")) is None or args.ai_mix != 1 or args.ai_free:
         return "it needs the standard upscaling settings"
+    if found is None or found[2] * found[3] > 720 * 576 or min(found[2:]) < 128:
+        return "this video size isn't supported"
     if plan["analysis"].get("bits", 8) > 8:
         return "it only does 8-bit video"
     if not (plan.get("cleanup") or {}).get("strength"):
@@ -43,6 +192,8 @@ def unsuitable(plan, args, shared_worker, digest):
     try:
         if not os.access(HELPER, os.X_OK) or any(digest(p) != want for p, want in DIGESTS.items()):
             return "its files are missing or damaged"
+        if found[0] == 4 and digest(WEIGHTS_X4) != X4_DIGEST:
+            return "its files are missing or damaged"
     except OSError:
         return "its files are missing or damaged"
     return None
@@ -51,17 +202,18 @@ def unsuitable(plan, args, shared_worker, digest):
 class NeuralEngine:
     """The helper program and the block of memory it shares with this one."""
 
-    def __init__(self):
+    def __init__(self, model=MODEL, shape=SHAPE):
         import numpy as np
-        self.np = np
+        self.np, self.shape = np, shape
         self.file = tempfile.TemporaryFile()
-        self.file.truncate(2 * int(np.prod(SHAPE)))
-        self.buf = np.memmap(self.file, mode="r+", dtype=np.float16, shape=SHAPE)
-        self.proc = subprocess.Popen([str(HELPER), str(MODEL), str(self.file.fileno())],
+        self.file.truncate(2 * int(np.prod(shape)))
+        self.buf = np.memmap(self.file, mode="r+", dtype=np.float16, shape=shape)
+        size = [] if shape == SHAPE else [str(shape[2]), str(shape[3])]
+        self.proc = subprocess.Popen([str(HELPER), str(model), str(self.file.fileno()), *size],
                                      pass_fds=(self.file.fileno(),), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def __call__(self, features):
-        if features.shape != SHAPE or features.dtype != self.np.float16:
+        if features.shape != self.shape or features.dtype != self.np.float16:
             raise ValueError("Wrong Neural Engine input")
         self.buf[:] = features
         self.proc.stdin.write(b"P")
@@ -78,14 +230,15 @@ class NeuralEngine:
 
 
 class SplitUpscaler:
-    """Real-ESRGAN x2plus. The first and last layers stay on Metal, the steps next to the picture in full precision."""
+    """Real-ESRGAN. The first and last layers stay on Metal, the steps next to the picture in full precision."""
 
-    def __init__(self):
+    def __init__(self, scale=2, weights=WEIGHTS, model=MODEL, shape=SHAPE):
         import torch
         from esr_arch import load_x4plus
-        self.torch = torch
-        self.middle = NeuralEngine()
-        net = load_x4plus(str(WEIGHTS), scale=2, mapped=True)
+        self.torch, self.scale = torch, scale
+        self.size = (shape[2] * 2, shape[3] * 2) if scale == 2 else shape[2:]
+        self.middle = NeuralEngine(model, shape)
+        net = load_x4plus(str(weights), scale=scale, mapped=True)
         del net.body, net.conv_body
         self.first, self.up, self.last = (m.to("mps") for m in (net.conv_first, net.conv_up1, net.conv_last))
         del net.conv_first, net.conv_up1, net.conv_last
@@ -94,12 +247,12 @@ class SplitUpscaler:
     def begin(self, bgr):
         import numpy as np
         torch = self.torch
-        if bgr.shape != (720, 1280, 3) or bgr.dtype != np.uint8:
-            raise ValueError("Expected an 8-bit 1280x720 frame")
+        if bgr.shape != (*self.size, 3) or bgr.dtype != np.uint8:
+            raise ValueError("Unexpected frame for the Neural Engine upscaler")
         rgb = np.ascontiguousarray(bgr[:, :, ::-1].transpose(2, 0, 1))
         with torch.no_grad():
             x = torch.from_numpy(rgb).float().div_(255).unsqueeze(0).to("mps")
-            features = self.first(torch.nn.functional.pixel_unshuffle(x, 2))
+            features = self.first(torch.nn.functional.pixel_unshuffle(x, 2) if self.scale == 2 else x)
             return features, features.half().contiguous().cpu().numpy()
 
     def finish(self, features, middle):
@@ -120,10 +273,10 @@ class SplitUpscaler:
         return np.ascontiguousarray(rgb[0].astype(np.uint8)[::-1].transpose(1, 2, 0))
 
 
-def save(cleaned, upscaled, target):
+def save(cleaned, upscaled, target, size=(1920, 1080)):
     import cv2
     from faithful import fit_frame
-    ok, buf = cv2.imencode(".png", fit_frame(cleaned, upscaled, 1920, 1080, 1.0, False),
+    ok, buf = cv2.imencode(".png", fit_frame(cleaned, upscaled, *size, 1.0, False),
                            [cv2.IMWRITE_PNG_COMPRESSION, 1])
     if not ok:
         raise RuntimeError(f"Could not write frame {target}")
@@ -136,8 +289,8 @@ class Pipeline:
     """Takes cleaned frames in order. All Metal work stays on the calling thread: the next frame's middle
     starts on the Neural Engine before the previous frame is finished, and saving has its own thread."""
 
-    def __init__(self, upscaler, folder):
-        self.upscaler, self.folder = upscaler, folder
+    def __init__(self, upscaler, folder, size=(1920, 1080)):
+        self.upscaler, self.folder, self.size = upscaler, folder, size
         self.waiting = self.saving = None
         self.neural, self.writer = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=1)
 
@@ -148,7 +301,7 @@ class Pipeline:
         upscaled = self.upscaler.finish(features, future.result())
         if self.saving is not None:
             self.saving.result()
-        self.saving = self.writer.submit(save, cleaned, upscaled, target)
+        self.saving = self.writer.submit(save, cleaned, upscaled, target, self.size)
 
     def submit(self, path, cleaned):
         features, start = self.upscaler.begin(cleaned)
@@ -169,12 +322,24 @@ class Pipeline:
 
 
 def process(argv, restore, models):
-    """Clean one part into its folder and put the finished 1080p frames in "up" beside it."""
+    """Clean one part into its folder and put the finished frames in "up" beside it.
+    The job comes last: --faster-job {"scale", "model", "shape", "out"}."""
+    argv = list(argv)
+    job = {"scale": 2, "model": str(MODEL), "shape": list(SHAPE), "out": [1920, 1080]}
+    if "--faster-job" in argv:
+        i = argv.index("--faster-job")
+        job = json.loads(argv[i + 1])
+        del argv[i:i + 2]
     src, dst = map(Path, argv[:2])
     up = dst.parent / "up"
     names = sorted(f.name for f in src.glob("[!.]*.png"))
-    if "faster" not in models:
-        models["faster"] = SplitUpscaler()
+    key = json.dumps(job, sort_keys=True)
+    if models.get("faster_key") != key:
+        models.pop("faster", None)
+        models.pop("faster_last", None)
+        weights = WEIGHTS if job["scale"] == 2 else WEIGHTS_X4
+        models["faster"] = SplitUpscaler(job["scale"], weights, Path(job["model"]), tuple(job["shape"]))
+        models["faster_key"] = key
         print("      Faster mode: using the Neural Engine", flush=True)
     # A part usually ends with the frame that starts the next one. Reuse it only if the input is identical.
     options = tuple(argv[2:])
@@ -183,7 +348,7 @@ def process(argv, restore, models):
     if reusable and last and last[0] == options and last[1] == (src / names[0]).read_bytes():
         for folder, data in zip((dst, up), last[2:]):
             (folder / names[0]).write_bytes(data)
-    pipeline = Pipeline(models["faster"], up)
+    pipeline = Pipeline(models["faster"], up, tuple(job["out"]))
     try:
         restore.main(argv, models, on_clean=pipeline.submit)
     finally:

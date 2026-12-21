@@ -1658,12 +1658,13 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=No
     return None
 
 
-def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False):
+def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, plain=None):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
     up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
     half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back.
-    quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames)."""
+    quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames).
+    plain: also write the frames here with the brightness changes but no AI clean-up, for face repair."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     c = plan["cleanup"]
@@ -1674,6 +1675,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             args.append("--half-size")
         if quick:
             args.append("--quick")
+        if plain is not None:
+            args += ["--plain", plain]
     if tones is not None and len({json.dumps(t) for t in tones}) > 1:
         tl = outdir.parent / "tones.json"
         tl.write_text(json.dumps(tones))
@@ -1687,7 +1690,16 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
         args += ["--zones", json.dumps(plan["zones"])]
     if up is not None:
         up.mkdir()
-        cmd = [str(c) for c in args[1:]] + ["--device", "mps"]
+        import faster
+        try:
+            model, shape = faster.prepare(plan)
+        except (OSError, RuntimeError, ValueError, KeyError) as e:
+            log(f"Faster: could not prepare the Neural Engine copy: {e}")
+            remove_tree(up)
+            remove_tree(outdir)
+            return False
+        job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
+        cmd = [str(c) for c in args[1:]] + ["--device", "mps", "--faster-job", json.dumps(job)]
         log("\nfaster " + " ".join(cmd))
         with open(LOG, "a") as lf:
             if images.run("faster", cmd, lf, outdir, n) and count_files(up) == n:
@@ -1819,7 +1831,7 @@ class FaceWorker:
 
 
 def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
-          worker=None, timeline=None, anchor_size=None):
+          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False):
     stats = workdir / "faces.json"
     track_state = framedir.parent / "faces_state.npz"
     previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
@@ -1831,6 +1843,10 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
         base += ["--anchor", anchor]
         if anchor_size:
             base += ["--anchor-size", *anchor_size]
+        if from_anchor:
+            base.append("--from-anchor")
+    if half:
+        base.append("--half")
     if timeline is not None:
         metadata = framedir.parent / "faces_timeline.json"
         metadata.write_text(json.dumps(timeline))
@@ -2399,13 +2415,13 @@ def combine_problem(plan):
     return None
 
 
-def faster_problem(plan, args, shared_worker):
+def faster_problem(plan, args, shared_worker, sizes=True):
     """Why Faster mode can't be used for this job, or None if it can."""
     try:
         import faster
     except ImportError:
         return "its files are missing or damaged"
-    return faster.unsuitable(plan, args, shared_worker, digest)
+    return faster.unsuitable(plan, args, shared_worker, digest, sizes)
 
 
 def show_estimates(plan, window, base, out_fps, args, parent):
@@ -2419,7 +2435,8 @@ def show_estimates(plan, window, base, out_fps, args, parent):
         seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True) is None:
         # Measured: about 60% of the upscaling time is hidden behind the clean-up
-        seconds -= 0.6 * EST_X2 * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+        rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
+        seconds -= 0.6 * rate * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if plan["faces"]:
         # M6 conversation benchmark, rounded. No detection pass during a dry run.
         per_face = 0.40 * float(base) * duration
@@ -2887,8 +2904,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         hints = setting_suggestions(plan, args)
         if getattr(args, "combine", False) and not plan.get("combine"):
             hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
-        if getattr(args, "faster", False) and not quick_clean(plan, args):
-            hints = ["Faster has no effect here: it needs noise removal on."] + hints[:2]
+        if getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"]:
+            hints = ["Faster has no effect here: it needs noise removal or Repair faces on."] + hints[:2]
         for hint in hints:
             say("  Suggestion · " + hint)
         say("\n  (--dry-run: nothing was processed)")
@@ -3038,6 +3055,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "half_clean" not in state:
         state["half_clean"] = half_clean(plan, args) and not state["done"]
     half = state["half_clean"]
+    # Face repair from the video before AI clean-up (1.8.2). An unfinished job keeps the way it started.
+    if "face_source" not in state:
+        state["face_source"] = not state["done"]
+    if "faster_sizes" not in state:
+        # Faster's Neural Engine upscaling for more sizes and 4x. Saved once, like face_half below.
+        state["faster_sizes"] = not state["done"]
+    if "face_half" not in state:
+        # Faster mode's half-precision face model. Saved once, so a resumed job keeps the way it started.
+        state["face_half"] = bool(getattr(args, "faster", False) and not state["done"])
     if "quick_clean" not in state:
         state["quick_clean"] = quick_clean(plan, args) and not state["done"]
     brisk = state["quick_clean"]
@@ -3047,7 +3073,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Faster mode: quicker noise removal.")
     quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
     if quick:
-        reason = faster_problem(plan, args, images is not None)
+        reason = faster_problem(plan, args, images is not None, state["faster_sizes"])
         state["faster_used"] = quick = reason is None
         if reason:
             log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
@@ -3087,6 +3113,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 head = min(VSR_CONTEXT, ch["start"])
                 tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
             need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
+            # Face repair starts from the frames before AI clean-up, with the same brightness changes
+            from_source = bool(plan["faces"] and state["face_source"] and plan["ai_model"]
+                               and plan["ai_model"] != "realbasicvsr" and (plan.get("cleanup") or {}).get("strength"))
             extract(frames_from, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
                     deep=need_restore and (a.get("bits", 8) > 8 or frames_from != prep))   # only restore.py reads 16-bit frames
             cur = tmp / "in"
@@ -3107,13 +3136,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                              else [ch["start"] - head + i for i in range(count + head + tail)])
                     tones = phase_tones(plan, slots, base, window["start"])
                 tk = time.monotonic()
-                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk):
+                plain = tmp / "plain" if from_source else None
+                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk, plain=plain):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")
                     quick = False
                     state["faster_failed"] = True
                     save_state()
                 if not quick:
-                    restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk)
+                    restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk, plain=plain)
                 timer.add("clean", tk)
                 encoder.collect(wait=False)
                 shutil.rmtree(cur, ignore_errors=True)
@@ -3151,6 +3181,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 if plan["faces"]:
                     # Stream the reference resize only when a face qualifies.
                     anchor = cur
+                    if from_source and count_files(tmp / "plain") == count_files(cur):
+                        shutil.rmtree(cur, ignore_errors=True)
+                        anchor = tmp / "plain"
                 else:
                     shutil.rmtree(cur, ignore_errors=True)
                 cur = tmp / "sized"
@@ -3163,7 +3196,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                            src_short=min(plan["src_size"]), worker=worker if len(chunks) > 1 else None,
-                           anchor_size=(W, H) if anchor else None, timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", half=state["face_half"], timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
                     shutil.rmtree(anchor, ignore_errors=True)
@@ -3620,8 +3653,9 @@ def parse_args(argv):
     p.add_argument("--hevc10", action="store_true", default=argparse.SUPPRESS,
                    help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")
     p.add_argument("--faster", action="store_true", default=argparse.SUPPRESS,
-                   help="saves time when noise removal is on, with tiny picture differences: about a quarter "
-                        "of the noise removal time, more on 4K and for 1280x720 video made 1920x1080")
+                   help="saves time when noise removal or face repair is on, with tiny picture differences: about "
+                        "a quarter of the noise removal time, more on 4K, about half when the video is upscaled "
+                        "(the Neural Engine helps), and about a third of the face repair time")
     p.add_argument("--combine", action="store_true", default=argparse.SUPPRESS,
                    help="before noise removal, average each frame with its neighbours where they show the same "
                         "thing. Recovers real detail in noisy video. Takes a little longer")

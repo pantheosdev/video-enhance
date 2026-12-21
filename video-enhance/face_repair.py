@@ -49,6 +49,45 @@ def load_codeformer(repo):
     return ARCH_REGISTRY, FaceRestoreHelper, is_gray
 
 
+def codebook_feat(self, indices, shape):
+    """CodeFormer's codebook lookup, in the codebook's own number type so it also works at half precision."""
+    import torch
+    indices = indices.view(-1, 1)
+    picks = torch.zeros(indices.shape[0], self.codebook_size, device=indices.device, dtype=self.embedding.weight.dtype)
+    picks.scatter_(1, indices, 1)
+    z_q = torch.matmul(picks, self.embedding.weight)
+    if shape is not None:
+        z_q = z_q.view(shape).permute(0, 3, 1, 2).contiguous()
+    return z_q
+
+
+def face_model(torch, np, net, x, fid, half):
+    """One face through CodeFormer. At half precision a broken result is redone at full precision
+    (switching the weights to full and back loses nothing)."""
+    with torch.inference_mode():
+        out = net(x.half() if half else x, w=fid, adain=True)[0]
+        out = out.squeeze(0).float().clamp_(-1, 1).cpu().numpy()
+        if half and not np.isfinite(out).all():
+            net.float()
+            try:
+                out = net(x, w=fid, adain=True)[0].squeeze(0).float().clamp_(-1, 1).cpu().numpy()
+            finally:
+                net.half()
+    return out
+
+
+def half_parser(torch, net):
+    """The face-parsing network at half precision, taking and giving full-precision numbers like before."""
+    class HalfParser(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = net.half()
+
+        def forward(self, x):
+            return tuple(o.float() for o in self.net(x.half()))
+    return HalfParser().eval()
+
+
 def keep_shape(cv2, np, face, out, sigma):
     """Shapes and tones from the video's own face (`face` is the original video's face,
     only enlarged, before any AI upscaling); only fine detail from the repair.
@@ -323,6 +362,65 @@ def read_reference(pipe, np, width, height):
     return np.frombuffer(data, np.uint8).reshape(height, width, 3)[:, :, ::-1].copy()
 
 
+PARSE_COLOURS = [0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 0, 0, 0]
+
+
+def paste_faces(helper, np, cv2, torch):
+    """CodeFormer's paste_faces_to_input_image, with the same numbers, for this program's one case (no extra
+    upscaling, face parsing on, an 8-bit colour picture). Each face is worked on in a band of rows around it
+    instead of the whole frame; outside the band the original leaves every pixel as it was."""
+    img = helper.input_img
+    if (helper.upscale_factor != 1 or not helper.use_parse or img.ndim != 3 or img.shape[2] != 3
+            or img.dtype != np.uint8):
+        return helper.paste_faces_to_input_image()
+    from torchvision.transforms.functional import normalize
+    h, w, _ = img.shape
+    out = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
+    fw, fh = helper.face_size
+    corners = np.array([[0, 0, 1], [fw, 0, 1], [0, fh, 1], [fw, fh, 1]], np.float64)
+    for restored_face, inverse_affine in zip(helper.restored_faces, helper.inverse_affine_matrices):
+        ys = (corners @ inverse_affine.T)[:, 1]
+        margin = 8 + int(ys.max() - ys.min()) // 4
+        y0 = min(max(int(np.floor(ys.min())) - margin, 0), h)
+        y1 = max(min(int(np.ceil(ys.max())) + margin, h), y0)
+        # The original's numbers, row for row: the same warp, moved to start at row y0
+        inv = cv2.invertAffineTransform(inverse_affine)
+        inv[:, 2] = inv[:, 2] + inv[:, 1] * y0
+        size, flags = (w, y1 - y0), cv2.WARP_INVERSE_MAP
+        inv_restored = cv2.warpAffine(restored_face, inv, size, flags=flags | cv2.INTER_LINEAR)
+        inv_mask = cv2.warpAffine(np.ones(helper.face_size, dtype=np.float32), inv, size, flags=flags | cv2.INTER_LINEAR)
+        inv_mask_erosion = cv2.erode(inv_mask, np.ones((2, 2), np.uint8))
+        pasted_face = inv_mask_erosion[:, :, None] * inv_restored
+        whole = np.zeros((h, w), np.float32)      # summed over the whole frame, as the original does
+        whole[y0:y1] = inv_mask_erosion
+        w_edge = int(np.sum(whole) ** 0.5) // 20
+        inv_mask_center = cv2.erode(inv_mask_erosion, np.ones((w_edge * 2, w_edge * 2), np.uint8))
+        inv_soft_mask = cv2.GaussianBlur(inv_mask_center, (w_edge * 2 + 1, w_edge * 2 + 1), 0)[:, :, None]
+        face_input = cv2.resize(restored_face, (512, 512), interpolation=cv2.INTER_LINEAR)
+        face_input = torch.from_numpy(cv2.cvtColor(face_input.astype("float32") / 255., cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy())
+        normalize(face_input, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+        with torch.no_grad():
+            parsed = helper.face_parse(torch.unsqueeze(face_input, 0).to(helper.device))[0]
+        parsed = parsed.argmax(dim=1).squeeze().cpu().numpy()
+        parse_mask = np.zeros(parsed.shape)
+        for idx, color in enumerate(PARSE_COLOURS):
+            parse_mask[parsed == idx] = color
+        parse_mask = cv2.GaussianBlur(parse_mask, (101, 101), 11)
+        parse_mask = cv2.GaussianBlur(parse_mask, (101, 101), 11)
+        parse_mask[:10, :] = 0
+        parse_mask[-10:, :] = 0
+        parse_mask[:, :10] = 0
+        parse_mask[:, -10:] = 0
+        parse_mask = cv2.resize(parse_mask / 255., helper.face_size)
+        parse_mask = cv2.warpAffine(parse_mask, inv, size, flags=flags | 3)[:, :, None]
+        fuse_mask = (parse_mask < inv_soft_mask).astype("int")
+        inv_soft_mask = parse_mask * fuse_mask + inv_soft_mask * (1 - fuse_mask)
+        if out.dtype == np.uint8:
+            out = out.astype(np.float64)
+        out[y0:y1] = inv_soft_mask * pasted_face + (1 - inv_soft_mask) * out[y0:y1]
+    return out.astype(np.uint8)
+
+
 def configure_face_parser(helper, device, torch):
     """Skip ParseNet's auxiliary image on Metal. Facelib uses only output zero."""
     parser = getattr(helper, "face_parse", None)
@@ -371,6 +469,12 @@ def repair(resources, argv, models):
                     help="keep the face's shapes (eyes, brows, mouth, outline) from the video itself and take "
                          "only detail finer than this many ORIGINAL video pixels from the repair. This stops "
                          "the repair from turning a blurry face into a different person. 0 = off (default 1.0)")
+    ap.add_argument("--from-anchor", action="store_true",
+                    help="the repair starts from the --anchor frames (the video before AI clean-up and upscaling) "
+                         "instead of the AI-upscaled face, which keeps more of the face's real detail")
+    ap.add_argument("--half", action="store_true",
+                    help="Faster mode: run the face model at half precision on the graphics chip (about twice as fast; "
+                         "the faces differ by a fraction of a level)")
     ap.add_argument("--timeline", help="source frame slots, committed endpoint and scene cuts for this part")
     ap.add_argument("--state", help="file that carries face tracks from one batch of frames to the next")
     ap.add_argument("--anchor", help="folder with the same frames made by plain (non-AI) enlarging of the "
@@ -387,6 +491,8 @@ def repair(resources, argv, models):
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--stats", help="write a small JSON report here")
     args = ap.parse_args(argv)
+    if args.from_anchor and not args.anchor:
+        ap.error("--from-anchor requires --anchor")
     if args.anchor_size and (not args.anchor or min(args.anchor_size) <= 0):
         ap.error("--anchor-size requires --anchor and positive dimensions")
     if args.output:
@@ -431,7 +537,8 @@ def repair(resources, argv, models):
     # A worker serves a single video. Reuse the weights across parts,
     # but rebuild all per-frame and per-track state from this request.
     device = pick_device(torch, args.device)
-    key = (repo, str(device))
+    half = bool(args.half and str(device) == "mps")
+    key = (repo, str(device), half)
     if models.get("key") != key:
         models.clear()
         old_cwd = os.getcwd()
@@ -441,6 +548,8 @@ def repair(resources, argv, models):
             helper = helper_cls(1, face_size=512, crop_ratio=(1, 1), det_model="retinaface_resnet50",
                                 save_ext="png", use_parse=True, device=device)
             configure_face_parser(helper, device, torch)
+            if half and type(getattr(helper, "face_parse", None)).__name__ == "ParseNet":
+                helper.face_parse = half_parser(torch, helper.face_parse)
             models.update(key=key, registry=registry, helper=helper, gray=gray)
         finally:
             os.chdir(old_cwd)
@@ -538,6 +647,9 @@ def repair(resources, argv, models):
         del ckpt
         net.to(device)
         net.eval()
+        if half:
+            net.half()
+            net.quantize.get_codebook_feat = types.MethodType(codebook_feat, net.quantize)
         models["net"] = net
 
     # ---- pass 2: repair
@@ -567,15 +679,26 @@ def repair(resources, argv, models):
                 committed_repairs[ti] = prev[ti]
             restored = cv2.addWeighted(out, fb, face, 1.0 - fb, 0) if fb < 1.0 else out
             snapshot.add_restored_face(restored, face)
-        result = snapshot.paste_faces_to_input_image()
+        result = paste_faces(snapshot, np, cv2, torch)
         if result.shape[:2] != (h, w):
             result = cv2.resize(result, (w, h), interpolation=cv2.INTER_AREA)
         if args.output:
             path = os.path.join(args.output, os.path.basename(path))
+        if writer is None:
+            write(path, result)
+        else:
+            # Writing a frame takes as long as pasting its faces: it has its own thread.
+            if writing:
+                writing.pop().result()
+            writing.append(writer.submit(write, path, result))
+
+    def write(path, result):
         if not cv2.imwrite(path, result, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
             raise OSError(f"Could not write repaired frame {path}")
 
     worker = resources.enter_context(ThreadPoolExecutor(max_workers=1)) if device.type == "mps" else None
+    writer = resources.enter_context(ThreadPoolExecutor(max_workers=1)) if worker else None
+    writing = []
     pending = None
     start2 = time.monotonic()
     stream = None
@@ -612,12 +735,12 @@ def repair(resources, argv, models):
                 anchors = [cv2.warpAffine(aimg, M, helper.face_size, borderMode=cv2.BORDER_CONSTANT,
                                           borderValue=(135, 133, 132)) for M in helper.affine_matrices]
             predictions = []
-            for (_, _, _, fid, _), face in zip(todo, helper.cropped_faces):
+            for (_, _, _, fid, _), face, anchor in zip(todo, helper.cropped_faces, anchors):
+                if args.from_anchor and anchor is not None:
+                    face = anchor
                 tt = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
                 normalize(tt, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
-                with torch.inference_mode():
-                    out = net(tt.unsqueeze(0).to(device), w=fid, adain=True)[0]
-                    out = out.squeeze(0).float().clamp_(-1, 1).cpu().numpy()
+                out = face_model(torch, np, net, tt.unsqueeze(0).to(device), fid, half)
                 # Propagate failures to the outer retry instead of silently
                 # counting an unchanged or invalid prediction as repaired.
                 if not np.isfinite(out).all():
@@ -643,6 +766,8 @@ def repair(resources, argv, models):
             print(f"\r      faces: frame {done}/{n_fr}{speed}   ", end="", flush=True)
     if pending is not None:
         pending.result()
+    if writing:
+        writing.pop().result()
     print(f"\r      faces: repaired {faces_total} faces in {with_faces} of {n_fr} frames      ")
 
     helper.clean_all()

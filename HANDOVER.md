@@ -157,3 +157,18 @@ Faster now also speeds up noise removal at every size (`--quick` in restore.py, 
 - On Macs with 16 GB or more, pictures up to 1920×1088 go through SCUNet whole instead of in 768-pixel squares (about 5.5 GB). This also applies to the half-size picture of Faster on 4K.
 
 Measured on 3-second clips: 1m 46s → 1m 26s (720p made 1080p), 2m 58s → 2m 10s (1080p), 1m 18s → 1m 05s (4K). Default exports stayed byte-identical. SCUNet on the Neural Engine was not retried: the 17 December lab showed most of it runs on the processor there. Tests: tests/quick_clean.py. See experiments/quick.
+
+## Face repair from the source, 20 December
+
+With `--faces` and noise removal on, restore.py also writes each frame with the same brightness changes but no AI (`--plain`), and face_repair.py runs CodeFormer on those frames and keeps their shapes (`--from-anchor`). Before, both came from the cleaned frames, which noise removal had made smooth and waxy. The repaired face is still pasted into the upscaled frame with the same mixing. State key `face_source` keeps one way per job; jobs started earlier continue the old way. Not used with `--model video`.
+
+Measured against the true faces on six test clips (GarageBand lessons and iMovie themes, mild noise and compression): repair from the source was 0.3 to 0.5 dB more accurate than before on all five clips with repairable faces, with lower colour error and slightly less shimmer. Stronger mixing or stronger repair made faces less accurate. Lining up the previous frame's repair by motion did not reduce shimmer. Whole exports: piano face 27.56 → 27.81 dB with less shimmer, family close-up 25.31 → 25.33 dB, the same time as before. Tests: tests/face_source.py. See experiments/faces-source.
+
+## 1.8.2 build 18, 20 December
+
+All with Faster only, except the paste below:
+- The Neural Engine runs the upscaler's middle for more sizes and for x4plus. `faster.make_variant` writes copies of `tools/faster/body.mlmodelc` with other weights and sizes into `tools/faster/sizes` (checked by `made.json` checksums); `neural.swift` takes an optional height and width (rebuild it with swiftc into `tools/faster/neural`). Limits: the shared worker (x4 up to 720×576, x2 up to 1280×720), 128 pixels per side at the middle. State key `faster_sizes`: jobs begun earlier keep the old rule.
+- CodeFormer and the face parser at half precision (`--half` in face_repair.py, `codebook_feat`, `half_parser`). State key `face_half`.
+- `paste_faces` in face_repair.py replaces CodeFormer's paste: the same numbers on a band of rows around each face, plus a writer thread. Byte-identical, so it is used by default too.
+
+Exports of 3-second clips: 640×360 made 1080p 1m 43s → 52s, 854×480 1m 15s → 45s; with Repair faces 3m 09s → 1m 35s (piano), 3m 31s → 1m 47s (family). Dropped: face finding at half precision (landmarks moved up to 11 pixels), cleaning only changed areas (up to 0.3 dB worse). Tests: tests/faster_mode.py, tests/face_half.py. See experiments/speed2.

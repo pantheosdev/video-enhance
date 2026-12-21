@@ -307,6 +307,8 @@ def main(argv=None, models=None, on_clean=None):
     ap.add_argument("--tile", type=int, default=768)
     ap.add_argument("--half-size", action="store_true",
                     help="clean a half-size picture and put fine detail back (for 4K)")
+    ap.add_argument("--plain", help="also write each frame here with the same brightness changes but "
+                                     "without the AI clean-up (face repair starts from these)")
     ap.add_argument("--quick", action="store_true",
                     help="Faster mode: the graphics chip's own attention routine, and whole frames up to "
                          "about 1920x1080 on Macs with 16 GB or more")
@@ -336,6 +338,8 @@ def main(argv=None, models=None, on_clean=None):
         if len(tones) != len(frames):
             fail(f"Brightness list has {len(tones)} entries for {len(frames)} frames")
     os.makedirs(args.outdir, exist_ok=True)
+    if args.plain:
+        os.makedirs(args.plain, exist_ok=True)
 
     net = None
     device = torch.device("cpu")
@@ -386,7 +390,7 @@ def main(argv=None, models=None, on_clean=None):
         if args.quick and device.type == "mps" and enough_memory():
             tile = max(tile, WHOLE_FRAME)
 
-    def finish(dst, rgb, t, shadow_cleanup):
+    def finish(dst, rgb, t, shadow_cleanup, plain=False):
         if shadow_cleanup:
             rgb = calm_shadow_grain(np, cv2, rgb, shadow_cleanup)
         if t:
@@ -416,7 +420,7 @@ def main(argv=None, models=None, on_clean=None):
         with open(dst + ".part", "wb") as f:
             f.write(buf.tobytes())
         os.replace(dst + ".part", dst)
-        if on_clean is not None:
+        if on_clean is not None and not plain:
             on_clean(dst, out)
 
     # Overlap per-frame CPU work with MPS. One reader and one writer bound
@@ -435,8 +439,9 @@ def main(argv=None, models=None, on_clean=None):
         done = 0
         for i, path in enumerate(frames, 1):
             dst = os.path.join(args.outdir, os.path.basename(path))
+            plain = os.path.join(args.plain, os.path.basename(path)) if args.plain else None
             current, reader = reader, None
-            if os.path.exists(dst):
+            if os.path.exists(dst) and (plain is None or os.path.exists(plain)):
                 continue
             img = current.result() if current is not None else load(path)
             if pool and i < len(frames) and (args.half_size or img.size <= 3 * 1280 * 720):
@@ -448,6 +453,13 @@ def main(argv=None, models=None, on_clean=None):
             shadow_cleanup = t.get("shadow_grain", 0.0) if t else 0.0
             if shadow_cleanup:
                 rgb = clean_shadow_chroma(np, cv2, rgb, shadow_cleanup)
+            if plain is not None:
+                if pending is not None:
+                    pending.result()
+                    pending = None
+                finish(plain, rgb.copy(), t, shadow_cleanup, plain=True)
+                if os.path.exists(dst):         # reused from the part before: only the plain copy was missing
+                    continue
             # Clean first, then brighten: cleaning a dark picture and then lifting it keeps
             # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
             if net is not None:

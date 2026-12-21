@@ -23,6 +23,8 @@ jobs:
           ~/video-enhance/venv/bin/python tests/large_clean.py
           ~/video-enhance/venv/bin/python tests/combine_frames.py
           ~/video-enhance/venv/bin/python tests/quick_clean.py
+          ~/video-enhance/venv/bin/python tests/face_source.py
+          ~/video-enhance/venv/bin/python tests/face_half.py
       - name: Which optional ffmpeg filters this Mac has
         run: |
           for f in blockdetect vidstabdetect deshake zscale bwdif loudnorm; do printf "%s: " $f; ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}' | grep -qx $f && echo yes || echo no; done

@@ -150,7 +150,8 @@ class Export(unittest.TestCase):
             self.assertEqual(code, 0, text)
             return text
         self.assertNotIn("no effect", dry("--faster"))
-        self.assertIn("Faster has no effect here: it needs noise removal on.", dry("--faster", "--cleanup", "off"))
+        self.assertIn("Faster has no effect here: it needs noise removal or Repair faces on.", dry("--faster", "--cleanup", "off"))
+        self.assertNotIn("no effect", dry("--faster", "--cleanup", "off", "--faces"))
 
     @unittest.skipUnless(GPU and MODEL, "needs the graphics chip and the model")
     def test_one_look_per_job(self):

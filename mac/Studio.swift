@@ -1110,8 +1110,8 @@ struct Workspace: View {
                                  warning:"Zooms in a little, which trims the edges.")
                         option("Faster",Binding(get:{ studio.advanced.faster == true },
                                                 set:{ studio.advanced.faster = $0 ? true : nil }))
-                            .tip("Saves time whenever noise removal is on. Pictures differ very slightly.",
-                                 warning:"No effect when noise removal is off.")
+                            .tip("Saves time when noise removal or Repair faces is on. Pictures differ very slightly.",
+                                 warning:"No effect when both are off.")
                     }
                 }.padding(.horizontal,2).padding(.vertical,2)
             }

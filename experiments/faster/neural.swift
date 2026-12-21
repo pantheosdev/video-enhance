@@ -1,4 +1,4 @@
-// Runs the middle of the 2x upscaler on the Neural Engine for faster.py.
+// Runs the middle of the Real-ESRGAN upscaler on the Neural Engine for faster.py.
 // One byte in, one prediction, one byte out. The numbers travel through shared memory.
 import CoreML
 import Foundation
@@ -8,14 +8,17 @@ func stop(_ text:String) -> Never {
     exit(1)
 }
 let args = CommandLine.arguments
-guard args.count == 3, let fd = Int32(args[2]) else { stop("Expected a model and a file number") }
-let shape = [1,64,360,640], size = shape.reduce(1,*)*2
+// Optional height and width after the file number; 360 x 640 when left out.
+guard args.count == 3 || args.count == 5, let fd = Int32(args[2]) else { stop("Expected a model, a file number and optionally a size") }
+let h = args.count == 5 ? Int(args[3]) ?? 0 : 360, w = args.count == 5 ? Int(args[4]) ?? 0 : 640
+guard h > 0, w > 0 else { stop("Bad size") }
+let shape = [1,64,h,w], size = shape.reduce(1,*)*2
 guard let memory = mmap(nil,size,PROT_READ | PROT_WRITE,MAP_SHARED,fd,0), memory != MAP_FAILED else { stop("No shared memory") }
 do {
     let config = MLModelConfiguration()
     config.computeUnits = .cpuAndNeuralEngine
     let model = try MLModel(contentsOf:URL(fileURLWithPath:args[1]),configuration:config)
-    let strides = [64*360*640,360*640,640,1].map { NSNumber(value:$0) }
+    let strides = [64*h*w,h*w,w,1].map { NSNumber(value:$0) }
     let input = try MLMultiArray(dataPointer:memory,shape:shape.map { NSNumber(value:$0) },dataType:.float16,strides:strides)
     let features = try MLDictionaryFeatureProvider(dictionary:["picture":input])
     var byte:UInt8 = 0
