@@ -117,7 +117,7 @@ An open copy keeps running its old version after an update. Quit and reopen the 
 
 Rest the pointer on a control to see what it does and, where it matters, a warning. Tips are one or two short lines.
 
-**Faster** also uses the Neural Engine. It applies to 8-bit 1280×720 video made 1920×1080 with noise removal on, and has no effect on anything else. Estimate says so before you start, and the report says when it was used. Pictures differ very slightly from the standard export. It is off by default, is saved in presets and unfinished jobs, and switches to the standard way if it has a problem.
+**Faster** saves time whenever noise removal is on. 1280×720 video made 1920×1080 and 4K video gain the most. Without noise removal it has no effect. Estimate says so before you start, and the report says when it was used. Pictures differ very slightly from the standard export. It is off by default, is saved in presets and unfinished jobs, and switches to the standard way if it has a problem.
 
 Run `bash check-tips.sh` to list every hover tip the window shows.
 
@@ -136,3 +136,7 @@ If the list of unfinished exports can't be read, the app keeps the old file besi
 The review notes now say when something from the source is not in the export: extra sound tracks, subtitles, or sound that goes on after the picture ends.
 
 The smallest window is 730 points high.
+
+## Version 1.8.1
+
+**Faster** now speeds up noise removal at every size. Measured on the M6 with 3-second clips: 1m 46s → 1m 26s for 720p made 1080p, 2m 58s → 2m 10s for 1080p, 1m 18s → 1m 05s for 4K. The picture differs from the standard export by less than one brightness step in nearly every pixel. Exports with Faster off are unchanged.

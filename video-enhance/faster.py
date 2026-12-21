@@ -2,7 +2,7 @@
 
 Called by enhance.py with --faster. It handles one kind of job: 8-bit 1280x720 video, cleaned and made
 1920x1080 by Real-ESRGAN x2plus. Everything else, and any failure here, uses the standard path instead.
-Noise removal on 4K is separate: see half_clean in enhance.py and clean_half in restore.py.
+The rest of Faster mode is in restore.py (--quick, --half-size): see quick_clean and half_clean in enhance.py.
 """
 import os
 import platform

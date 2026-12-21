@@ -1658,11 +1658,12 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=No
     return None
 
 
-def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False):
+def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
     up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
-    half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back."""
+    half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back.
+    quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames)."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     c = plan["cleanup"]
@@ -1671,6 +1672,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False):
         args += ["--weights", SCUNET_WEIGHTS, "--strength", f"{c['strength']:.2f}"]
         if half:
             args.append("--half-size")
+        if quick:
+            args.append("--quick")
     if tones is not None and len({json.dumps(t) for t in tones}) > 1:
         tl = outdir.parent / "tones.json"
         tl.write_text(json.dumps(tones))
@@ -2287,6 +2290,7 @@ def time_breakdown(times, total):
 # more padding and setup work. Keep the older allowance for other models.
 EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 EST_COMBINE = 0.2
+FASTER_HALF, FASTER_CLEAN = 0.8, 0.28   # share of the clean-up time Faster saves
 
 
 def estimate_seconds(plan, window, W, H, base, out_fps):
@@ -2379,6 +2383,11 @@ def half_clean(plan, args):
                 and math.prod(plan["src_size"]) >= HALF_CLEAN_PIXELS)
 
 
+def quick_clean(plan, args):
+    """Faster mode: quicker noise removal, for any size."""
+    return bool(getattr(args, "faster", False) and (plan.get("cleanup") or {}).get("strength"))
+
+
 def combine_problem(plan):
     """Why Combine frames can't be used for this video, or None if it can."""
     if not (plan.get("cleanup") or {}).get("strength"):
@@ -2403,9 +2412,12 @@ def show_estimates(plan, window, base, out_fps, args, parent):
     duration = window["dur"]
     seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
     if half_clean(plan, args):
-        # Measured: 1.9 s against 7.2 s for a 4K frame
-        seconds -= 0.7 * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
-    elif getattr(args, "faster", False) and faster_problem(plan, args, True) is None:
+        # Measured with whole half-size frames: 33 s against 180 s of clean-up
+        seconds -= FASTER_HALF * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+    elif quick_clean(plan, args):
+        # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p
+        seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+    if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True) is None:
         # Measured: about 60% of the upscaling time is hidden behind the clean-up
         seconds -= 0.6 * EST_X2 * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if plan["faces"]:
@@ -2875,10 +2887,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         hints = setting_suggestions(plan, args)
         if getattr(args, "combine", False) and not plan.get("combine"):
             hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
-        if getattr(args, "faster", False) and not half_clean(plan, args):
-            reason = faster_problem(plan, args, True)
-            if reason:
-                hints = [f"Faster has no effect here: {reason}."] + hints[:2]
+        if getattr(args, "faster", False) and not quick_clean(plan, args):
+            hints = ["Faster has no effect here: it needs noise removal on."] + hints[:2]
         for hint in hints:
             say("  Suggestion · " + hint)
         say("\n  (--dry-run: nothing was processed)")
@@ -3028,14 +3038,21 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "half_clean" not in state:
         state["half_clean"] = half_clean(plan, args) and not state["done"]
     half = state["half_clean"]
+    if "quick_clean" not in state:
+        state["quick_clean"] = quick_clean(plan, args) and not state["done"]
+    brisk = state["quick_clean"]
     if half:
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
+    elif brisk:
+        say("      Faster mode: quicker noise removal.")
     quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
     if quick:
         reason = faster_problem(plan, args, images is not None)
         state["faster_used"] = quick = reason is None
         if reason:
-            say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
+            log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
+            if not brisk:
+                say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
     for ci, ch in enumerate(chunks):
         source_unchanged(src, st)
         cfile = work / f"chunk_{ci:05d}.mp4"
@@ -3090,13 +3107,13 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                              else [ch["start"] - head + i for i in range(count + head + tail)])
                     tones = phase_tones(plan, slots, base, window["start"])
                 tk = time.monotonic()
-                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up"):
+                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")
                     quick = False
                     state["faster_failed"] = True
                     save_state()
                 if not quick:
-                    restore(cur, tmp / "clean", plan, tones, images, half=half)
+                    restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk)
                 timer.add("clean", tk)
                 encoder.collect(wait=False)
                 shutil.rmtree(cur, ignore_errors=True)
@@ -3472,7 +3489,7 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
     if plan.get("combine"):
         done.append("frames combined with their neighbours")
     if cl.get("strength"):
-        done.append(f"AI compression and noise clean-up ({cl['level']}{', at half size' if state.get('half_clean') else ''})")
+        done.append(f"AI compression and noise clean-up ({cl['level']}{', at half size' if state.get('half_clean') else ', Faster' if state.get('quick_clean') else ''})")
     if plan["ai_model"] == "realbasicvsr" and not FALLBACK["vsr"]:
         done.append("video AI upscale (RealBasicVSR)")
     elif plan["ai_model"]:
@@ -3603,8 +3620,8 @@ def parse_args(argv):
     p.add_argument("--hevc10", action="store_true", default=argparse.SUPPRESS,
                    help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")
     p.add_argument("--faster", action="store_true", default=argparse.SUPPRESS,
-                   help="saves time with tiny picture differences, for 1280x720 video made 1920x1080 "
-                        "and for noise removal on 4K. Other videos use the standard way")
+                   help="saves time when noise removal is on, with tiny picture differences: about a quarter "
+                        "of the noise removal time, more on 4K and for 1280x720 video made 1920x1080")
     p.add_argument("--combine", action="store_true", default=argparse.SUPPRESS,
                    help="before noise removal, average each frame with its neighbours where they show the same "
                         "thing. Recovers real detail in noisy video. Takes a little longer")

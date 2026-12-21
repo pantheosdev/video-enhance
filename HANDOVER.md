@@ -149,3 +149,11 @@ Tests added: tests/large_clean.py, tests/combine_frames.py, more in tests/recove
 A 2-hour film (172,628 frames, plain resize, no AI) survived a Stop, a crash and a kill, reused its parts, and kept sound and picture within 5 ms of the source at 119 marks. Peak engine memory was 248 MB. Long jobs with the AI steps on, and network drives, are still untested.
 
 To go back, restore the files from saved-work/2026-12-20/pre-speed, remove combine.py, and copy its installed.app to ~/Applications.
+
+## 1.8.1 build 17, 20 December
+
+Faster now also speeds up noise removal at every size (`--quick` in restore.py, `quick_clean` in enhance.py, state key `quick_clean` so a resumed job keeps one look). Two changes, both only with Faster:
+- Window attention uses PyTorch's `scaled_dot_product_attention` (`FAST_ATTENTION` in restore_arch.py). Shifted windows on the last row and column are redone with the usual mask. The attention step is about 4 times faster; outputs differ by at most 0.14 of a level inside the network.
+- On Macs with 16 GB or more, pictures up to 1920×1088 go through SCUNet whole instead of in 768-pixel squares (about 5.5 GB). This also applies to the half-size picture of Faster on 4K.
+
+Measured on 3-second clips: 1m 46s → 1m 26s (720p made 1080p), 2m 58s → 2m 10s (1080p), 1m 18s → 1m 05s (4K). Default exports stayed byte-identical. SCUNet on the Neural Engine was not retried: the 17 December lab showed most of it runs on the processor there. Tests: tests/quick_clean.py. See experiments/quick.

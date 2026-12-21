@@ -17,11 +17,12 @@ jobs:
         run: ~/video-enhance/venv/bin/python tests/export_safety.py
       - name: Nearly full disk, external drive, folder names and damaged sources
         run: ENHANCE_TOOLS=~/video-enhance/tools ~/video-enhance/venv/bin/python tests/recovery_checks.py
-      - name: Slow processor, 4K clean-up and Combine frames
+      - name: Slow processor, Faster clean-up and Combine frames
         run: |
           export ENHANCE_TOOLS=~/video-enhance/tools
           ~/video-enhance/venv/bin/python tests/large_clean.py
           ~/video-enhance/venv/bin/python tests/combine_frames.py
+          ~/video-enhance/venv/bin/python tests/quick_clean.py
       - name: Which optional ffmpeg filters this Mac has
         run: |
           for f in blockdetect vidstabdetect deshake zscale bwdif loudnorm; do printf "%s: " $f; ffmpeg -hide_banner -filters 2>/dev/null | awk '{print $2}' | grep -qx $f && echo yes || echo no; done

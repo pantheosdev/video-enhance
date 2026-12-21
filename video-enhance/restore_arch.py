@@ -92,6 +92,26 @@ def _score_kernel():
     return None
 
 
+# Faster mode: the graphics chip's own attention routine. It rounds differently, by a few
+# thousandths of a brightness level inside the network, so it is used only when asked for.
+FAST_ATTENTION = False
+
+
+def _fast_attention(module, q, k, v, bias, h_windows, w_windows, shift):
+    """Window attention in one call. Shifted windows on the last row and column see pixels
+    from the far edge, so those few windows are redone with the usual mask."""
+    heads, b, windows = q.shape[:3]
+    output = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias.expand(heads, b, windows, 64, 64))
+    if shift:
+        edge = [*range((h_windows - 1) * w_windows, windows), *range(w_windows - 1, (h_windows - 1) * w_windows, w_windows)]
+        edge = torch.tensor(edge, device=q.device)
+        mask = module.generate_mask(h_windows, w_windows, module.window_size, shift)[:, :, edge]
+        mask = bias.expand(heads, b, len(edge), 64, 64).masked_fill(mask, float("-inf"))
+        output[:, :, edge] = nn.functional.scaled_dot_product_attention(q[:, :, edge], k[:, :, edge], v[:, :, edge],
+                                                                        attn_mask=mask)
+    return output
+
+
 def _split_windows(x, size, shift):
     if shift:
         x = torch.roll(x, shifts=(-shift, -shift), dims=(1, 2))
@@ -168,24 +188,31 @@ class WMSA(nn.Module):
             x = _split_windows(x, size, shift)
         qkv = self.embedding_layer(x)
         q, k, v = rearrange(qkv, 'b nw np (threeh c) -> threeh b nw np c', c=self.head_dim).chunk(3, dim=0)
-        sim = torch.einsum('hbwpc,hbwqc->hbwpq', q, k)
         bias = self.relative_embedding()[:, None, None]
-        fused = (library is not None and sim.is_contiguous() and bias.is_contiguous()
+        if FAST_ATTENTION and library is not None:
+            output = _fast_attention(self, q, k, v, bias, h_windows, w_windows, shift)
+            sim = None
+        else:
+            sim = torch.einsum('hbwpc,hbwqc->hbwpq', q, k)
+        fused = (sim is not None and library is not None and sim.is_contiguous() and bias.is_contiguous()
                  and sim.dtype == bias.dtype == torch.float16 and sim.numel() < 2**32)
         if fused:
             library.score(sim, bias, h_windows * w_windows, w_windows if shift else 0)
+        elif sim is None:
+            pass
         elif reuse:
             # Keep the two rounding steps and only write to the fresh scores.
             sim.mul_(self.scale).add_(bias)
         else:
             sim = sim * self.scale + bias
         # Using Attn Mask to distinguish different subwindows.
-        if not fused and self.type != 'W':
+        if sim is not None and not fused and self.type != 'W':
             attn_mask = self.generate_mask(h_windows, w_windows, self.window_size, shift=self.window_size//2)
             sim = sim.masked_fill_(attn_mask, float("-inf"))
 
-        probs = nn.functional.softmax(sim, dim=-1)
-        output = torch.einsum('hbwij,hbwjc->hbwic', probs, v)
+        if sim is not None:
+            probs = nn.functional.softmax(sim, dim=-1)
+            output = torch.einsum('hbwij,hbwjc->hbwic', probs, v)
         output = rearrange(output, 'h b w p c -> b w p (h c)')
         output = self.linear(output)
         if reorder and output.dtype == x.dtype and output.is_contiguous() and output.storage_offset() % 4 == 0:

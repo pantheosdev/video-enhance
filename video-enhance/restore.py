@@ -23,6 +23,7 @@ from contextlib import nullcontext
 import glob
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -223,9 +224,30 @@ def lift_dark_zones(np, cv2, rgb, z):
     return np.clip(out, 0.0, 1.0).astype(np.float32), float(np.percentile(gain, 99))
 
 
+WHOLE_FRAME = 1920     # Faster: pictures up to this long side, and 1088 high, in one piece (5.5 GB on the M6)
+
+
+def enough_memory():
+    try:
+        return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >= 16 * 1024**3
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def size_for(x, tile):
+    """The tile size to use for this picture: whole frames only up to about 1920x1088."""
+    if tile < WHOLE_FRAME:
+        return tile
+    h, w = x.shape[-2:]
+    if max(h, w) <= WHOLE_FRAME and h * w <= WHOLE_FRAME * 1088:
+        return WHOLE_FRAME
+    return 768
+
+
 def run_tiled(torch, net, x, tile, pad):
     """x: 1x3xHxW. Runs net on overlapping tiles so big frames fit in memory."""
     _, _, h, w = x.shape
+    tile = size_for(x, tile)
     if max(h, w) <= tile:
         return net(x)
     out = torch.zeros_like(x)
@@ -285,6 +307,9 @@ def main(argv=None, models=None, on_clean=None):
     ap.add_argument("--tile", type=int, default=768)
     ap.add_argument("--half-size", action="store_true",
                     help="clean a half-size picture and put fine detail back (for 4K)")
+    ap.add_argument("--quick", action="store_true",
+                    help="Faster mode: the graphics chip's own attention routine, and whole frames up to "
+                         "about 1920x1080 on Macs with 16 GB or more")
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
     args = ap.parse_args(argv)
@@ -353,6 +378,13 @@ def main(argv=None, models=None, on_clean=None):
             print("      clean-up: using the processor (slower)", flush=True)
     s = min(max(args.strength, 0.0), 1.0)
     clean = clean_half if args.half_size else run_tiled
+    tile = args.tile
+    if net is not None:
+        import restore_arch
+        # The worker stays open between parts, so set this every time
+        restore_arch.FAST_ATTENTION = bool(args.quick)
+        if args.quick and device.type == "mps" and enough_memory():
+            tile = max(tile, WHOLE_FRAME)
 
     def finish(dst, rgb, t, shadow_cleanup):
         if shadow_cleanup:
@@ -423,13 +455,13 @@ def main(argv=None, models=None, on_clean=None):
                 y = None
                 with torch.no_grad():
                     if net_half is not None:
-                        y = clean(torch, net_half, x if args.half_size else x.half(), args.tile, 32).float()
+                        y = clean(torch, net_half, x if args.half_size else x.half(), tile, 32).float()
                         if not torch.isfinite(y).all():
                             y = None
                     if y is None:
                         if net_half is not None:
                             net.to(device)
-                        y = clean(torch, net, x, args.tile, 32)
+                        y = clean(torch, net, x, tile, 32)
                     y = y.clamp_(0, 1)
                 y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
                 rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y

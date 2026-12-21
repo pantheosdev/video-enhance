@@ -287,3 +287,7 @@ All 40 hover tips were read back through the same call macOS uses on a hover, in
 ## 1.8.0 build 16, 20 December
 
 `check-queue.sh` now also interrupts two exports, forgets one, and confirms that only its hidden folder moved to the Trash. Control, queue, comparison, player and hover-tip checks (41 tips) passed before installation. Layout checked from a drawing at the smallest size.
+
+## 1.8.1 build 17, 20 December
+
+Control and hover-tip checks (41 tips) passed before installation. Default exports at 720p, 1080p and 4K were byte-identical to 1.8.0. Timings and comparisons are in experiments/quick/README.md.
