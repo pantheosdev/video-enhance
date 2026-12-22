@@ -553,7 +553,7 @@ def analyse_video(src, info, vs, window, args):
     ))
     if grays:
         sig = sorted(noise_sigma(g) for g in grays)
-        a["noise"] = sig[len(sig) // 2]
+        a["noise"], a["noise_peak"] = sig[len(sig) // 2], sig[-1]
     else:
         a["noise"] = 0.0
 
@@ -853,7 +853,9 @@ def setting_suggestions(plan, args):
         else:
             reason = "The source size or compression level suggests checking fine detail in a preview."
         verb = "Keep" if args.cleanup == level else "Try"
-        if args.cleanup == "auto":
+        if (plan.get("cleanup") or {}).get("left"):
+            pass        # Faster leaves this noise to its upscaler: the plan says so
+        elif args.cleanup == "auto":
             hints.append(f"Automatic noise removal selects {level.capitalize()}. {reason}")
         else:
             hints.append(f"{verb} {level.capitalize()} for noise removal. {reason}")
@@ -2700,6 +2702,31 @@ def light_upscale(plan, args):
         return False
 
 
+def leave_noise(plan, args):
+    """Faster mode: light noise in well-lit video is left to the lighter upscaler, which smooths it by itself
+    (1.14). About half the time. Measured on four real clips against the original, at 1.5x:
+    - noise below 1.8: as close or closer, at most 9% more flicker. From 2.1 on flicker could grow by a quarter and more.
+    - compression: as close or closer down to 0.04 bits a pixel, up to 0.6 dB worse below that.
+    Dark video keeps the separate step (23% more flicker without), and so does a full setting made by hand."""
+    c, a = plan.get("cleanup") or {}, plan["analysis"]
+    if not c.get("strength") or args.cleanup == "full" or plan.get("combine") or not light_upscale(plan, args):
+        return False
+    lifted = plan.get("tone") or plan.get("tone_phases") or plan.get("zones") or plan.get("shadow_grain")
+    bits = a.get("bpp")
+    if bits is not None and bits * CODEC_CREDIT.get(a.get("codec"), 1.0) < 0.06:
+        return False
+    return bool(not lifted and a["l_p90"] >= LIT_P90[0] and a["noise"] < 1.8 and a.get("noise_peak", 99) < 3
+                and block_score(a) < 2.2)
+
+
+def new_plan(src, info, args, window):
+    """The plan of a new job. It is saved with the job, so one that was begun before keeps its own."""
+    plan = build_plan(src, info, args, window)
+    if leave_noise(plan, args):
+        plan["cleanup"] = {"strength": None, "level": plan["cleanup"]["level"], "left": True}
+    return plan
+
+
 def quick_clean(plan, args):
     """Faster mode: quicker noise removal, for any size."""
     return bool(getattr(args, "faster", False) and (plan.get("cleanup") or {}).get("strength"))
@@ -3218,13 +3245,13 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         time_before = float(state.get("time_spent") or 0.0)
         say("  Picking up where the last run stopped.")
     elif args.dry_run:
-        plan = build_plan(str(src), info, args, window)
+        plan = new_plan(str(src), info, args, window)
         state = {"key": key, "plan": plan, "done": []}
     else:
         if state is not None or (work / "prep.done").exists():
             raise Stop("This export's saved progress can't be read, so it can't be resumed. Choose another output "
                        f"name to start again. The old parts are in {work}")
-        plan = build_plan(str(src), info, args, window)
+        plan = new_plan(str(src), info, args, window)
         state = {"key": key, "plan": plan, "done": []}
     if source_hash and not state.get("source_sha256"):
         # Also upgrade checkpoints written before source hashes were saved.
@@ -3256,6 +3283,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         step("each frame is combined with its neighbours first")
     if cl.get("strength"):
         step(f"AI clean-up of compression and noise: {cl['level']} (noise {a['noise']:.1f}{squeeze})")
+    elif cl.get("left"):
+        step(f"light noise ({a['noise']:.1f}{squeeze}) → left to Faster's upscaler, which smooths it by itself")
     else:
         step(f"noise level {a['noise']:.1f}{squeeze} → clean-up: {plan['denoise']}")
     if plan.get("tone_phases"):
@@ -3993,6 +4022,8 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
     cl = plan.get("cleanup") or {}
     if plan.get("combine"):
         done.append("frames combined with their neighbours")
+    if cl.get("left"):
+        done.append("light noise left to the upscaler, which smooths it by itself (Faster)")
     if cl.get("strength"):
         done.append(f"AI compression and noise clean-up ({cl['level']}{', at half size' if state.get('half_clean') else ', Faster' if state.get('quick_clean') else ''})")
     if plan["ai_model"] == "realbasicvsr" and not FALLBACK["vsr"]:

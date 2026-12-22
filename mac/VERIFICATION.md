@@ -339,3 +339,7 @@ The app changed only in its version and the tip of Faster. Tips, settings, queue
 ## 1.13.1 build 27, 22 December
 
 The app itself is unchanged apart from its version.
+
+## 1.14.0 build 28, 22 December
+
+The app itself is unchanged apart from its version. The tips, controls, queue and recovery checks pass.

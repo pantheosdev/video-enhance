@@ -328,3 +328,12 @@ On an M5 or later the Neural Engine's middle of the lighter upscaler is written 
 - Why only these sizes: how long macOS needs to prepare such a model can't be predicted. 4 to 6 seconds here, 100 for 640x360 in 4 strips, more than ten minutes for smaller pieces. Measure a size before adding it.
 
 Tests: tests/faster_mode.py (test_strips_only_at_measured_sizes, test_strips_give_the_same_numbers).
+
+## 1.14.0 build 28, 22 December: Faster leaves light noise to its upscaler
+
+The lighter upscaler smooths light noise by itself, so Faster skips the separate noise removal (SCUNet) for well-lit video with light noise. A 50-frame 720p export (made 1080p) with noise removal on took 24 s and now takes 13 (with Repair faces 40 and 27). Standard exports are unchanged.
+- The rule is `leave_noise` in enhance.py. It is decided once, in the plan of a new job (`new_plan`), so an unfinished job keeps the way it started.
+- Measured on four real clips made smaller, noisier and more compressed, then enlarged 1.5x and compared with the original. Measured noise below 1.8: as close or closer (up to 1 dB), at most 10% more flicker. From 2.1 on flicker could grow by a quarter, so the step stays. Compression: as close or closer down to about 0.04 bits a pixel; the limit is 0.06, after the codec's credit.
+- The step also stays for video that is dark or gets brightened, blocky video, Combine frames, the Video model, 4x on request, and Full noise removal chosen by hand.
+
+Tests: tests/light_noise.py.
