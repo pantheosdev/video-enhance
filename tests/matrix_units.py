@@ -119,12 +119,14 @@ class Export(unittest.TestCase):
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=0.5", "-pix_fmt",
                             "yuv420p", src], check=True)
 
-            # Without the Neural Engine's files the graphics chip upscales alone
+            # Without the Neural Engine's files the graphics chip upscales alone. First without the lighter upscaler
             tools = root / "tools"
             tools.mkdir()
             for item in enhance.TOOLS.iterdir():
-                if item.name != "faster":
+                if item.name not in ("faster", "upscale"):
                     (tools / item.name).symlink_to(item)
+            (tools / "upscale").mkdir()
+            (tools / "upscale" / enhance.ESR_TORCH_WEIGHTS.name).symlink_to(enhance.ESR_TORCH_WEIGHTS)
 
             def go(*extra):
                 r = subprocess.run([sys.executable, ENGINE / "enhance.py", "--cleanup", "off", "--scale", "2", "--overwrite",
@@ -138,6 +140,16 @@ class Export(unittest.TestCase):
             usual = (root / "out.mp4").read_bytes()
             self.assertIn("The result is the standard one", go("--faster"))
             self.assertEqual((root / "out.mp4").read_bytes(), usual)
+            if not enhance.LIGHT_WEIGHTS.exists():
+                return
+            # With it Faster has an effect, and normal exports stay as they were
+            (tools / "upscale" / enhance.LIGHT_WEIGHTS.name).symlink_to(enhance.LIGHT_WEIGHTS)
+            self.assertNotIn("no effect", go("--dry-run", "--faster"))
+            go()
+            self.assertEqual((root / "out.mp4").read_bytes(), usual)
+            self.assertNotIn("The result is the standard one", go("--faster"))
+            self.assertNotEqual((root / "out.mp4").read_bytes(), usual)
+            self.assertIn("realesr-general-x4v3", (root / "out.summary.txt").read_text())
 
     def test_unfinished_job_keeps_its_way(self):
         with tempfile.TemporaryDirectory() as folder:

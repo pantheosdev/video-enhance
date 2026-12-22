@@ -11,6 +11,7 @@ If the graphics chip can't be used, enhance.py goes back to the ncnn program.
 Usage:
   python upscale_esr.py IN_DIR OUT_DIR --weights RealESRGAN_x4plus.pth [--device auto]
   python upscale_esr.py IN_DIR OUT_DIR --weights RealESRGAN_x2plus.pth --scale 2
+  python upscale_esr.py IN_DIR OUT_DIR --weights realesr-general-x4v3.pth --light [--scale 2]
 """
 import argparse
 import glob
@@ -79,6 +80,7 @@ def main(argv=None, models=None):
                     help="don't use half precision on the graphics chip (slower; for checking)")
     ap.add_argument("--units", action="store_true",
                     help="on an M5 or later, run the network on the matrix units: about twice as fast")
+    ap.add_argument("--light", action="store_true", help="the weights are the lighter network's (Faster mode)")
     ap.add_argument("--fit", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     ap.add_argument("--mix", type=float, default=1.0)
     ap.add_argument("--free", action="store_true")
@@ -95,7 +97,7 @@ def main(argv=None, models=None):
         fail(f"A Python package is missing ({e.name}). Run install.sh again.")
 
     import esr_arch
-    from esr_arch import load_x4plus, pack_bgr
+    from esr_arch import load_light, load_x4plus, pack_bgr
     esr_arch.UNITS = args.units
 
     if not os.path.isfile(args.weights):
@@ -113,16 +115,16 @@ def main(argv=None, models=None):
         print("      upscaler: using the processor (slow)", flush=True)
     scale = args.scale
     tile = args.tile if args.tile is not None else (2000 if scale == 2 else 1000)
-    pad = args.pad if args.pad is not None else (160 if scale == 2 else 48)
+    pad = args.pad if args.pad is not None else (160 if scale == 2 and not args.light else 48)
     if scale == 2:
         # The 2x network folds each 2x2 block of pixels into one, so every piece it
         # gets must have even sides: tiles and their overlaps are kept even
         tile, pad = tile - tile % 2, pad + pad % 2
-    key = ("upscale", args.weights, device, args.full_precision, scale)
+    key = ("upscale", args.weights, device, args.full_precision, scale, args.light)
     if key not in models:
         try:
             half = device.type == "mps" and not args.full_precision
-            net = load_x4plus(args.weights, scale=scale, mapped=half)
+            net = load_light(args.weights, scale) if args.light else load_x4plus(args.weights, scale=scale, mapped=half)
             if not half:
                 net.to(device)
         except RuntimeError as e:

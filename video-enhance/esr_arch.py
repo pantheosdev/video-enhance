@@ -205,8 +205,8 @@ using namespace mpp::tensor_ops;
 #pragma METAL fp math_mode(relaxed)
 typedef device half *D;
 // What happens to a result: join the features, end a dense block, end a group of three, activation,
-// add the start, or the finished picture (three planes without a border).
-enum { GROW, BLOCK, GROUP, ACTIVATE, ADD, PICTURE };
+// add the start, the finished picture (three planes without a border), or activation with a slope for each value.
+enum { GROW, BLOCK, GROUP, ACTIVATE, ADD, PICTURE, SLOPE };
 // C values in, O out. A pixel takes `in` IN values and in `out` OUT.
 template<int C, int O, int IN, int OUT, int END> kernel void conv(D in, D weight, D bias, D out, D skip,
         constant uint &w, constant uint &h, constant uint &to, uint g [[threadgroup_position_in_grid]]) {
@@ -234,6 +234,7 @@ template<int C, int O, int IN, int OUT, int END> kernel void conv(D in, D weight
         if (END == GROW) out[at + to] = half(v > 0 ? v : v * 0.2f);
         else if (END == ACTIVATE) out[at] = half(v > 0 ? v : v * 0.2f);
         else if (END == ADD) out[at] = half(v + skip[at]);
+        else if (END == SLOPE) out[at] = half(v > 0 ? v : v * skip[p[0]]);
         else if (END == PICTURE) { if (p[0] < 3) out[(p[0] * h + y) * w + x + p[1]] = half(v); }
         else {
             const half r = half(v * 0.2f + in[at]);
@@ -247,6 +248,7 @@ CONV("grow0", 64, 32, 192, 192, GROW) CONV("grow1", 96, 32, 192, 192, GROW)
 CONV("grow2", 128, 32, 192, 192, GROW) CONV("grow3", 160, 32, 192, 192, GROW)
 CONV("block", 192, 64, 192, 192, BLOCK) CONV("group", 192, 64, 192, 192, GROUP)
 CONV("add", 64, 64, 192, 64, ADD) CONV("activate", 64, 64, 64, 64, ACTIVATE) CONV("picture", 64, 8, 64, 64, PICTURE)
+CONV("slope", 64, 64, 64, 64, SLOPE)
 // Every pixel four times. i counts the pixels of the larger picture.
 kernel void enlarge(device half4 *in, device half4 *out, constant uint &w, uint2 i [[thread_position_in_grid]]) {
     const uint from = (i.y / 2 + 1) * (w + 2) + i.x / 2 + 1, to = (i.y + 1) * (2 * w + 2) + i.x + 1;
@@ -367,6 +369,94 @@ class RRDBNet(nn.Module):
         feat = self.lrelu(self.conv_up1(F.interpolate(feat, scale_factor=2, mode="nearest")))
         feat = self.lrelu(self.conv_up2(F.interpolate(feat, scale_factor=2, mode="nearest")))
         return self.conv_last(self.lrelu(self.conv_hr(feat)))
+
+
+class Light(nn.Module):
+    """The lighter upscaler of Faster mode: realesr-general-x4v3 from the Real-ESRGAN project (its SRVGGNetCompact).
+    33 plain convolutions at the video's own size, then the pixels of the larger picture, added to the video's.
+    It was made for 4x. For 2x the last layer makes the average of each 2x2 pixels itself: less work, and in
+    tests closer to real footage than shrinking the 4x picture."""
+
+    def __init__(self, scale=4):
+        super().__init__()
+        self.scale = scale
+        self.first, self.bend = nn.Conv2d(3, 64, 3, 1, 1), nn.PReLU(64)
+        self.middle = nn.ModuleList(nn.Sequential(nn.Conv2d(64, 64, 3, 1, 1), nn.PReLU(64)) for _ in range(32))
+        self.last = nn.Conv2d(64, 3 * scale * scale, 3, 1, 1)
+        self.units = None
+
+    def start(self, x):
+        return self.bend(self.first(x))
+
+    def inside(self, features):
+        if UNITS and _metal_inference(self, features) and _light_kernels() is not None:
+            if self.units is None:
+                self.units = _LightUnits(self, _light_kernels())
+            return self.units(features)
+        for layer in self.middle:
+            features = layer(features)
+        return features
+
+    def finish(self, x, features):
+        return F.pixel_shuffle(self.last(features), self.scale) + F.interpolate(x, scale_factor=self.scale, mode="nearest")
+
+    def forward(self, x):
+        return self.finish(x, self.inside(self.start(x)))
+
+
+class _LightUnits:
+    """Light's middle on the matrix units, like _Units."""
+
+    def __init__(self, net, library):
+        self.library = library
+        self.layers = [(conv.weight.detach().permute(2, 3, 0, 1).flatten(0, 1).contiguous().half().to("mps"),
+                        conv.bias.detach().half().contiguous().to("mps"), bend.weight.detach().half().contiguous().to("mps"))
+                       for conv, bend in net.middle]
+
+    def __call__(self, features):
+        h, w = features.shape[2:]
+        x = features.new_zeros((h + 2, w + 2, 64))
+        x[1:-1, 1:-1] = features[0].permute(1, 2, 0)
+        y = torch.zeros_like(x)
+        groups = h * ((w + UNIT_TILE - 1) // UNIT_TILE)
+        for weight, bias, slope in self.layers:
+            self.library.slope(x, weight, bias, y, slope, w, h, 0, threads=groups * 32, group_size=32)
+            x, y = y, x
+        return x[1:-1, 1:-1].permute(2, 0, 1)[None].contiguous()
+
+
+@lru_cache(maxsize=1)
+def _light_kernels():
+    """The kernels if they make the same numbers as the usual way, or None."""
+    library = _unit_kernels()
+    if library is None:
+        return None
+    try:
+        with torch.random.fork_rng(devices=[]), torch.no_grad():
+            torch.manual_seed(2)
+            net = Light().eval()
+            del net.middle[3:]
+            x = torch.randn(1, 64, 21, 45)
+            usual = net.inside(x)
+            ours = _LightUnits(net, library)(x.half().to("mps")).float().cpu()
+            return library if float((ours - usual).abs().max()) < 0.01 * float(usual.abs().mean()) + 0.002 else None
+    except (RuntimeError, TypeError, AttributeError, ValueError):
+        return None
+
+
+def load_light(path, scale=4):
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    state = state.get("params_ema", state.get("params", state))
+    names = {"body.0": "first", "body.1": "bend", "body.66": "last"}
+    names.update({f"body.{2 + 2 * i + k}": f"middle.{i}.{k}" for i in range(32) for k in range(2)})
+    state = {f"{names[key.rpartition('.')[0]]}.{key.rpartition('.')[2]}": value.float() for key, value in state.items()}
+    if scale == 2:
+        for key in ("last.weight", "last.bias"):        # 3 colours x 4 rows x 4 columns, averaged in twos
+            v = state[key]
+            state[key] = v.reshape(3, 2, 2, 2, 2, *v.shape[1:]).mean((2, 4)).flatten(0, 2)
+    net = Light(scale)
+    net.load_state_dict(state, strict=True)
+    return net.eval()
 
 
 def load_x4plus(path, scale=4, *, mapped=False):

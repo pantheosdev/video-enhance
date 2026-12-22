@@ -26,6 +26,9 @@ W_BACKUP="49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb"
 # The main upscaler's model for PyTorch (same network as the ncnn program, faster on the graphics chip)
 X4_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth"
 W_X4="4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1"
+# The lighter upscaler that Faster uses
+LIGHT_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth"
+W_LIGHT="8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292"
 # AI clean-up of compression and noise (SCUNet, Apache-2.0)
 SCUNET_URL="https://github.com/cszn/KAIR/releases/download/v1.0/scunet_color_real_psnr.pth"
 W_SCUNET="fa78899ba2caec9d235a900e91d96c689da71c42029230c2028b00f09f809c2e"
@@ -205,6 +208,10 @@ download "$SCUNET_URL" "$TOOLS/restore/scunet_color_real_psnr.pth" "$W_SCUNET"
 mkdir -p "$TOOLS/upscale"
 if ! download_optional "$X4_URL" "$TOOLS/upscale/RealESRGAN_x4plus.pth" "$W_X4"; then
   info "Couldn't download the faster upscaler's model. Everything works, just slower."
+  info "To try again later, run install.sh again."
+fi
+if ! download_optional "$LIGHT_URL" "$TOOLS/upscale/realesr-general-x4v3.pth" "$W_LIGHT"; then
+  info "Couldn't download the lighter upscaler. Everything works; Faster will upscale more slowly."
   info "To try again later, run install.sh again."
 fi
 if ! download_optional "$VSR_URL" "$TOOLS/restore/RealBasicVSR_x4.pth" "$W_VSR"; then

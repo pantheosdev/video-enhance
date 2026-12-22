@@ -308,3 +308,15 @@ Tests: tests/faster_mode.py.
 - If the Neural Engine fails, the graphics chip takes over within the same frame.
 
 Tests: tests/face_half.py, tests/matrix_units.py.
+
+## 1.13.0 build 26, 22 December: a lighter upscaler in Faster
+
+With Faster, new jobs upscale with realesr-general-x4v3 from the Real-ESRGAN project (4.9 MB, BSD 3-Clause; the user approved the download and its use in Faster). Normal exports keep x2plus and x4plus. `Light` in esr_arch.py, `LightUpscaler` in faster.py, `--light` in upscale_esr.py, state key `light`: one network for the whole video, also when the Neural Engine or the graphics chip fails, and jobs begun before keep theirs. `--ai-4x` keeps x4plus. Without the file Faster works as in 1.12.0.
+- Whole exports with Faster on the M6, 1.12.0 against this: 640x360 made 1080p, 3 seconds, 36 → 9 s, with noise removal 40 → 14 s; 1280x720 made 1080p, 2 seconds, 24 → 14 s, with noise removal 31 → 26 s.
+- Closeness to real footage (shrunk, compressed, enlarged again): at 1.5x 33.5 to 33.6 dB against 33.1, at 3x the same. Flicker the same or less. At 1.5x fine detail is about 6% stronger than in the real footage. Very small text at 3x comes out a little worse, text and drawings at 1.5x better.
+- The network was made for 4x. For 2x its last layer is averaged over each 2x2 pixels beforehand: the same as shrinking the 4x picture by half, for less work, and closer to real footage than going from 4x straight to the size needed.
+- Without noise removal the graphics chip takes every second frame. With it, none.
+- At 1280x720 with noise removal the two chips compete for memory: noise removal alone 267 ms a frame, beside the lighter network 396. Writing the middle in 8 strips with 8 rows of overlap gives the same numbers and brought that to 344 in a trial; not built in. **Do not write a middle with hundreds of convolutions more** (8x4 tiles, 1024 of them): macOS's ANECompilerService worked on it for more than ten minutes, and until it ends no new model can be prepared. Models already prepared keep running.
+- Up to three pictures are now fitted and saved at the same time.
+
+Tests: tests/faster_mode.py (Light, SmallVideoLight). Experiments: experiments/light-upscaler.

@@ -1246,7 +1246,7 @@ struct Workspace: View {
                                  warning:"Zooms in a little, which trims the edges.")
                         option("Faster",Binding(get:{ studio.advanced.faster == true },
                                                 set:{ studio.advanced.faster = $0 ? true : nil }))
-                            .tip("Quicker upscaling, noise removal, faces and in-between frames. Pictures differ very slightly.",
+                            .tip("Quicker upscaling, noise removal, faces and in-between frames. Small details can differ.",
                                  warning:"No effect without any of these.")
                     }
                 }.padding(.horizontal,2).padding(.vertical,2)

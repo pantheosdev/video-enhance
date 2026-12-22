@@ -31,7 +31,7 @@ ARGS = argparse.Namespace(ai_mix=1.0, ai_free=False)
 
 
 def good(path):
-    return faster.X4_DIGEST if path == faster.WEIGHTS_X4 else faster.DIGESTS[path]
+    return {faster.WEIGHTS_X4: faster.X4_DIGEST, faster.LIGHT: faster.LIGHT_DIGEST}.get(path) or faster.DIGESTS[path]
 
 
 class Suitable(unittest.TestCase):
@@ -91,6 +91,37 @@ class Suitable(unittest.TestCase):
                 self.assertIn("size", faster.unsuitable(job(**change), ARGS, True, good, both=True))
             self.assertIn("8-bit", faster.unsuitable(job(analysis={"bits": 10}), ARGS, True, good, both=True))
         self.assertEqual(set(faster.SHARE), {(scale, clean) for scale in (2, 4) for clean in (True, False)})
+
+    def test_lighter_upscaler(self):
+        # Works at the video's own size, so also for odd sizes and 1280x720 made 4x
+        for change in ({}, dict(src_size=[1279, 719]), dict(src_size=[1280, 720], ai_model="realesrgan-x4plus", ai_scale=4),
+                       dict(src_size=[640, 360], ai_model="realesrgan-x4plus", ai_scale=4)):
+            self.assertIsNone(faster.unsuitable(job(**change), ARGS, True, good, light=True), change)
+        w, h = job()["src_size"]
+        self.assertEqual(faster.layout(job(), light=True), (2, faster.LIGHT, h, w))
+        for gb, fits in ((24, True), (16, False)):
+            with mock.patch.object(faster, "memory", lambda: gb):
+                hd = job(src_size=[1920, 1080], out_size=[3840, 2160])
+                self.assertEqual(faster.unsuitable(hd, ARGS, True, good, both=True, light=True) is None, fits, gb)
+        for change in (dict(src_size=[2560, 1440]), dict(src_size=[200, 120]), dict(analysis={"bits": 10}),
+                       dict(ai_model="realbasicvsr", ai_scale=4), dict(ai_model=None)):
+            self.assertIsNotNone(faster.unsuitable(job(**change), ARGS, True, good, light=True), change)
+        self.assertIn("damaged", faster.unsuitable(job(), ARGS, True, lambda p: "wrong" if p == faster.LIGHT else good(p), light=True))
+        self.assertIsNone(faster.unsuitable(job(), ARGS, True, lambda p: "wrong" if p == faster.LIGHT else good(p)))
+        self.assertEqual(set(faster.LIGHT_SHARE), {True, False})
+
+    @unittest.skipUnless(faster.LIGHT.exists(), "needs the lighter upscaler")
+    def test_when_the_lighter_upscaler_is_used(self):
+        on = argparse.Namespace(faster=True, ai_4x=False)
+        self.assertTrue(enhance.light_upscale(job(), on))
+        self.assertTrue(enhance.light_upscale(job(analysis={"bits": 10}, src_size=[3840, 2160]), on))
+        for args in (argparse.Namespace(ai_4x=False), argparse.Namespace(faster=False, ai_4x=False), argparse.Namespace(faster=True, ai_4x=True)):
+            self.assertFalse(enhance.light_upscale(job(), args))
+        for model in (None, "realbasicvsr", "realesrgan-x4plus-anime"):
+            self.assertFalse(enhance.light_upscale(job(ai_model=model), on))
+        for wrong in (Path("/nowhere"), Path(__file__)):        # missing or damaged: the larger upscaler
+            with mock.patch.object(enhance, "LIGHT_WEIGHTS", wrong):
+                self.assertFalse(enhance.light_upscale(job(), on))
 
     def test_damaged_or_missing_files(self):
         self.assertIn("damaged", faster.unsuitable(job(), ARGS, True, lambda p: "wrong"))
@@ -299,11 +330,79 @@ class Variants(unittest.TestCase):
 
 
 
+@unittest.skipUnless(faster.LIGHT.exists(), "needs the lighter upscaler")
+class Light(unittest.TestCase):
+    """The lighter upscaler against the published network, on every chip."""
+
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        from restore_arch import SRVGGNetCompact
+        y, x = np.mgrid[0:130, 0:194]
+        cls.frame = np.stack([(x * 2.6) % 256, (y * 3.9) % 256, ((x + y) * 1.7) % 256], -1).astype(np.uint8)
+        net = SRVGGNetCompact(num_conv=32, upscale=4)
+        net.load_state_dict(torch.load(faster.LIGHT, map_location="cpu", weights_only=True)["params"])
+        cls.x = torch.from_numpy(np.ascontiguousarray(cls.frame[:, :, ::-1].transpose(2, 0, 1))).float().div(255)[None]
+        with torch.no_grad():
+            big = net.eval()(cls.x)
+        cls.reference = {4: big, 2: torch.nn.functional.avg_pool2d(big, 2)}
+
+    def close(self, got, scale, limit=3):
+        want = np.rint(self.reference[scale][0].clamp(0, 1).numpy() * 255)[::-1].transpose(1, 2, 0)
+        self.assertEqual(got.shape, want.shape)
+        diff = np.abs(got.astype(int) - want)
+        self.assertLess(diff.mean(), 0.2)
+        self.assertLessEqual(diff.max(), limit)
+
+    def test_processor_makes_the_published_picture(self):
+        import torch
+        import esr_arch
+        for scale in (2, 4):
+            with torch.no_grad():
+                got = esr_arch.load_light(faster.LIGHT, scale)(self.x)
+            self.assertLess(float((got - self.reference[scale]).abs().max()), 1e-4)
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs a Mac")
+    def test_graphics_chip_and_tiles(self):
+        import cv2
+        import torch
+        import upscale_esr
+        if not torch.backends.mps.is_available():
+            self.skipTest("needs the graphics chip")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "in").mkdir()
+            cv2.imwrite(f"{d}/in/00000001.png", self.frame)
+            for scale in (2, 4):
+                for name, more in (("usual", []), ("units", ["--units"]), ("tiles", ["--units", "--tile", "80"])):
+                    upscale_esr.main([f"{d}/in", f"{d}/{name}{scale}", "--weights", str(faster.LIGHT), "--light", "--scale",
+                                      str(scale), "--device", "mps", "--require-gpu", *more], {})
+                    self.close(cv2.imread(f"{d}/{name}{scale}/00000001.png"), scale)
+
+    @unittest.skipUnless(sys.platform == "darwin" and faster.HELPER.exists() and faster.MODEL.exists(), "needs the Neural Engine")
+    def test_neural_engine(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(faster, "SIZES", Path(d)):
+            for scale in (2, 4):
+                model, shape = faster.prepare(job(src_size=[194, 130], ai_model=f"realesrgan-x{scale}plus", ai_scale=scale), True)
+                self.assertTrue(faster.variant_ok(model))
+                self.assertFalse(list(Path(d).glob("*.part")))
+                up = faster.LightUpscaler(scale, model, shape, units=True)
+                self.assertEqual(up.units is not None, enhance.matrix_units())
+                try:
+                    x, start = up.begin(self.frame)
+                    self.close(up.finish(x, up.middle(start)), scale)
+                    if up.units:
+                        self.close(up.alone(self.frame), scale)
+                finally:
+                    up.middle.proc.kill()
+
+
 @unittest.skipUnless(sys.platform == "darwin" and faster.unsuitable(
     job(src_size=[320, 180], out_size=[1280, 720], ai_model="realesrgan-x4plus", ai_scale=4), ARGS, True,
     enhance.digest) is None, "needs the Neural Engine and the Faster files")
 class SmallVideo(unittest.TestCase):
-    """A 320x180 video made 1280x720: the 4x upscaler with its middle on the Neural Engine."""
+    """A 320x180 video made 1280x720: the 4x upscaler with its middle on the Neural Engine. The lighter
+    upscaler's file is missing here, so this is also what happens then."""
+    light = False
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -316,8 +415,11 @@ class SmallVideo(unittest.TestCase):
         tools = self.root / "tools"
         (tools / "faster").mkdir(parents=True)
         for item in faster.TOOLS.iterdir():
-            if item.name != "faster":
+            if item.name not in ("faster", "upscale"):
                 (tools / item.name).symlink_to(item)
+        (tools / "upscale").mkdir()
+        for item in (faster.WEIGHTS_X4, *([faster.LIGHT] if self.light else [])):
+            (tools / "upscale" / item.name).symlink_to(item)
         for item in ("neural", "body.mlmodelc"):
             (tools / "faster" / item).symlink_to(faster.TOOLS / "faster" / item)
         self.env = dict(os.environ, ENHANCE_TOOLS=str(tools))
@@ -394,6 +496,73 @@ class SmallVideo(unittest.TestCase):
         self.assertEqual(digests, faster.DIGESTS)       # the helper itself isn't checked, so this gets as far as running it
         self.assertNotIn("Neural Engine", off("d.mp4", "--faster"))
         self.assertIn("Done:", (self.root / "d.summary.txt").read_text())
+
+
+@unittest.skipUnless(faster.LIGHT.exists(), "needs the lighter upscaler")
+class SmallVideoLight(SmallVideo):
+    """The same video with the lighter upscaler."""
+    light = True
+
+    def psnr(self, a, b):
+        text = subprocess.run(["ffmpeg", "-i", str(self.root / a), "-i", str(self.root / b), "-lavfi", "psnr", "-f", "null", "-"],
+                              capture_output=True, text=True).stderr
+        return float(text.split("average:")[1].split()[0])
+
+    def export(self, name, *extra, stop_after=None):
+        code, text = self.run_engine(self.root / name, *extra, stop_after=stop_after)
+        self.assertEqual(code, 130 if stop_after else 0, text[-3000:])
+        return text if stop_after else (self.root / name).with_suffix(".summary.txt").read_text()
+
+    def begun_before(self, name, *extra):
+        """Stop after the first part, then remove what 1.13 saves about its upscaler."""
+        self.export(name, "--faster", *extra, stop_after="part 2/4")
+        work, = self.root.glob(".enhance-*.work")
+        state = json.loads((work / "state.json").read_text())
+        self.assertTrue(state["done"] and state["light"])
+        del state["light"]
+        (work / "state.json").write_text(json.dumps(state))
+        return self.export(name, "--faster", *extra)
+
+    def test_faster_matches_and_resumes(self):
+        self.assertIn("realesrgan-x4plus", self.export("standard.mp4"))         # normal exports keep the larger one
+        report = self.export("whole.mp4", "--faster")
+        self.assertIn("realesr-general-x4v3", report)
+        self.assertIn("with the Neural Engine", report)
+        self.assertTrue((self.root / "tools/faster/sizes/light-180x320.mlmodelc/made.json").exists())
+        self.assertGreater(self.psnr("whole.mp4", "standard.mp4"), 26)          # other small details, the same video
+        self.export("c.mp4", "--faster", stop_after="part 3/4")
+        self.export("c.mp4", "--faster")
+        self.assertEqual((self.root / "c.mp4").read_bytes(), (self.root / "whole.mp4").read_bytes())
+        report = self.begun_before("b.mp4")
+        self.assertIn("realesrgan-x4plus", report)
+        self.assertNotIn("general", report)
+
+    @unittest.skipUnless(enhance.matrix_units(), "needs an M5 or later")
+    def test_without_noise_removal(self):
+        off = ("--cleanup", "off")
+        self.export("whole.mp4", "--faster", *off)
+        self.export("c.mp4", "--faster", *off, stop_after="part 3/4")
+        self.export("c.mp4", "--faster", *off)
+        self.assertEqual((self.root / "c.mp4").read_bytes(), (self.root / "whole.mp4").read_bytes())
+        # The Neural Engine fails: the graphics chip carries on with the same network, so the look stays
+        helper = self.root / "tools/faster/neural"
+        helper.unlink()
+        helper.write_text("#!/bin/sh\nexit 1\n")
+        helper.chmod(0o755)
+        report = self.export("d.mp4", "--faster", *off)
+        self.assertIn("realesr-general-x4v3", report)
+        self.assertNotIn("Neural Engine", report)
+        self.assertGreater(self.psnr("d.mp4", "whole.mp4"), 45)
+
+    def test_video_the_neural_engine_cannot_take(self):
+        """10-bit video goes through the graphics chip alone, also with the lighter network."""
+        deep = self.root / "deep.mov"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(self.src), "-t", "1", "-pix_fmt", "yuv422p10le", "-c:v", "prores_ks",
+                        str(deep)], check=True)
+        self.src = deep
+        report = self.export("e.mp4", "--faster", "--cleanup", "off")
+        self.assertIn("realesr-general-x4v3", report)
+        self.assertNotIn("Neural Engine", report)
 
 
 if __name__ == "__main__":

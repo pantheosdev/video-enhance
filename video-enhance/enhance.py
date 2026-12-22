@@ -45,6 +45,7 @@ RESTORE_SCRIPT = HERE / "restore.py"
 VSR_SCRIPT = HERE / "upscale_vsr.py"
 ESR_TORCH_SCRIPT = HERE / "upscale_esr.py"
 ESR_TORCH_WEIGHTS = TOOLS / "upscale" / "RealESRGAN_x4plus.pth"
+LIGHT_WEIGHTS = TOOLS / "upscale" / "realesr-general-x4v3.pth"      # Faster: the lighter upscaler
 # Up to this much enlargement the 2x network is used: about 4x faster, and on test clips
 # it kept faces at least as well (a 4x result shrunk this much gains nothing over it)
 ESR_X2_MAX = 2.25
@@ -1742,6 +1743,8 @@ def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps", images=Non
            "--scale", str(scale), "--device", device] + (["--require-gpu"] if device == "mps" else [])
     if FALLBACK.get("units") and device == "mps":
         cmd.append("--units")
+    if FALLBACK.get("light"):
+        cmd.append("--light")
     if fit:
         width, height, mix, free = fit
         cmd += ["--fit", str(width), str(height), "--mix", str(mix)]
@@ -1789,11 +1792,14 @@ def upscale(indir, outdir, model, scale, images=None, fit=None):
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     torch_weights = {"realesrgan-x4plus": ESR_TORCH_WEIGHTS, "realesrgan-x2plus": BACKUP_WEIGHTS}.get(model)
+    light = bool(torch_weights and FALLBACK.get("light"))
+    if light:
+        torch_weights = LIGHT_WEIGHTS
     if (torch_weights and not FALLBACK["esr_torch"] and not FALLBACK["esr"]
             and torch_weights.exists() and ESR_TORCH_SCRIPT.exists()):
         if upscale_torch_esr(indir, outdir, n, torch_weights, scale, images=images, fit=fit):
             return bool(fit)
-    if (model == "realesrgan-x2plus" and not FALLBACK["esr"] and not FALLBACK.get("esr_cpu_failed")
+    if ((model == "realesrgan-x2plus" or light) and not FALLBACK["esr"] and not FALLBACK.get("esr_cpu_failed")
             and torch_weights.exists() and ESR_TORCH_SCRIPT.exists()):
         # The same network on the processor: the same picture, just slower. (The ncnn
         # program has only the 4x network, which draws a little more of its own detail.)
@@ -1907,7 +1913,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
         up.mkdir()
         import faster
         try:
-            model, shape = faster.prepare(plan)
+            light = bool(FALLBACK.get("light"))
+            model, shape = faster.prepare(plan, light)
         except (OSError, RuntimeError, ValueError, KeyError) as e:
             log(f"Faster: could not prepare the Neural Engine copy: {e}")
             remove_tree(up)
@@ -1915,7 +1922,10 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             return False
         job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
         if FALLBACK.get("units"):
-            job["units"], job["share"] = True, faster.SHARE[plan["ai_scale"], bool(c.get("strength"))]
+            clean = bool(c.get("strength"))
+            job["units"], job["share"] = True, faster.LIGHT_SHARE[clean] if light else faster.SHARE[plan["ai_scale"], clean]
+        if light:
+            job["light"] = True
         cmd = [str(c) for c in args[1:]] + ["--device", "mps", "--faster-job", json.dumps(job)]
         log("\nfaster " + " ".join(cmd))
         with open(LOG, "a") as lf:
@@ -2564,6 +2574,7 @@ def time_breakdown(times, total):
 EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 EST_COMBINE = 0.2
 FASTER_HALF, FASTER_CLEAN = 0.88, 0.6   # share of the clean-up time Faster saves
+EST_LIGHT = 0.25        # Faster's lighter upscaler, for 2x and 4x: 0.18 to 0.21 s for a 720p frame
 UNITS_SAVE = 0.45       # share of the upscaling time the matrix units save
 
 
@@ -2678,6 +2689,17 @@ def quick_upscale(plan, args):
     return bool(matrix_units() and plan.get("ai_model") in ("realesrgan-x2plus", "realesrgan-x4plus"))
 
 
+def light_upscale(plan, args):
+    """Faster mode: the lighter upscaler (1.13), about three times as fast at 2x and more at 4x."""
+    if not getattr(args, "faster", False) or args.ai_4x or plan.get("ai_model") not in ("realesrgan-x2plus", "realesrgan-x4plus"):
+        return False
+    try:
+        import faster
+        return digest(LIGHT_WEIGHTS) == faster.LIGHT_DIGEST
+    except (ImportError, OSError):
+        return False
+
+
 def quick_clean(plan, args):
     """Faster mode: quicker noise removal, for any size."""
     return bool(getattr(args, "faster", False) and (plan.get("cleanup") or {}).get("strength"))
@@ -2694,13 +2716,13 @@ def combine_problem(plan):
     return None
 
 
-def faster_problem(plan, args, shared_worker, sizes=True, both=False):
+def faster_problem(plan, args, shared_worker, sizes=True, both=False, light=False):
     """Why Faster mode can't be used for this job, or None if it can."""
     try:
         import faster
     except ImportError:
         return "its files are missing or damaged"
-    return faster.unsuitable(plan, args, shared_worker, digest, sizes, both)
+    return faster.unsuitable(plan, args, shared_worker, digest, sizes, both, light)
 
 
 def show_estimates(plan, window, base, out_fps, args, parent):
@@ -2714,7 +2736,10 @@ def show_estimates(plan, window, base, out_fps, args, parent):
         # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p, then 30%
         # less in one pass and 24% less by windows
         seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
-    if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True, both=quick_upscale(plan, args)) is None:
+    if light_upscale(plan, args):
+        rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
+        seconds -= (rate - EST_LIGHT) * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+    elif getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True, both=quick_upscale(plan, args)) is None:
         # The Neural Engine. Measured: about 60% of the upscaling time is hidden behind the clean-up, or saved
         # by sharing the frames when there is none
         rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
@@ -3252,7 +3277,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
         kind = "video AI upscale, uses neighbouring frames" if plan["ai_model"] == "realbasicvsr" else "AI upscale"
-        step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({plan['ai_model']})"
+        step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({LIGHT_WEIGHTS.stem if light_upscale(plan, args) else plan['ai_model']})"
              + ("; AI draws freely (--ai-free)" if args.ai_free else "; kept to the video's own shapes and detail"))
     elif (W, H) != tuple(plan["src_size"]):
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
@@ -3287,6 +3312,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
         quick_motion = plan["interp"] and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS
         if (getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not quick_motion
+                and not light_upscale(plan, args)
                 and faster_problem(plan, args, True, both=quick_upscale(plan, args)) is not None):
             hints = ["Faster has no effect here: it needs noise removal, Repair faces, in-between frames"
                      + (" or AI upscaling of video up to 1920×1088." if matrix_units() else ".")] + hints[:2]
@@ -3476,6 +3502,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "units" not in state:
         state["units"] = quick_upscale(plan, args) and not state["done"]
     FALLBACK["units"] = state["units"]
+    # The lighter upscaler draws small details a little differently: one look for the whole video (1.13)
+    if "light" not in state:
+        state["light"] = light_upscale(plan, args) and not state["done"]
+    FALLBACK["light"] = state["light"]
     # Both chips together for 1080p and without noise removal (1.11)
     if "both_chips" not in state:
         state["both_chips"] = bool(getattr(args, "faster", False) and state["units"] and not state["done"])
@@ -3494,11 +3524,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
     if quick:
         shared = both_networks if state["both_chips"] else images
-        reason = faster_problem(plan, args, shared is not None, state["faster_sizes"], state["both_chips"])
+        reason = faster_problem(plan, args, shared is not None, state["faster_sizes"], state["both_chips"], state["light"])
         state["faster_used"] = quick = reason is None
         if reason:
             log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
-            if not brisk and not (state["apple_motion"] and motion) and not plan["faces"]:
+            if not brisk and not state["light"] and not (state["apple_motion"] and motion) and not plan["faces"]:
                 say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
     for ci, ch in enumerate(chunks):
         source_unchanged(src, st)
@@ -3968,10 +3998,10 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
     if plan["ai_model"] == "realbasicvsr" and not FALLBACK["vsr"]:
         done.append("video AI upscale (RealBasicVSR)")
     elif plan["ai_model"]:
-        m = plan["ai_model"]
+        m = LIGHT_WEIGHTS.stem if state.get("light") else plan["ai_model"]
         done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else
                     f"AI upscale ({m}, on the processor)" if FALLBACK["esr_cpu"] else
-                    f"AI upscale ({ncnn_model(m) if (m == 'realbasicvsr' or FALLBACK['esr_torch']) else m})")
+                    f"AI upscale ({ncnn_model(plan['ai_model']) if (m == 'realbasicvsr' or FALLBACK['esr_torch']) else m})")
     if plan["ai_model"]:
         done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
                      else ", kept to the video's own shapes and detail")

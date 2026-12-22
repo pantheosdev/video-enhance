@@ -4,6 +4,9 @@ Called by enhance.py with --faster, for 8-bit video cleaned and upscaled by Real
 The middle (23 blocks) is a compiled Core ML model. The one in tools/faster is x2plus for 1280x720 video;
 other sizes, and x4plus, are copies of it with other numbers (make_variant), built once and checked by
 checksum. Anything else, and any failure here, uses the standard path instead.
+From 1.13 Faster mode upscales with a lighter network, realesr-general-x4v3 (LightUpscaler). Its middle is
+written for the Neural Engine at the size needed (write_light). The larger ones stay for jobs begun before,
+and for when its file is missing.
 The rest of Faster mode is in restore.py (--quick, --half-size): see quick_clean and half_clean in enhance.py.
 """
 import hashlib
@@ -25,6 +28,8 @@ from pathlib import Path
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", Path(__file__).resolve().parent / "tools"))
 WEIGHTS = TOOLS / "backup" / "RealESRGAN_x2plus.pth"
 WEIGHTS_X4 = TOOLS / "upscale" / "RealESRGAN_x4plus.pth"
+LIGHT = TOOLS / "upscale" / "realesr-general-x4v3.pth"
+LIGHT_DIGEST = "8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292"
 HELPER = TOOLS / "faster" / "neural"
 MODEL = TOOLS / "faster" / "body.mlmodelc"
 SIZES = TOOLS / "faster" / "sizes"      # variants made on this Mac
@@ -35,6 +40,8 @@ SHAPE = (1, 64, 360, 640)
 # without noise removal 0.53 -> 0.35 s (1280x720 made 2x), 1.21 -> 0.82 (1920x1080 2x), 0.50 -> 0.33 (640x360 4x).
 # With noise removal 640x360 made 4x gains as well. At 2x cleaning keeps the graphics chip busy: every share was slower.
 SHARE = {(2, True): 0, (4, True): 1 / 4, (2, False): 1 / 4, (4, False): 1 / 4}      # (scale, with noise removal)
+LIGHT_SHARE = {True: 0, False: 1 / 2}      # the same for the lighter network: with and without noise removal
+WRITERS = 3             # pictures fitted and saved at the same time
 AHEAD = 3               # frames that may wait for the Neural Engine then
 REPLY_SECONDS = 300     # the first prediction also prepares the model, longer for a new size
 DIGESTS = {
@@ -46,12 +53,14 @@ X4_DIGEST = "4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1"
 MODELS = {"realesrgan-x2plus": 2, "realesrgan-x4plus": 4}
 
 
-def layout(plan):
+def layout(plan, light=False):
     """(scale, weights, height, width) of the middle for this job, or None."""
     scale = MODELS.get(plan.get("ai_model"))
     if scale is None:
         return None
     w, h = plan["src_size"]
+    if light:
+        return scale, LIGHT, h, w
     if scale == 2:
         if w % 2 or h % 2:
             return None
@@ -126,6 +135,28 @@ def make_variant(scale, weights, h, w, dest):
     os.replace(tmp, dest)
 
 
+def write_light(h, w, dest):
+    """The lighter network's middle for pictures of this size: 32 convolutions, each with its own slopes."""
+    import torch
+    from neural_faces import Program
+    state = torch.load(LIGHT, map_location="cpu", weights_only=True)["params"]
+    p = Program((1, 64, h, w))
+    x = "picture"
+    for i in range(2, 66, 2):
+        x = p.conv(x, state[f"body.{i}.weight"].numpy(), state[f"body.{i}.bias"].numpy(), border=(1, 1, 1, 1))
+        x = p.alone("prelu", x, alpha=p.weight(state[f"body.{i + 1}.weight"].numpy()))
+    p.step("add", p.shapes[x], name="result", x=x, y=p.half(0))
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        p.save(tmp, "result")
+        (tmp / "made.json").write_text(json.dumps({f: _sha(tmp / f) for f in VARIANT_FILES}))
+        shutil.rmtree(dest, ignore_errors=True)
+        os.replace(tmp, dest)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def variant_ok(path):
     try:
         made = json.loads((path / "made.json").read_text())
@@ -157,16 +188,19 @@ def prune(keep):
             pass
 
 
-def prepare(plan):
+def prepare(plan, light=False):
     """Make sure the middle for this job exists. Returns its model path and shape."""
-    found = layout(plan)
+    found = layout(plan, light)
     if found is None:
         raise ValueError("no Neural Engine upscaler for this job")
     scale, weights, h, w = found
-    path = model_path(scale, h, w)
+    path = SIZES / f"light-{h}x{w}.mlmodelc" if light else model_path(scale, h, w)
     if path != MODEL and not variant_ok(path):
         SIZES.mkdir(parents=True, exist_ok=True)
-        make_variant(scale, weights, h, w, path)
+        if light:
+            write_light(h, w, path)
+        else:
+            make_variant(scale, weights, h, w, path)
         if not variant_ok(path):
             raise RuntimeError("the Neural Engine copy could not be checked")
     if path != MODEL:
@@ -191,19 +225,21 @@ def large(plan):
     return 1280 * 720 < w * h <= 1920 * 1088 and MODELS.get(plan.get("ai_model")) == 2
 
 
-def unsuitable(plan, args, shared_worker, digest, sizes=True, both=False):
+def unsuitable(plan, args, shared_worker, digest, sizes=True, both=False, light=False):
     """Why this job has to use the standard path, or None if Faster can do it.
     sizes=False: a job begun before other sizes and the 4x upscaler were added keeps the old rule.
-    both: with matrix units, also 1080p and video without noise removal (1.11)."""
+    both: with matrix units, also 1080p and video without noise removal (1.11).
+    light: with the lighter network, which works at the video's own size for 2x and for 4x (1.13)."""
     if sys.platform != "darwin" or platform.machine() != "arm64":
         return "it needs a Mac with Apple silicon"
     if not sizes and (tuple(plan["src_size"]) != (1280, 720) or tuple(plan["out_size"]) != (1920, 1080)):
         return "it only helps 1280×720 video made 1920×1080, and noise removal on 4K"
-    found = layout(plan)
+    found = layout(plan, light)
     if MODELS.get(plan.get("ai_model")) is None or args.ai_mix != 1 or args.ai_free:
         return "it needs the standard upscaling settings"
-    wide = both and large(plan) and memory() >= 24
-    if found is None or found[2] * found[3] > 720 * 576 and not wide or min(found[2:]) < 128:
+    w, h = plan["src_size"]
+    wide = both and (large(plan) or light and w * h <= 1920 * 1088) and memory() >= 24
+    if found is None or found[2] * found[3] > (1280 * 720 if light else 720 * 576) and not wide or min(found[2:]) < 128:
         return "this video size isn't supported"
     if plan["analysis"].get("bits", 8) > 8:
         return "it only does 8-bit video"
@@ -214,7 +250,7 @@ def unsuitable(plan, args, shared_worker, digest, sizes=True, both=False):
     try:
         if not os.access(HELPER, os.X_OK) or any(digest(p) != want for p, want in DIGESTS.items()):
             return "its files are missing or damaged"
-        if found[0] == 4 and digest(WEIGHTS_X4) != X4_DIGEST:
+        if light and digest(LIGHT) != LIGHT_DIGEST or not light and found[0] == 4 and digest(WEIGHTS_X4) != X4_DIGEST:
             return "its files are missing or damaged"
     except OSError:
         return "its files are missing or damaged"
@@ -319,6 +355,52 @@ class SplitUpscaler:
         return out
 
 
+class LightUpscaler:
+    """The lighter network, used like SplitUpscaler. The layers at both ends work in full precision on Metal."""
+
+    def __init__(self, scale, model, shape, units=False):
+        import torch
+        import esr_arch
+        self.torch, self.size = torch, shape[2:]
+        self.middle = NeuralEngine(model, shape)
+        self.net = esr_arch.load_light(str(LIGHT), scale).to("mps")
+        kernels = esr_arch._light_kernels() if units else None
+        self.units = None if kernels is None else esr_arch._LightUnits(self.net, kernels)
+        del self.net.middle
+
+    def read(self, bgr):
+        import numpy as np
+        if bgr.shape != (*self.size, 3) or bgr.dtype != np.uint8:
+            raise ValueError("Unexpected frame for the Neural Engine upscaler")
+        rgb = np.ascontiguousarray(bgr[:, :, ::-1].transpose(2, 0, 1))
+        x = self.torch.from_numpy(rgb).unsqueeze(0).to("mps").float().div_(255)
+        return x, self.net.start(x).half().contiguous()
+
+    def begin(self, bgr):
+        with self.torch.no_grad():
+            x, features = self.read(bgr)
+            return x, features.cpu().numpy()
+
+    def alone(self, bgr):
+        """The whole network on the graphics chip."""
+        with self.torch.no_grad():
+            x, features = self.read(bgr)
+            return self.picture(x, self.units(features))
+
+    def finish(self, x, middle):
+        with self.torch.no_grad():
+            return self.picture(x, self.torch.from_numpy(middle).to("mps"))
+
+    def picture(self, x, features):
+        torch = self.torch
+        rgb = self.net.finish(x, features.float())
+        good = torch.isfinite(rgb).all()
+        out = rgb[0].clamp_(0, 1).mul_(255).round_().byte().flip(0).permute(1, 2, 0).contiguous().cpu().numpy()
+        if not good.item():
+            raise RuntimeError("The upscaler returned broken numbers")
+        return out
+
+
 def save(cleaned, upscaled, target, size=(1920, 1080)):
     import cv2
     from faithful import fit_frame
@@ -333,18 +415,18 @@ def save(cleaned, upscaled, target, size=(1920, 1080)):
 
 class Pipeline:
     """Takes cleaned frames in order. All Metal work stays on the calling thread: the next frame's middle
-    starts on the Neural Engine before the previous frame is finished, and saving has its own thread.
+    starts on the Neural Engine before the previous frame is finished, and saving has its own threads.
     share: the part of the frames that the graphics chip upscales alone, spread evenly."""
 
     def __init__(self, upscaler, folder, size=(1920, 1080), share=0):
         self.upscaler, self.folder, self.size, self.share = upscaler, folder, size, share
-        self.waiting, self.saving, self.alone = deque(), None, False
-        self.neural, self.writer = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=1)
+        self.waiting, self.saving, self.alone = deque(), deque(), False
+        self.neural, self.writer = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=WRITERS)
 
     def store(self, cleaned, upscaled, target):
-        if self.saving is not None:
-            self.saving.result()
-        self.saving = self.writer.submit(save, cleaned, upscaled, target, self.size)
+        while len(self.saving) >= WRITERS or self.saving and self.saving[0].done():
+            self.saving.popleft().result()
+        self.saving.append(self.writer.submit(save, cleaned, upscaled, target, self.size))
 
     def drain(self, keep=0):
         """Finish the oldest frames until `keep` are left, and any more that are ready."""
@@ -371,8 +453,8 @@ class Pipeline:
     def close(self):
         try:
             self.drain()
-            if self.saving is not None:
-                self.saving.result()
+            while self.saving:
+                self.saving.popleft().result()
         finally:
             self.neural.shutdown(wait=True)
             self.writer.shutdown(wait=True)
@@ -394,9 +476,12 @@ def process(argv, restore, models):
     if models.get("faster_key") != key:
         models.pop("faster", None)
         models.pop("faster_last", None)
-        weights = WEIGHTS if job["scale"] == 2 else WEIGHTS_X4
-        models["faster"] = SplitUpscaler(job["scale"], weights, Path(job["model"]), tuple(job["shape"]),
-                                          job.get("units", False))
+        if job.get("light"):
+            models["faster"] = LightUpscaler(job["scale"], Path(job["model"]), tuple(job["shape"]), job.get("units", False))
+        else:
+            weights = WEIGHTS if job["scale"] == 2 else WEIGHTS_X4
+            models["faster"] = SplitUpscaler(job["scale"], weights, Path(job["model"]), tuple(job["shape"]),
+                                              job.get("units", False))
         models["faster_key"] = key
         print("      Faster mode: using the Neural Engine", flush=True)
     # A part usually ends with the frame that starts the next one. Reuse it only if the input is identical.
