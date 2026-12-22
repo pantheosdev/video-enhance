@@ -47,7 +47,7 @@ def _esr_kernels():
         kernels.residual(y, skip)
         if torch.equal(y, x * 0.2 + skip):
             return kernels
-    except (RuntimeError, TypeError, AttributeError):
+    except (RuntimeError, TypeError, AttributeError, SyntaxError):
         # Other PyTorch builds may lack support for runtime Metal shaders.
         pass
     return None
@@ -101,7 +101,7 @@ def _pixel_kernel():
         x[0, -1, -1, -1] = float("nan")
         if _pack(library.pack_bgr, x) is None:
             return library.pack_bgr
-    except (AttributeError, RuntimeError, TypeError):
+    except (AttributeError, RuntimeError, TypeError, SyntaxError):
         pass
     return None
 

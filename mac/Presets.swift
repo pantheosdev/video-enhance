@@ -168,6 +168,7 @@ struct PresetSheet: View {
                 TextField("Preset name",text:$studio.presetName).textFieldStyle(.roundedBorder)
                     .onSubmit { studio.savePreset() }
                 Button("Save Current Settings",action:studio.savePreset)
+                    .tip("Keep the picture settings you chose under this name.")
                     .disabled(studio.presetsReadOnly || studio.nameProblem(studio.presetName) != nil)
             }
             if !studio.presetName.isEmpty, let message = studio.nameProblem(studio.presetName) {
@@ -190,10 +191,10 @@ struct PresetSheet: View {
                                 Button("Apply") {
                                     studio.applyPreset(preset)
                                     studio.showPresets = false
-                                }.disabled(!preset.settings.supported)
+                                }.tip("Use these settings for the open video.").disabled(!preset.settings.supported)
                                 Button(role:.destructive) { studio.removingPreset = preset } label: {
                                     Image(systemName:"trash")
-                                }.accessibilityLabel("Remove "+preset.name)
+                                }.accessibilityLabel("Remove "+preset.name).tip("Delete this preset. Your videos are kept.")
                             }
                         }
                     }.padding(3)
@@ -201,7 +202,7 @@ struct PresetSheet: View {
             }
             HStack {
                 Spacer()
-                Button("Done") { studio.showPresets = false }.keyboardShortcut(.cancelAction)
+                Button("Done") { studio.showPresets = false }.keyboardShortcut(.cancelAction).tip("Close this window.")
             }
         }.padding(22).frame(width:520)
         .alert(item:$studio.removingPreset) { preset in

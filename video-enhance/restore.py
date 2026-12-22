@@ -312,6 +312,8 @@ def main(argv=None, models=None, on_clean=None):
     ap.add_argument("--quick", action="store_true",
                     help="Faster mode: the graphics chip's own attention routine, and whole frames up to "
                          "about 1920x1080 on Macs with 16 GB or more")
+    ap.add_argument("--one-pass", action="store_true",
+                    help="with --quick: do most of the network's work in one pass through memory")
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
     args = ap.parse_args(argv)
@@ -387,9 +389,10 @@ def main(argv=None, models=None, on_clean=None):
         import restore_arch
         # The worker stays open between parts, so set this every time
         restore_arch.FAST_ATTENTION = bool(args.quick)
+        restore_arch.ONE_PASS = bool(args.one_pass)
         # Faster also keeps the half-precision network's numbers in channels-last order: about 9%
         # quicker on the graphics chip, under a quarter of a level different. Not for 4K's half-size way.
-        layout = (torch.channels_last if args.quick and not args.half_size and device.type == "mps"
+        layout = (torch.channels_last if (args.one_pass or args.quick and not args.half_size) and device.type == "mps"
                   else torch.contiguous_format)
         if net_half is not None:
             net_half.to(memory_format=layout)
@@ -426,8 +429,7 @@ def main(argv=None, models=None, on_clean=None):
         with open(dst + ".part", "wb") as f:
             f.write(buf.tobytes())
         os.replace(dst + ".part", dst)
-        if on_clean is not None and not plain:
-            on_clean(dst, out)
+        return out
 
     # Overlap per-frame CPU work with MPS. One reader and one writer bound
     # the number of extra pictures. Drain them before a fallback can retry.
@@ -439,7 +441,7 @@ def main(argv=None, models=None, on_clean=None):
 
     overlap = device.type == "mps" and 1 < len(frames) and args.tile <= 768
     with ThreadPoolExecutor(max_workers=2) if overlap else nullcontext() as pool:
-        pending = None
+        pending = ready = None
         reader = None
         start = time.time()
         done = 0
@@ -450,7 +452,7 @@ def main(argv=None, models=None, on_clean=None):
             if os.path.exists(dst) and (plain is None or os.path.exists(plain)):
                 continue
             img = current.result() if current is not None else load(path)
-            if pool and i < len(frames) and (args.half_size or img.size <= 3 * 1280 * 720):
+            if pool and i < len(frames) and (args.half_size or img.size <= 3 * 1920 * 1088):
                 reader = pool.submit(load, frames[i])
             # 10-bit video arrives as 16-bit frames, so the night lift spreads real shadow
             # steps instead of stretching 8-bit ones into visible bands
@@ -463,9 +465,11 @@ def main(argv=None, models=None, on_clean=None):
                 if pending is not None:
                     pending.result()
                     pending = None
-                finish(plain, rgb.copy(), t, shadow_cleanup, plain=True)
-                if os.path.exists(dst):         # reused from the part before: only the plain copy was missing
-                    continue
+                uncleaned = rgb.copy()
+                if os.path.exists(dst) or not pool:
+                    finish(plain, uncleaned, t, shadow_cleanup, plain=True)
+                    if os.path.exists(dst):     # reused from the part before: only the plain copy was missing
+                        continue
             # Clean first, then brighten: cleaning a dark picture and then lifting it keeps
             # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
             if net is not None:
@@ -487,11 +491,21 @@ def main(argv=None, models=None, on_clean=None):
             if pending is not None:
                 pending.result()
                 pending = None
-            # on_clean uses Metal, so it has to stay on this thread
-            if pool and on_clean is None and (args.half_size or img.size <= 3 * 1280 * 720):
-                pending = pool.submit(finish, dst, rgb, t, shadow_cleanup)
+            # The writer brightens and saves this frame while the graphics chip upscales the one before
+            if pool and (args.half_size or img.size <= 3 * 1920 * 1088):
+                def both(dst=dst, plain=plain, rgb=rgb, raw=uncleaned if plain is not None else None, t=t, sc=shadow_cleanup):
+                    if plain is not None:
+                        finish(plain, raw, t, sc, plain=True)
+                    return finish(dst, rgb, t, sc)
+                pending = pool.submit(both)
+                if on_clean is not None:
+                    if ready is not None:
+                        on_clean(ready[0], ready[1].result())
+                    ready = dst, pending
             else:
-                finish(dst, rgb, t, shadow_cleanup)
+                out = finish(dst, rgb, t, shadow_cleanup)
+                if on_clean is not None:
+                    on_clean(dst, out)
             done += 1
             if net is not None and (i % 5 == 0 or i == len(frames)):
                 took = max(time.time() - start, 1e-6)
@@ -499,6 +513,8 @@ def main(argv=None, models=None, on_clean=None):
                 print(f"\r      clean-up: frame {i}/{len(frames)} ({speed})   ", end="", flush=True)
         if pending is not None:
             pending.result()
+        if ready is not None:
+            on_clean(ready[0], ready[1].result())
     if net is not None:
         print(f"\r      clean-up: {len(frames)} frames ({device.type})                 ", flush=True)
 

@@ -23,6 +23,15 @@ class SettingSuggestionTests(unittest.TestCase):
         self.assertTrue(all(len(h) <= 250 for h in hints))
         return " ".join(hints)
 
+    def test_very_dark_and_noisy(self):
+        self.plan["analysis"].update(noise=3.4, l_mid=0.05)
+        self.assertIn("Combine frames", self.hints())
+        self.plan["combine"] = True
+        self.assertNotIn("Combine frames", self.hints())
+        self.plan["combine"] = False
+        self.plan["analysis"].update(noise=1.6, l_mid=0.18)
+        self.assertNotIn("Combine frames", self.hints())
+
     def test_protected(self):
         self.plan.update(shadow_grain=True, interp=True)
         self.assertEqual(self.hints("--evidence", "--faces"), "")

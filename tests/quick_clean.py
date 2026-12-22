@@ -88,6 +88,58 @@ class Network(unittest.TestCase):
         self.assertLess(float((plain - ordered).abs().max()) * 255, 1.0)
         self.assertLess(float((plain - ordered).abs().mean()) * 255, 0.05)
 
+    def one_pass(self, x):
+        self.net.to(memory_format=torch.channels_last)
+        restore_arch.ONE_PASS = True
+        try:
+            return self.run_net(x.contiguous(memory_format=torch.channels_last), True)
+        finally:
+            restore_arch.ONE_PASS = False
+            self.net.to(memory_format=torch.contiguous_format)
+
+    def test_one_pass_is_close_and_really_used(self):
+        self.assertIsNotNone(restore_arch._block_kernels())     # checks itself once, before counting
+        rng = np.random.default_rng(4)
+        for h, w in ((64, 200), (72, 136), (360, 640)):
+            for bright in (1.0, 0.1):
+                with self.subTest(size=(h, w), bright=bright):
+                    picture = cv2.GaussianBlur(rng.uniform(0, 1, (h, w, 3)).astype(np.float32), (0, 0), 2)
+                    picture = np.clip(picture + rng.normal(0, 0.05, picture.shape), 0, 1).astype(np.float32) * bright
+                    x = torch.from_numpy(picture.transpose(2, 0, 1)).unsqueeze(0).to("mps").half()
+                    standard = self.run_net(x, False)
+                    with mock.patch.object(restore_arch, "_one_pass", wraps=restore_arch._one_pass) as used:
+                        quick = self.one_pass(x)
+                    self.assertEqual(used.call_count, 16)
+                    self.assertLess(float((standard - quick).abs().max()) * 255, 2.0)
+                    self.assertLess(float((standard - quick).abs().mean()) * 255, 0.05)
+
+    def test_one_pass_falls_back(self):
+        x = torch.rand(1, 3, 128, 192, device="mps").half()
+        source = restore_arch._BLOCK_SOURCE
+        with mock.patch.object(restore_arch, "ONE_PASS_SIZES", ()):
+            usual = self.one_pass(x)
+        # A kernel this Mac can't build, and one that gives wrong pictures
+        for bad in ("nonsense", source.replace("+ x[i * 2 * G + j]", "")):
+            self.assertNotEqual(bad, source)
+            restore_arch._block_kernels.cache_clear()
+            try:
+                with mock.patch.object(restore_arch, "_BLOCK_SOURCE", bad):
+                    self.assertTrue(torch.equal(self.one_pass(x), usual))
+            finally:
+                restore_arch._block_kernels.cache_clear()
+        for kernel in (restore_arch._score_kernel,):
+            kernel.cache_clear()
+            try:
+                with mock.patch.object(torch.mps, "compile_shader", side_effect=SyntaxError("old macOS")):
+                    self.assertIsNone(kernel())
+            finally:
+                kernel.cache_clear()
+
+    def test_one_pass_keeps_broken_values_visible(self):
+        x = torch.rand(1, 3, 128, 192, device="mps").half()
+        x[0, 1, 40, 60] = float("nan")
+        self.assertFalse(torch.isfinite(self.one_pass(x)).all().item())
+
     def test_standard_way_is_unchanged(self):
         x = torch.rand(1, 3, 128, 192, device="mps").half()
         before = self.run_net(x, False)
@@ -182,7 +234,8 @@ class Export(unittest.TestCase):
         work, = self.root.glob(".enhance-*.work")
         state = json.loads((work / "state.json").read_text())
         self.assertTrue(state["done"])
-        del state["quick_clean"]
+        self.assertTrue(state["one_pass"])
+        del state["quick_clean"], state["one_pass"]
         (work / "state.json").write_text(json.dumps(state))
         code, text = self.run_engine("--faster", "--out", self.root / "b.mp4")
         self.assertEqual(code, 0, text)

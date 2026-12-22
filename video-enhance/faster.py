@@ -265,12 +265,12 @@ class SplitUpscaler:
             x = features + torch.from_numpy(middle).to("mps")
             x = net.lrelu(self.up(double(x))).half()
             x = net.lrelu(net.conv_up2(double(x)))
-            rgb = self.last(net.lrelu(net.conv_hr(x)).float()).cpu().numpy()
-        if not np.isfinite(rgb).all():
+            rgb = self.last(net.lrelu(net.conv_hr(x)).float())
+            good = torch.isfinite(rgb).all()
+            out = rgb[0].clamp(0, 1).mul_(255).round_().byte().flip(0).permute(1, 2, 0).contiguous().cpu().numpy()
+        if not good.item():
             raise RuntimeError("The upscaler returned broken numbers")
-        np.clip(rgb, 0, 1, out=rgb)
-        np.rint(rgb * 255, out=rgb)
-        return np.ascontiguousarray(rgb[0].astype(np.uint8)[::-1].transpose(1, 2, 0))
+        return out
 
 
 def save(cleaned, upscaled, target, size=(1920, 1080)):

@@ -8,6 +8,7 @@ cat >> "$tmp/main.swift" <<'SWIFT'
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
 application.finishLaunching()
+if let path = ProcessInfo.processInfo.environment["ENHANCE_ENGINE"] { Studio.engine = URL(fileURLWithPath:path) }
 let folder = URL(fileURLWithPath:CommandLine.arguments[1])
 let history = folder.appendingPathComponent("jobs.json")
 let source = folder.appendingPathComponent("source.mp4")

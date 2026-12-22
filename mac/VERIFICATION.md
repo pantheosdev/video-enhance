@@ -303,3 +303,11 @@ Default exports at 720p and 1080p, and default exports with Repair faces (two cl
 ## Faster clean-up in channels-last order, 21 December
 
 Engine only; the app is still 1.8.2. Default exports at 720p and 1080p were byte-identical to the installed engine. Faster against the standard export: 47.68 dB at 720p and 48.41 dB at 1080p, the same as before. Details in experiments/speed3/README.md.
+
+## 1.8.3 build 19, 21 December
+
+mac/check-recovery.sh is new: forgetting, failed queue entries, resuming, a closed app and a stuck engine. check-tips.sh also covers Queue, Presets, Compare and the empty window. All six app checks passed. See HANDOVER.md and tests/network_drive.py. Forget Export on a drive without a Trash leaves the saved parts and says where they are.
+
+## 1.8.4 build 20, 21 December
+
+Engine changes only (see HANDOVER.md); the app differs in its version number.

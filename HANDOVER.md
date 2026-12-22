@@ -176,3 +176,51 @@ Exports of 3-second clips: 640×360 made 1080p 1m 43s → 52s, 854×480 1m 15s �
 ## Faster clean-up in channels-last order, 21 December
 
 With Faster (not 4K's half-size way), restore.py keeps the half-precision SCUNet and its input in channels-last memory order: about 9% quicker, at most 0.25 of a level different. The worker resets the order for standard parts, so they stay byte-identical. 3-second clips: 720p made 1080p 1m 28s → 1m 23s, 1080p 2m 10s → 2m 00s. torch.compile (slower), `PYTORCH_MPS_FAST_MATH` and `PYTORCH_MPS_PREFER_METAL` (no change) were dropped. In-between frames were measured at about 12% of a low frame-rate Faster export, and a PyTorch version of RIFE was not faster, so that project was not built. Tests: tests/quick_clean.py. See experiments/speed3.
+
+## Network drives and a long AI export, 21 December
+
+Tested with a private WebDAV share served by macOS's own web server on the same Mac (tests/network_drive.py). Each problem was proven first, then fixed in enhance.py:
+- A drive that reports a size of 0 was refused as full. `free_space` now returns None and the space checks are skipped.
+- The final save failed with "Resource busy" after all the processing, and left an empty file. `publish` closes its reservation before moving the film into place, and removes an empty one after a failure.
+- WebDAV accepts every lock, so the same job could run twice. `lock_job` also locks a file in this Mac's temporary folder. Two different Macs working on the same job are still not detected there.
+- A job interrupted by a lost connection could never be resumed ("Unrecognized work folder"), because the marker was kept open and never stored. It is now written and closed first, and only read afterwards.
+- A finished job left its empty work folder behind.
+- A lost drive ended in a Python traceback. It is now one sentence: reconnect and retry.
+
+Exports to the drive, after a Stop and after a lost connection are byte-identical to local ones. Real SMB shares (most NAS boxes) were not tested: that needs File Sharing turned on or a real server. The working frames are written beside the output, about 76 GB for 10 minutes of 720p made 1080p, so a slow network slows an export.
+
+Very dark, noisy clips now get the Combine frames suggestion (noise from 2.5 with middle grey under 0.12). It changes no export.
+
+A 24-minute film (21,600 frames, 320×180 made 720p) with noise removal, Combine frames, upscaling, faces and in-between frames all on took 3 h 15 min on a shared graphics chip. It was stopped at 20%, killed at 45% and had its image helper killed at 70%. Every source frame ended up in the right place, all 72 beeps were exact, and memory peaked at 2.7 GB.
+
+## 1.8.3 build 19: independent review, 21 December
+
+Three fresh reviewers read the engine, the app and the speed and quality side. Their bugs were reproduced before fixing. Tests: tests/old_formats.py, tests/network_drive.py, mac/check-recovery.sh.
+
+Engine:
+- `-ss 0` made FFmpeg skip the first full picture of many AVI and FLV files, so everything up to the next one was damaged or missing, and the export checks compared against the damaged copy. `seek_to` leaves the option out at 0. Keep it that way.
+- FFmpeg's AAC encoder loops forever on mono sound at 192k that starts with digital silence. Mono now uses 128k; stereo is unchanged.
+- SIGPIPE ended the program without a word when a helper died. It is now handled, and `Output` stops the job cleanly when the app reading the messages is gone.
+- Variable-rate video is measured over its whole length, not the first minute. RGB sources name their colour formula. Previews line up when the picture starts late. Unreadable sound is reported before the picture work. MP3 under 16 kHz is converted.
+- state.json is forced to disk and keeps a backup (state.json.bak). `publish` forces the movie to disk first.
+- job.json in the work folder says what it is for, so `--work-folder` finds it after the source changed; exit code 3 means the job is running.
+- Face repair starts from the uncleaned video only below measured noise limits (`faces_from_source`). Above them it left coloured blotches: 28 clips with a known face, experiments/faces-noise.
+- Clean-up and face helpers that say nothing for 30 minutes are restarted.
+
+App: Forget Export, skipped queue failures, Resume ignores settings that don't apply (`PendingExport.command`), Force Stop, Stop and Quit, clearer errors, missing tips.
+
+Known and not changed: video that scrolls up one line per frame can be taken for interlaced; a line break in a folder name fails at the final join; hard cuts between dark scenes can be missed; colour is sited half a pixel to the right; HDR is a little flat.
+
+## 1.8.4 build 20, 21 December: faster noise removal in one pass, dark scene cuts
+
+With Faster, SCUNet's blocks at 32 and 64 channels run as two Metal kernels (`_BLOCK_SOURCE` in restore_arch.py), one before the attention and one after it, instead of about fifteen passes through memory. The network takes 30% less time at 720p and 1080p; mean error against full precision 0.025 of a level (0.022 before), worst pixel under 1. At 128 channels it was three times slower, so that level is left alone. 4K's half-size way uses it too.
+- State key `one_pass`: a job started earlier keeps its old way.
+- `_block_kernels` compares itself with the usual way before use and is skipped if it differs or can't be built. Maths mode is `relaxed`, not the default `fast`, so a broken frame stays visible and is redone in full precision.
+- `compile_shader` raises SyntaxError when a kernel can't be built. That wasn't caught, so an older macOS could have failed instead of using the usual way. Fixed in restore_arch.py and esr_arch.py.
+- restore.py saves and brightens a frame while the graphics chip upscales the one before, and faster.py converts pixels on the chip. Byte-identical, 1 to 7% of this step.
+
+Whole exports with Faster: 720p made 1080p 84 → 65 s, 1080p 120 → 82 s (3-second clips), 4K 66 → 54 s (1 second). See experiments/speed4.
+
+`scene_cuts` also accepts a weaker jump when it stands out from its neighbours and the pictures differ over most of their area (`picture_match`; without the area rule, a small thing moving over a plain background counted as a cut). The fixed limit missed cuts between dark scenes and the in-between frame melted both together. This is a bug fix, so it also applies to default exports; clips without such a cut are byte-identical. Cuts are stored with the job, so unfinished exports keep theirs. See experiments/scene-cuts.
+
+Tests: tests/quick_clean.py, tests/scene_changes.py.

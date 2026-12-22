@@ -279,12 +279,12 @@ struct ComparisonSheet: View {
                 Button(playing ? "Inspect frame" : "Play split") {
                     if playing { freeze() }
                     else { movieError = false; playing = true }
-                }.disabled(!playing && (loading || failed))
+                }.help("Play both versions side by side, or stop on one frame.").disabled(!playing && (loading || failed))
                 Picker("Zoom",selection:$zoom) {
                     Text("Fit").tag(CGFloat(1))
                     Text("2×").tag(CGFloat(2))
                     Text("4×").tag(CGFloat(4))
-                }.pickerStyle(.segmented).labelsHidden().disabled(playing)
+                }.pickerStyle(.segmented).labelsHidden().help("Look closer. Drag the picture to move around.").disabled(playing)
             }
             if request.previews {
                 HStack {
@@ -314,10 +314,10 @@ struct ComparisonSheet: View {
                 if loading { ProgressView().colorScheme(.dark) }
             }.clipShape(RoundedRectangle(cornerRadius:10))
             HStack {
-                Button(request.previews ? "Earlier" : "Original") { split = 1 }
+                Button(request.previews ? "Earlier" : "Original") { split = 1 }.help("Show only the version before.")
                 Slider(value:$split,in:0...1).accessibilityLabel(request.previews ? "Earlier preview share" : "Original image share")
                     .help("Drag to show more of either version.")
-                Button(request.previews ? "Latest" : "Result") { split = 0 }
+                Button(request.previews ? "Latest" : "Result") { split = 0 }.help("Show only the newest version.")
                 Divider().frame(height:18)
                 Button("Center") { split = 0.5 }.help("Split the picture evenly.")
             }.disabled(playing)
@@ -326,7 +326,7 @@ struct ComparisonSheet: View {
                     .help("Previous frame")
                     .accessibilityLabel("Previous frame").disabled(loading || position <= 0)
                 Slider(value:$position,in:0...max(0.001,reader?.last ?? position))
-                    .disabled(reader == nil).accessibilityLabel("Time in result")
+                    .help("Move to another moment.").disabled(reader == nil).accessibilityLabel("Time in result")
                 Button(action:{ step(1) }) { Image(systemName:"forward.frame") }
                     .help("Next frame")
                     .accessibilityLabel("Next frame").disabled(loading || position >= (reader?.last ?? 0))
@@ -338,7 +338,7 @@ struct ComparisonSheet: View {
                      "Drag the divider to compare. Zoom to inspect details.")
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).help("Close this window.")
             }
         }.padding(20).frame(width:864,height:628).background(Color(nsColor:.windowBackgroundColor))
         .onDisappear { movie?.pause(); movie = nil; playing = false }

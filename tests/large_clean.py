@@ -123,10 +123,10 @@ class WorkFolder(unittest.TestCase):
             src = root / "a.mp4"
             src.write_bytes(b"video")
 
-            def ask(*extra):
+            def ask(*extra, code=0):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
-                    self.assertEqual(enhance.main([*extra, "--work-folder", "--out", str(root / "b.mp4"), str(src)]), 0)
+                    self.assertEqual(enhance.main([*extra, "--work-folder", "--out", str(root / "b.mp4"), str(src)]), code)
                 return out.getvalue().strip()
             self.assertEqual(ask(), "")
             self.assertEqual(sorted(p.name for p in root.iterdir()), ["a.mp4"])
@@ -138,7 +138,9 @@ class WorkFolder(unittest.TestCase):
             self.assertEqual(ask("--faces"), "")
             with (work / ".owner").open("r+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                self.assertEqual(ask(), "")
+                self.assertEqual(ask(code=3), "")          # running, not missing
+            os.utime(src, (1, 1))                          # still found after the source changed
+            self.assertEqual(ask(), str(work))
             (work / ".owner").write_text("someone else")
             self.assertEqual(ask(), "")
 

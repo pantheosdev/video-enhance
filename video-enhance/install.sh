@@ -103,7 +103,9 @@ if ! command -v brew >/dev/null 2>&1; then
   info "It will ask for your Mac password (typing won't show on screen) and may ask you to press Return."
   printf '   Press Return to continue, or Control-C to stop… '
   read -r _
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" \
+  BREW_SETUP="$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" && [ -n "$BREW_SETUP" ] \
+    || die "Homebrew could not be downloaded." "Check the internet connection and run install.sh again."
+  /bin/bash -c "$BREW_SETUP" \
     || die "Homebrew didn't install." "Scroll up to see why, fix it, then run install.sh again."
   for b in /opt/homebrew/bin/brew /usr/local/bin/brew; do
     [ -x "$b" ] && eval "$("$b" shellenv)" && break
@@ -232,11 +234,20 @@ if ! "$VENV/bin/python" -m pip install -q "${TESTED[@]}" 2>/dev/null; then
 fi
 ok "Python packages installed"
 
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py combine.py enhance.sh README.md; do
-  if [ -f "$HERE/$f" ] && [ "$HERE" != "$INSTALL_DIR" ]; then
-    cp "$HERE/$f" "$INSTALL_DIR/$f"
-  fi
-done
+FILES="enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py combine.py enhance.sh README.md"
+if [ "$HERE" != "$INSTALL_DIR" ]; then
+  # Copy everything first, so a failed copy never leaves a mix of old and new files
+  for f in $FILES; do
+    if [ -f "$HERE/$f" ]; then
+      cp "$HERE/$f" "$INSTALL_DIR/.$f.new" || die "Could not copy $f. The installed version was left as it was." "Free some space, check the folder's permissions, and run install.sh again."
+    fi
+  done
+  for f in $FILES; do
+    if [ -f "$INSTALL_DIR/.$f.new" ]; then
+      mv -f "$INSTALL_DIR/.$f.new" "$INSTALL_DIR/$f" || die "Could not replace $f." "Run install.sh again."
+    fi
+  done
+fi
 if [ -f "$HERE/../THIRD-PARTY-NOTICES.md" ]; then
   cp "$HERE/../THIRD-PARTY-NOTICES.md" "$INSTALL_DIR/THIRD-PARTY-NOTICES.md"
 fi

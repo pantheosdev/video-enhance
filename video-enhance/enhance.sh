@@ -12,7 +12,7 @@ done
 DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 
 # Make sure Homebrew's tools (ffmpeg) are found
-for p in /opt/homebrew/bin /usr/local/bin; do
+for p in /usr/local/bin /opt/homebrew/bin; do
   [ -d "$p" ] && case ":$PATH:" in *":$p:"*) ;; *) PATH="$p:$PATH" ;; esac
 done
 export PATH

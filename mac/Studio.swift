@@ -55,12 +55,31 @@ struct PendingExport: Codable, Equatable, Identifiable {
 
     init?(_ s: Studio) {
         guard let src = s.source, let dst = s.destination else { return nil }
+        self.init(s,src,dst)
+    }
+    init(_ s: Studio, _ src: URL, _ dst: URL) {
         input = src.path; destination = dst.path
         advanced = s.advanced == AdvancedOptions() ? nil : s.advanced
         preview = s.preview; faces = s.faces; stabilize = s.stabilize; evidence = s.evidence
         start = s.start; duration = s.duration; size = s.size; fps = s.fps
         cleanup = s.cleanup; shadows = s.shadows; audio = s.audio; model = s.model
     }
+
+    // Settings that don't apply are left out, so changing one never blocks Resume.
+    var command: [String] {
+        var args = ["--res",size,"--shadows",shadows]      // the engine names evidence jobs by it too
+        if evidence { args.append("--evidence") } else {
+            args += ["--fps",fps,"--model",model,"--cleanup",cleanup]
+            if faces { args.append("--faces") }
+            if stabilize { args.append("--stabilize") }
+        }
+        args += ["--out",destination]
+        if preview { args += ["--start",start,"--preview","--preview-seconds",duration] }
+        if audio == "mute" { args.append("--no-audio") }
+        if audio == "keep" && !evidence { args.append("--keep-audio") }
+        return args + (advanced ?? AdvancedOptions()).arguments(evidence:evidence,faces:faces,model:model) + [input]
+    }
+    static func == (a:PendingExport, b:PendingExport) -> Bool { a.command == b.command }
 }
 
 // Capture the published result's warnings once. Activity can later contain
@@ -194,7 +213,17 @@ extension Studio {
     }
 
     func startQueue() {
-        guard !running, !listLocked, let next = exports.waiting.first else { return }
+        guard !running, !listLocked else { return }
+        queueFailures = [:]; queueSaved = 0
+        nextInQueue()
+    }
+
+    private func nextInQueue() {
+        guard let next = exports.waiting.first(where:{ queueFailures[$0.id] == nil }) else {
+            let failed = queueFailures.count
+            if failed > 0 { status = "Queue finished · \(queueSaved) saved, \(failed) failed. Open Queue to see why." }
+            return
+        }
         guard next.available else {
             status = "Queue paused. Source missing or changed for " + next.job.label
             return
@@ -211,8 +240,20 @@ extension Studio {
         updated.recent.insert(job,at:0)
         updated.recent = Array(updated.recent.prefix(12))
         guard storeList(updated), advance else { return }
+        queueSaved += 1
         if updated.waiting.isEmpty { status = "Queue complete · " + job.label }
-        else { startQueue() }
+        else { nextInQueue() }
+    }
+
+    // A full disk or a lost drive would fail every video, so those pause the queue instead.
+    func failedInQueue(_ job:PendingExport, _ reason:String) {
+        let text = reason.replacingOccurrences(of:URL(fileURLWithPath:job.input).lastPathComponent,with:"").lowercased()
+        if ["space","drive","can't save in this folder"].contains(where:text.contains) {
+            status = "Queue paused. " + reason
+            return
+        }
+        queueFailures[job.destination] = reason
+        nextInQueue()
     }
 }
 
@@ -244,6 +285,9 @@ final class Studio: ObservableObject {
     @Published var stageTitle = ""
     @Published var running = false
     @Published var stopped = false
+    @Published var stuck = false
+    var stopPatience = 30.0
+    var whenStopped: (() -> Void)?
     @Published var details = false
     @Published var status = "Choose a video to begin"
     @Published var log = ""
@@ -251,6 +295,8 @@ final class Studio: ObservableObject {
     @Published var exports = ExportList()
     @Published var listLocked = false
     @Published var showQueue = false
+    @Published var queueFailures = [String:String]()
+    var queueSaved = 0
     @Published var unfinished: [PendingExport] = []
     @Published var part = ""
     @Published var timeLeft = ""
@@ -273,6 +319,8 @@ final class Studio: ObservableObject {
     @Published var disk = ""
     @Published var saveWarning = ""
     private var errorMessage = ""
+    private var wantsAdvice = false
+    private var lastWasCounter = false
     @Published var presets:[VideoPreset] = []
     @Published var showPresets = false
     @Published var presetName = ""
@@ -313,28 +361,41 @@ final class Studio: ObservableObject {
             saveWarning = "Could not save export settings for the next launch."
         }
     }
-    // The engine names the hidden folder only for these exact settings, and only
-    // while nothing is using it. The Trash keeps it recoverable.
+    // The engine finds the hidden folder for these exact settings, also when the source has
+    // changed or gone. The Trash keeps it recoverable.
     func forget(_ job: PendingExport) {
         guard !running else { return }
-        let helper = Studio()
-        helper.adopt(job)
+        let folder = URL(fileURLWithPath:job.destination).deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath:folder.path) else {
+            status = "The folder with these saved parts is unavailable. Reconnect its drive, then try again."
+            return
+        }
         let p = Process(), pipe = Pipe()
         p.executableURL = Studio.engine
-        p.arguments = ["--work-folder","--overwrite"] +
-            helper.arguments(URL(fileURLWithPath:job.input),URL(fileURLWithPath:job.destination))
+        p.arguments = ["--work-folder","--overwrite"] + job.command
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
-        var text = ""
-        if (try? p.run()) != nil {
-            text = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
-            p.waitUntilExit()
+        do { try p.run() } catch { status = error.localizedDescription; return }
+        let text = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+        p.waitUntilExit()
+        if p.terminationStatus == 3 {
+            status = "This export is still running. Wait for it to end, then try again."
+            return
+        }
+        guard p.terminationStatus == 0 else {
+            status = "Could not look for the saved parts. The export was kept in the list."
+            return
         }
         let path = text.trimmingCharacters(in:.whitespacesAndNewlines)
         let work = URL(fileURLWithPath:path), name = work.lastPathComponent
         record(job,finished:true)
-        guard p.terminationStatus == 0, path.hasPrefix("/"), name.hasPrefix(".enhance-"), name.hasSuffix(".work") else {
-            status = "Export forgotten. No saved parts were found."
+        guard path.hasPrefix("/"), name.hasPrefix(".enhance-"), name.hasSuffix(".work") else {
+            // Parts made before 1.8.3 can't be matched once their source has changed
+            let others = unfinished.contains { URL(fileURLWithPath:$0.destination).deletingLastPathComponent().path == folder.path }
+            let left = !others && (try? FileManager.default.contentsOfDirectory(atPath:folder.path))?
+                .contains { $0.hasPrefix(".enhance-") && $0.hasSuffix(".work") } == true
+            status = left ? "Export forgotten. Its folder still has hidden saved parts that couldn't be matched to it."
+                          : "Export forgotten. No saved parts were found."
             return
         }
         do {
@@ -361,13 +422,24 @@ final class Studio: ObservableObject {
         load(url)
         adopt(job)
         output = URL(fileURLWithPath:job.destination)
-        status = "Settings restored. Resume to reuse verified parts."
+        if !alreadyFinished(job) { status = "Settings restored. Resume to reuse verified parts." }
+    }
+    // The app can be closed between the engine saving the movie and saying so
+    func alreadyFinished(_ job: PendingExport) -> Bool {
+        let made = URL(fileURLWithPath:job.destination)
+        let report = made.deletingPathExtension().appendingPathExtension("summary.txt")
+        guard unfinished.contains(job),
+              [made,report].allSatisfy({ FileManager.default.fileExists(atPath:$0.path) }) else { return false }
+        record(job,finished:true)
+        completed(job,at:made)
+        status = "Already finished • " + made.lastPathComponent
+        return true
     }
     var canResume: Bool {
         guard let job = PendingExport(self) else { return false }
         return unfinished.contains(job)
     }
-    static let engine = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("video-enhance/enhance.sh")
+    static var engine = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("video-enhance/enhance.sh")
     var task: Process?
     var testing = false
     var destination: URL? {
@@ -515,10 +587,15 @@ final class Studio: ObservableObject {
     func load(_ url: URL) {
         guard !running, url.isFileURL else { return }
         previousPreview = nil; lastPreview = nil; reviewNotes = []
-        source = url; output = nil; result = nil; log = ""; progress = nil
+        source = url; output = nil; result = nil; log = ""; progress = nil; start = "0"
         show(url)
         resetEstimate(); timeLeft = ""; part = ""
         status = "Ready"
+        Task { @MainActor [weak self] in
+            let plays = try? await AVURLAsset(url:url).load(.isPlayable)
+            guard let self, plays != true, self.source == url, self.status == "Ready" else { return }
+            self.status = "This Mac can't play this format here, but it can still be enhanced."
+        }
     }
     // Return to the empty window. Movies, reports and saved progress stay on disk.
     func closeVideo() {
@@ -540,16 +617,14 @@ final class Studio: ObservableObject {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.nameFieldStringValue = destination?.lastPathComponent ?? "Enhanced.mp4"
-        if panel.runModal() == .OK { output = panel.url }
+        if panel.runModal() == .OK, let url = panel.url {
+            output = url
+            status = FileManager.default.fileExists(atPath:url.path) ?
+                "That file already exists and won't be replaced. Choose New Name or Save As." : "Ready"
+        }
     }
     func arguments(_ input: URL, _ dest: URL) -> [String] {
-        var args = ["--res",size,"--fps",fps,"--model",model,"--cleanup",cleanup,"--shadows",shadows,"--out",dest.path]
-        if preview { args += ["--start",start,"--preview","--preview-seconds",duration] }
-        if faces { args.append("--faces") }
-        if stabilize { args.append("--stabilize") }
-        if evidence { args.append("--evidence") }
-        if audio != "auto" { args.append(audio == "mute" ? "--no-audio" : "--keep-audio") }
-        return args + advanced.arguments(evidence:evidence,faces:faces,model:model) + [input.path]
+        PendingExport(self,input,dest).command
     }
     func editAdvanced() {
         guard !running else { return }
@@ -564,6 +639,7 @@ final class Studio: ObservableObject {
     // part. Keep stage progress separate from verified whole-part progress.
     func updateStage(_ line:String) {
         let labels = [("combining: frame ","Combining frames"), ("clean-up: frame ","Cleanup"), ("upscaler: frame ","Upscaling"),
+                      ("video upscaler: frame ","Upscaling"),
                       ("faces: looking for faces ","Finding faces"), ("faces: frame ","Repairing faces")]
         for (prefix, title) in labels where line.hasPrefix(prefix) {
             let numbers = line.dropFirst(prefix.count).prefix { $0.isNumber || $0 == "/" }.split(separator:"/")
@@ -588,8 +664,22 @@ final class Studio: ObservableObject {
             }
             return
         }
+        // Only the newest frame counter stays, so the plan and warnings aren't pushed out
+        let counter = line.contains(": frame ") || line.hasPrefix("faces: looking for faces ")
+        if counter && lastWasCounter, let end = log.dropLast().lastIndex(of:"\n") {
+            log = String(log[...end])
+        } else if counter && lastWasCounter { log = "" }
+        lastWasCounter = counter
         log = String((log + line + "\n").suffix(24000))
-        if line.hasPrefix("❌") { errorMessage = line }
+        if line.hasPrefix("❌") {
+            errorMessage = line; wantsAdvice = true
+            if line.contains("[Errno 13]"), let folder = destination?.deletingLastPathComponent().path, line.contains("'" + folder) {
+                errorMessage = "Can't save in this folder. Choose Save As."; wantsAdvice = false
+            }
+        } else if wantsAdvice {
+            if !line.hasPrefix("Details in") && !line.contains("--") { errorMessage += " " + line }
+            wantsAdvice = false
+        }
         if line.hasPrefix("Estimated total") { estimate = line }
         if line.hasPrefix("Estimated peak disk") { disk = line }
         if !stopped {
@@ -609,9 +699,18 @@ final class Studio: ObservableObject {
     }
     func stop() {
         guard let p = task, p.isRunning else { return }
+        let pid = p.processIdentifier, group = pid > 1 && getpgid(pid) == pid
+        if stuck {
+            kill(group ? -pid : pid, SIGKILL)
+            return
+        }
         stopped = true; status = "Stopping safely…"
-        let pid = p.processIdentifier
-        if pid > 1 && getpgid(pid) == pid { kill(-pid, SIGINT) } else { p.interrupt() }
+        if group { kill(-pid, SIGINT) } else { p.interrupt() }
+        DispatchQueue.main.asyncAfter(deadline:.now() + stopPatience) { [weak self] in
+            guard let self, self.task === p, p.isRunning else { return }
+            self.stuck = true
+            self.status = "Still stopping. Force Stop ends it now. Finished parts are kept."
+        }
     }
     func run() { launch(planOnly:false) }
     func analyze() { launch(planOnly:true) }
@@ -619,6 +718,7 @@ final class Studio: ObservableObject {
         guard !running, let input = source, let dest = destination,
               let job = PendingExport(self) else { return }
         let report = dest.deletingPathExtension().appendingPathExtension("summary.txt")
+        if !planOnly && !testing && !queued && alreadyFinished(job) { return }
         if !planOnly && [dest,report].contains(where: { FileManager.default.fileExists(atPath:$0.path) }) {
             status = "Output or report exists. Choose New Name or Save As."
             if testing { exit(3) }
@@ -642,7 +742,7 @@ final class Studio: ObservableObject {
                 return
             }
         }
-        player.pause(); log = ""; progress = nil; stageProgress = nil; stopped = false
+        player.pause(); log = ""; wantsAdvice = false; lastWasCounter = false; progress = nil; stageProgress = nil; stopped = false; stuck = false
         part = ""; timeLeft = ""; resetEstimate(); errorMessage = ""
         if !planOnly && result != nil { compare(input) }
         let p = Process(), pipe = Pipe()
@@ -676,6 +776,7 @@ final class Studio: ObservableObject {
             p.waitUntilExit()
             DispatchQueue.main.async {
                 self.running = false; self.task = nil; self.progress = nil; self.stageProgress = nil
+                self.stuck = false
                 if planOnly && p.terminationStatus == 0 {
                     self.finishEstimate(job)
                     self.status = "Estimate ready. No export was created."
@@ -690,8 +791,10 @@ final class Studio: ObservableObject {
                         self.status = planOnly ? "Estimate stopped." : "Stopped. Resume to reuse verified parts."
                     } else {
                         self.status = self.errorMessage.isEmpty ? "Could not finish. See Activity for details." : self.errorMessage
+                        if queued { self.failedInQueue(job,self.status) }
                     }
                 }
+                self.whenStopped?()
                 if self.testing {
                     print(self.log)
                     if self.result != nil {
@@ -844,8 +947,8 @@ struct AdvancedSettings: View {
                 }
                     .tip("Return these settings to normal.")
                 Spacer()
-                Button("Cancel") { studio.showAdvanced = false }.keyboardShortcut(.cancelAction)
-                Button("Apply", action:studio.applyAdvanced).keyboardShortcut(.defaultAction)
+                Button("Cancel") { studio.showAdvanced = false }.keyboardShortcut(.cancelAction).tip("Close without changing anything.")
+                Button("Apply", action:studio.applyAdvanced).keyboardShortcut(.defaultAction).tip("Use these settings for the next export.")
             }
         }.padding(24).frame(width:510)
     }
@@ -927,7 +1030,7 @@ struct Workspace: View {
                                 .font(.body.weight(.semibold)).padding(.horizontal,16).padding(.vertical,9)
                                 .foregroundStyle(Color(red:0.05,green:0.13,blue:0.18))
                                 .background(Color.mint,in:Capsule())
-                        }.buttonStyle(.plain).padding(.top,8)
+                        }.buttonStyle(.plain).padding(.top,8).tip("Pick a video on your Mac. The original is never changed.")
                     }.padding(28)
                 }
             }.clipShape(RoundedRectangle(cornerRadius:12))
@@ -1036,7 +1139,7 @@ struct Workspace: View {
                             ForEach(["720","1080","1440","2160"],id:\.self) { Text($0+"p") }
                         }.labelsHidden().buttonSizing(.flexible)
                     }
-                        .tip("Size of the finished video.",
+                        .tip("Size of the finished video. Never smaller than the original.",
                              warning:"Larger sizes take longer and need more space.")
                     setting("Frame rate") {
                         Picker("Frame rate",selection:$studio.fps) {
@@ -1045,7 +1148,7 @@ struct Workspace: View {
                             ForEach(["24","25","30","50","60"],id:\.self) { Text($0+" fps") }
                         }.labelsHidden().buttonSizing(.flexible)
                     }
-                        .tip("Automatic may add in-between frames for smoother motion.",
+                        .tip("Automatic may add in-between frames for smoother motion. Never lowered.",
                              warning:"Fast movement can look smeared.").disabled(studio.evidence)
                     setting("Audio") {
                         Picker("Audio",selection:$studio.audio) {
@@ -1158,8 +1261,8 @@ struct Workspace: View {
             Button("Activity") { studio.details = true }.tip("See messages from the current export.")
             if studio.running {
                 ProgressView().controlSize(.small)
-                Button("Stop",role:.destructive,action:studio.stop)
-                    .tip("Stop safely. Finished parts are kept.").disabled(studio.stopped)
+                Button(studio.stuck ? "Force Stop" : "Stop",role:.destructive,action:studio.stop)
+                    .tip("Stop safely. Finished parts are kept.").disabled(studio.stopped && !studio.stuck)
             } else {
                 Button("Estimate",action:studio.analyze).tip("Check the time and space needed. Nothing is exported.").disabled(studio.source == nil)
                 Button(studio.canResume ? "Resume" : (studio.preview ? "Create Preview" : "Enhance Video"),
@@ -1200,7 +1303,7 @@ struct Workspace: View {
                     }
                 }
                 ScrollView { Text(studio.log.isEmpty ? "No activity yet" : studio.log).font(.system(.body,design:.monospaced)).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
-                Button("Done") { studio.details = false }.keyboardShortcut(.defaultAction)
+                Button("Done") { studio.details = false }.keyboardShortcut(.defaultAction).tip("Close this window. The export keeps running.")
             }.padding().frame(width:720,height:480)
         }
     }
@@ -1227,14 +1330,19 @@ struct QueueSheet: View {
                     .tip("Add the open video with the settings you chose.")
                     .disabled(studio.running || studio.source == nil || studio.listLocked)
             }
-            Text("Jobs run one at a time. Stop pauses the queue. After reopening the app, choose Start queue to continue.")
+            Text("Jobs run one at a time. A video that fails is skipped. Stop pauses the queue; Start queue continues it.")
                 .foregroundStyle(.secondary)
             List {
                 Section("Waiting and in progress") {
                     if studio.exports.waiting.isEmpty { Text("No queued videos").foregroundStyle(.secondary) }
                     ForEach(studio.exports.waiting) { entry in
                         HStack {
-                            description(entry.job)
+                            VStack(alignment:.leading,spacing:3) {
+                                description(entry.job)
+                                if let reason = studio.queueFailures[entry.id] {
+                                    Text(reason).lineLimit(2).foregroundStyle(.orange).help(reason)
+                                }
+                            }
                             Spacer()
                             Button("Load") { studio.restore(entry.job); dismiss() }
                                 .tip("Open this video with its saved settings.")
@@ -1251,21 +1359,24 @@ struct QueueSheet: View {
                                 studio.restore(job)
                                 if PendingExport(studio) == job { studio.chooseNextName() }
                                 dismiss()
-                            }.disabled(studio.running)
+                            }.tip("Open this video again with the same settings and a new name.").disabled(studio.running)
                             Button("Show") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath:job.destination)]) }
+                                .tip("Find the finished file on your Mac.")
                         }
                     }
                     if !studio.exports.recent.isEmpty {
-                        Button("Clear recent list",action:studio.clearRecent).disabled(studio.running)
+                        Button("Clear recent list",action:studio.clearRecent)
+                            .tip("Empty this list. Your videos are kept.").disabled(studio.running)
                     }
                 }
             }.buttonStyle(.bordered)
             Text(studio.saveWarning.isEmpty ? studio.status : studio.saveWarning).lineLimit(2)
             HStack {
-                Button("Done") { dismiss() }
+                Button("Done") { dismiss() }.tip("Close this window. The queue is kept.")
                 Spacer()
                 Button("Start queue") { dismiss(); studio.startQueue() }
                     .buttonStyle(.borderedProminent)
+                    .tip("Export every waiting video, one after another.")
                     .disabled(studio.running || studio.listLocked || studio.exports.waiting.isEmpty)
             }
         }.padding(20).frame(width:670,height:490)
@@ -1341,9 +1452,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
         if studio.running {
             let alert = NSAlert()
             alert.messageText = "An export is running"
-            alert.informativeText = "Use Stop in Video Enhance before quitting."
-            alert.runModal()
-            return .terminateCancel
+            alert.informativeText = "Finished parts are kept. Resume it from Unfinished next time."
+            alert.addButton(withTitle:"Stop and Quit")
+            alert.addButton(withTitle:"Keep Exporting")
+            guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
+            guard studio.running else { return .terminateNow }
+            studio.whenStopped = { sender.reply(toApplicationShouldTerminate:true) }
+            if !studio.stopped { studio.stop() }
+            return .terminateLater
         }
         return .terminateNow
     }

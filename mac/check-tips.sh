@@ -1,5 +1,5 @@
 #!/bin/bash
-# Ask for the hover tip at every point of the main window, the same way macOS does.
+# Ask for the hover tip at every point of each window, the same way macOS does. List rows (Queue) are not seen.
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
@@ -31,6 +31,12 @@ let s = Studio(), movie = URL(fileURLWithPath:CommandLine.arguments[1])
 var all = scan("Main window",Workspace(studio:s),NSSize(width:1060,height:760)) { s.load(movie) }
 all.formUnion(scan("With a result",Workspace(studio:s),NSSize(width:1060,height:760)) { s.result = movie; s.advanced.faster = true })
 all.formUnion(scan("Advanced",AdvancedSettings(studio:s),NSSize(width:520,height:640)) {})
+all.formUnion(scan("Empty window",Workspace(studio:Studio()),NSSize(width:1060,height:760)) {})
+let q = Studio(historyURL:URL(fileURLWithPath:CommandLine.arguments[2]).appendingPathComponent("tips.json"))
+all.formUnion(scan("Queue",QueueSheet(studio:q),NSSize(width:670,height:490)) { q.load(movie); q.enqueue(); q.exports.recent = [PendingExport(q)!] })
+q.presetName = "Night"; q.savePreset()
+all.formUnion(scan("Presets",PresetSheet(studio:q),NSSize(width:520,height:420)) { q.presetName = "Other" })
+all.formUnion(scan("Compare",ComparisonSheet(request:ComparisonRequest(source:movie,result:movie,offset:0,playing:nil,time:0,length:1)),NSSize(width:980,height:700)) {})
 var missing = false
 for text in ["Full video can take hours","Where the preview begins","How long the preview","current player position",
              "Size of the finished","in-between frames","evens out the volume","no AI, for footage","How a small video",
@@ -38,7 +44,9 @@ for text in ["Full video can take hours","Where the preview begins","How long th
              "Line up several","current export","time and space","Start the export","Clear the window","drag one into",
              "favourite settings","unused file name","folder and file name","original video","enhanced video","side by side",
              "AI detail","closer to the original","Makes edges crisper","light texture","original look","larger upscaler",
-             "keeps more detail","progress is saved"] {
+             "keeps more detail","progress is saved","original is never changed","queue is kept",
+             "every waiting video","under this name","for the open video","Delete this preset","side by side, or stop",
+             "Look closer","another moment","version before","newest version","without changing","for the next export"] {
     if !all.contains(where:{ $0.contains(text) }) { print("MISSING",text); missing = true }
 }
 precondition(!missing,"Some controls have no tip")
@@ -46,4 +54,4 @@ precondition(all.filter { !$0.hasPrefix("/") }.allSatisfy { $0.count <= 130 },"A
 print("\nPassed",all.count,"hover tips")
 SWIFT
 swiftc -swift-version 5 "$tmp/main.swift" Comparison.swift Presets.swift -o "$tmp/checks" 2>&1 | grep "error:" || true
-"$tmp/checks" "${1:-$HOME/video-enhance/previews/paris/720.mp4}"
+"$tmp/checks" "${1:-$HOME/video-enhance/previews/paris/720.mp4}" "$tmp"

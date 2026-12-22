@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from fractions import Fraction
 from pathlib import Path
@@ -60,6 +61,7 @@ ZONES = {"auto": {"target": 0.42, "amount": 0.7, "max": 3.0},
 # dark things (clothes, hair, a sofa) or shade; between the two values the lift fades out.
 LIT_P90 = (0.45, 0.58)
 ESR_STALL_SECONDS = 180   # no new frame for this long: the graphics chip is stuck, use the ncnn program
+SILENT_SECONDS = 1800      # the other steps report every few frames, also on a slow processor
 COMBINE_PIXELS = 2560 * 1440     # Combine frames: up to this size
 HALF_CLEAN_PIXELS = 6_000_000   # Faster: from about 4K up, noise removal works on a half-size picture
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
@@ -86,6 +88,32 @@ class Stop(Exception):
 
 def say(msg=""):
     print(msg, flush=True)
+
+
+class Output:
+    """The program's messages. If the app reading them is gone, stop like Stop does, but once the
+    movie is saved still write its report and clean up."""
+    saved = False
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def _try(self, action, *args):
+        try:
+            return action(*args)
+        except BrokenPipeError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), self.stream.fileno())
+            if not Output.saved and threading.current_thread() is threading.main_thread():
+                raise KeyboardInterrupt from None
+
+    def write(self, text):
+        return self._try(self.stream.write, text)
+
+    def flush(self):
+        return self._try(self.stream.flush)
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
 
 
 def step(msg):
@@ -222,7 +250,7 @@ def grab_frames(src, times, vf, pix, w, h, window, stream="v:0"):
     chans = {"gray": 1, "yuv444p": 3, "rgb24": 3}[pix]
 
     def sample(t):
-        cmd = ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}"] + window["in"] + ["-i", src, "-map", f"0:{stream}", "-frames:v", "1"]
+        cmd = ["ffmpeg", "-v", "error", *seek_to(t)] + window["in"] + ["-i", src, "-map", f"0:{stream}", "-frames:v", "1"]
         if vf:
             cmd += ["-vf", vf]
         cmd += ["-f", "rawvideo", "-pix_fmt", pix, "-"]
@@ -251,6 +279,12 @@ def grab_frames(src, times, vf, pix, w, h, window, stream="v:0"):
     return [frame for frame in frames if frame is not None]
 
 
+def seek_to(t):
+    """Start reading at t seconds. Even "-ss 0" makes FFmpeg skip the first full picture of many
+    AVI and FLV files, which damages everything up to the next one."""
+    return ["-ss", f"{t:.3f}"] if t > 0 else []
+
+
 def analysis_frames(src, times, window, stream, views):
     """Decode each timestamp once for the three independent analysis filters."""
     def separate():
@@ -270,7 +304,7 @@ def analysis_frames(src, times, window, stream, views):
         # Independent output descriptors cannot interleave, unlike one pipe.
         with tempfile.TemporaryFile() as yuv, tempfile.TemporaryFile() as rgb:
             fds = (yuv.fileno(), rgb.fileno())
-            cmd = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t:.3f}"] + window["in"] + ["-i", src]
+            cmd = ["ffmpeg", "-nostdin", "-v", "error", *seek_to(t)] + window["in"] + ["-i", src]
             for (vf, pix, _, _), fd in zip(views, (1, *fds)):
                 cmd += ["-map", f"0:{stream}", "-frames:v", "1"]
                 if vf:
@@ -322,7 +356,7 @@ def frame_rate_from_times(src, start, dur, stream):
     the average rate, so when there is a clearly faster rate in the mix, use that."""
     np = np_mod()
     out, _ = run(["ffprobe", "-v", "error", "-select_streams", str(stream), "-read_intervals",
-                  f"{start:.3f}%+{min(dur, 60):.3f}", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+                  f"{start:.3f}%+{dur:.3f}", "-show_entries", "packet=pts_time", "-of", "csv=p=0",
                   src], "Reading frame times", capture=True, check=False)
     t = []
     for line in out.splitlines():
@@ -385,7 +419,7 @@ def analyse_video(src, info, vs, window, args):
     avg = frac(vs.get("avg_frame_rate"), str(r))
     if avg <= 0:
         avg = r
-    out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{start:.3f}", "-i", src,
+    out, err = run(["ffmpeg", "-hide_banner", "-nostats", *seek_to(start), "-i", src,
                     "-t", f"{min(dur, 60):.3f}", "-map", video_map, "-vf", "vfrdet", "-f", "null", "-"],
                    "Checking the frame rate", capture=True)
     m = re.findall(r"VFR:([\d.]+)", out + err)
@@ -437,6 +471,9 @@ def analyse_video(src, info, vs, window, args):
         head = HDR_VF.format(fmt=fmt)
         a["hdr_ok"] = True
         a["matrix"] = "bt709"
+    elif re.match(r"(gbr|rgb|bgr|argb|abgr|0rgb|0bgr|pal8|x2rgb|x2bgr)", vs.get("pix_fmt") or ""):
+        # Screen recordings and animations: name the colour formula, or FFmpeg uses the SD one
+        head = f"scale=out_color_matrix={a['matrix']}:out_range=tv,format={fmt}"
     elif a["range"] == "pc":
         head = f"scale=in_range=pc:out_range=tv,format={fmt}"
     a["head_vf"] = head
@@ -607,6 +644,18 @@ def dark_zone_share(a, tone=None):
     return a.get("zone_share") or 0.0
 
 
+def faces_from_source(plan):
+    """Whether face repair should start from the video before AI clean-up.
+
+    That keeps more of the real face, but it takes strong noise for colour and hair. On 28 clips
+    with a known face it won below these limits and lost, or left coloured blotches, above them.
+    Brightening makes noise and compression damage far more visible."""
+    a = plan["analysis"]
+    if plan.get("tone") or plan.get("shadow_grain"):
+        return a["noise"] < 2 and (a.get("bpp") or 0) >= 0.05
+    return a["noise"] < 6
+
+
 def tone_plan(a, cleaned=False, auto_grain=True):
     """One fixed brightness curve for the whole clip, or None if the clip isn't dark.
     Aims for a natural night look: people and surroundings readable, blacks still
@@ -745,6 +794,9 @@ def setting_suggestions(plan, args):
         elif a["noise"] >= 3.5:
             reason = ("The sample is noisy. Check hair and fine edges for smoothing." if plan.get("combine") else
                       "The sample is noisy. Combine frames may recover detail. Check hair and fine edges.")
+        elif a["noise"] >= 2.5 and a["l_mid"] < 0.12 and not plan.get("combine"):
+            # Brightening makes this noise far more visible than it measures now
+            reason = "The picture is very dark and noisy. Combine frames may recover detail."
         elif block_score(a) >= 1.6:
             reason = "Compression blocks are visible in the measurements. Check sharp edges in a preview."
         elif a["l_mid"] < 0.30:
@@ -774,7 +826,7 @@ def analyse_audio(src, astream, window):
     take = min(dur, 120)
     start = window["start"] + max(0, (dur - take) / 2)
     sr = 16000
-    p = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-i", src, "-t", f"{take:.3f}",
+    p = subprocess.run(["ffmpeg", "-v", "error", *seek_to(start), "-i", src, "-t", f"{take:.3f}",
                         "-map", f"0:{astream['index']}", "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     x = np.frombuffer(p.stdout, np.float32).astype(np.float64)
@@ -1108,7 +1160,7 @@ def build_plan(src, info, args, window):
         notes.append("non-square pixels → fixed aspect ratio")
     # A preview is cut out of the middle: count frame slots from the cut point, so a camera
     # that only sends a picture every few slots doesn't make the preview start late
-    fps_vf = f"fps={base}" + (":start_time=0" if window["limited"] else "")
+    fps_vf = f"fps={base}" + (f":start_time={window.get('v_lead', 0.0):.6f}" if window["limited"] else "")
     pre.append(fps_vf)
     pre.append("setpts=N/FRAME_RATE/TB")
     # What decides which picture lands in each frame slot, to find frames the camera dropped
@@ -1216,6 +1268,10 @@ def build_plan(src, info, args, window):
     plan["audio"] = None
     if astreams and not args.no_audio:
         ast = astreams[0]
+        try:
+            low = float(ast.get("sample_rate") or 48000) < 16000
+        except ValueError:
+            low = False
         if args.keep_audio:
             plan["audio"] = {"index": ast["index"], "clean": False, "codec": ast.get("codec_name")}
             try:
@@ -1224,7 +1280,8 @@ def build_plan(src, info, args, window):
                 aligned = False
             plan["audio"]["bitrate"] = "128k" if ast.get("channels") == 1 else "192k"
             plan["audio"]["copy"] = (aligned and not window["limited"] and window.get("v_lead", 0) < .001
-                                      and (ast.get("codec_name") or "").lower() in COPY_AUDIO)
+                                      and (ast.get("codec_name") or "").lower() in COPY_AUDIO
+                                      and not (ast.get("codec_name") == "mp3" and low))   # not allowed in an MP4
             if (ast.get("codec_name") or "").lower() not in COPY_AUDIO:
                 notes.append(f"sound ({ast.get('codec_name')}) can't go into an MP4 as it is, so it is converted "
                              "to AAC: same sound, not the same file data")
@@ -1247,6 +1304,12 @@ def build_plan(src, info, args, window):
                 chain.append(f"afftdn=nr={nr}:nf={nf:.0f}:tn=1")
             plan["audio"] = {"index": ast["index"], "clean": True, "chain": ",".join(chain),
                              "hum": aa["hum"], "nr": nr, "analysis": aa}
+        if not plan["audio"].get("copy"):
+            _, err = run(["ffmpeg", "-nostdin", "-v", "error", "-i", src, "-map", f"0:{ast['index']}", "-t", "1", "-f", "null", "-"],
+                         "Checking the sound", capture=True, check=False)
+            if "decoder" in err.lower() and "not found" in err.lower() or "no decoder" in err.lower():
+                raise Stop(f"This video's sound ({ast.get('codec_name') or 'unknown format'}) can't be read. "
+                           "Set Audio to Mute (--no-audio) to export the picture.")
     plan["faces"] = bool(args.faces) and not args.no_faces
     # Keep older checkpoints on their original detector geometry across parts.
     if plan["faces"]:
@@ -1265,7 +1328,7 @@ def repeated_frames(src, window, plan, n_frames):
         return None
     # Hash every plane at native resolution. A thumbnail loses small details
     # and a greyscale comparison cannot see changes in chroma.
-    cmd = ["ffmpeg", "-v", "error", "-ss", f"{window['start']:.3f}", "-i", str(src)]
+    cmd = ["ffmpeg", "-v", "error", *seek_to(window["start"]), "-i", str(src)]
     if window["limited"]:
         cmd += ["-t", f"{window['dur']:.3f}"]
     cmd += ["-map", f"0:{plan['analysis']['video_index']}", "-vf", plan["slot_filters"], "-f", "framehash",
@@ -1352,6 +1415,10 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats):
         except BaseException as exc:
             source.kill()
             target.kill()
+            try:
+                target.stdin.close()         # or leaving this block raises again and hides the reason
+            except BrokenPipeError:
+                pass
             if isinstance(exc, BrokenPipeError):
                 raise Stop("Could not save the combined frames. The disk may be full.") from exc
             raise
@@ -1363,15 +1430,51 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats):
 
 
 def scene_cuts(prep, fps, n_frames):
-    out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-i", prep, "-vf",
-                    "scale=256:-2,select='gt(scene,0.32)',metadata=print", "-f", "null", "-"],
-                   "Finding scene changes", capture=True)
+    """Frames that start a new scene. ffmpeg's score depends on brightness, so a cut between two dark
+    scenes stays under the fixed limit, and the in-between frame melted them together. A weaker jump
+    also counts if it stands out from the frames around it and the picture really is another one."""
+    import numpy as np
+    w, h = 32, 18
+    small = Path(prep).parent / "cuts.gray"
+    try:
+        out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-i", prep, "-filter_complex",
+                        "[0:v]split[a][b];[a]scale=256:-2,select='gte(scene,0)',metadata=print,nullsink;"
+                        f"[b]scale={w}:{h}:flags=area,format=gray[small]",
+                        "-map", "[small]", "-fps_mode", "passthrough", "-f", "rawvideo", small],
+                       "Finding scene changes", capture=True)
+        pictures = np.fromfile(small, np.uint8)
+    finally:
+        small.unlink(missing_ok=True)
+    found = re.findall(r"pts_time:([\d.]+)\s.*?scene_score=([\d.]+)", out + err, re.S)
+    index = [int(round(float(t) * float(fps))) for t, _ in found]
+    score = np.array([float(s) for _, s in found])
+    pictures = pictures[:len(pictures) // (w * h) * w * h].reshape(-1, w * h)
     cuts = set()
-    for t in re.findall(r"pts_time:([\d.]+)", out + err):
-        i = int(round(float(t) * float(fps)))
-        if 0 < i < n_frames:
+    for k, i in enumerate(index):
+        if not 0 < i < n_frames:
+            continue
+        cut = score[k] > 0.32
+        if not cut and score[k] > 0.015 and k and len(pictures) == len(score):
+            near = max([*score[max(1, k - 4):k], *score[k + 1:k + 5]], default=1.0)
+            if score[k] > 2 * near:
+                # The more the two pictures have in common, the more the jump has to stand out. Looser
+                # limits found a few more real cuts, but also "found" some in fast pans.
+                match, changed = picture_match(np, pictures[k - 1], pictures[k])
+                cut = changed > 0.5 and (match < 0.2 or match < 0.5 and score[k] > 3 * near
+                                         or match < 0.85 and score[k] > 20 * near)
+        if cut:
             cuts.add(i)
     return sorted(cuts)
+
+
+def picture_match(np, a, b):
+    """How alike two small pictures are at any brightness (1 the same, around 0 unrelated), and the share
+    of the picture that changed: a small thing moving over a plain background isn't a new scene."""
+    a, b = a - a.mean(), b - b.mean()
+    size = math.sqrt(float((a * a).sum()) * float((b * b).sum()))
+    if size < 1e-6:
+        return 1.0, 0.0
+    return float((a * b).sum()) / size, float((abs(a - b) > 0.25 * max(a.std(), b.std())).mean())
 
 
 def frame_count(path):
@@ -1497,6 +1600,7 @@ class ImageWorker:
             while request:
                 request = request[p.stdin.write(request):]
             last, seen = time.monotonic(), 0
+            heard = last
             check_at = last + 2
             pending = b""
             while True:
@@ -1514,7 +1618,12 @@ class ImageWorker:
                             return False
                         if line:
                             print(line.decode(errors="replace"), end="\r" if b"frame " in line else "\n", flush=True)
+                    heard = time.monotonic()
                 now = time.monotonic()
+                if stage != "upscale" and now - heard > SILENT_SECONDS:
+                    log(f"Image worker stopped answering during {stage}")
+                    p.kill()
+                    break
                 if stage == "upscale" and now >= check_at:
                     check_at = now + 2
                     got = count_files(outdir)
@@ -1658,12 +1767,13 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=No
     return None
 
 
-def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, plain=None):
+def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, one_pass=False, plain=None):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
     up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
     half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back.
     quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames).
+    one_pass: with quick, most of the network's work in one pass through memory (1.8.4).
     plain: also write the frames here with the brightness changes but no AI clean-up, for face repair."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
@@ -1675,6 +1785,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             args.append("--half-size")
         if quick:
             args.append("--quick")
+            if one_pass:
+                args.append("--one-pass")
         if plain is not None:
             args += ["--plain", plain]
     if tones is not None and len({json.dumps(t) for t in tones}) > 1:
@@ -1799,17 +1911,30 @@ class FaceWorker:
             self.proc = subprocess.Popen([sys.executable, "-u", FACE_SCRIPT, "--worker"],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=stderr, text=True)
-        p = self.proc
+        p, watch = self.proc, None
         try:
             p.stdin.write(json.dumps(argv) + "\n")
             p.stdin.flush()
+
+            def expect():
+                nonlocal watch
+                if watch:
+                    watch.cancel()
+                watch = threading.Timer(SILENT_SECONDS, p.kill)
+                watch.daemon = True
+                watch.start()
+            expect()
             for line in p.stdout:
+                expect()
                 if line.strip() == "PART_COMPLETE":
                     return True
                 if line.strip():
                     print("\r" + line.rstrip(), end="\n" if "repaired" in line else "", flush=True)
         except BrokenPipeError:
             pass
+        finally:
+            if watch:
+                watch.cancel()
         self.close()
         return False
 
@@ -2194,8 +2319,12 @@ def encode_evidence(prep, start, count, fps, size, matrix, crf, out, hevc10=Fals
 def process_audio(src, plan, window, workdir):
     aplan = plan["audio"]
     out = workdir / "audio.m4a"
+    # FFmpeg's AAC encoder can loop forever on mono sound at 192k when it starts with silence
+    channels, _ = run(["ffprobe", "-v", "error", "-select_streams", str(aplan["index"]), "-show_entries",
+                       "stream=channels", "-of", "csv=p=0", src], "Reading the sound", capture=True, check=False)
+    rate = "128k" if channels.strip().split(",")[0] == "1" else "192k"
     lead = float(window.get("v_lead") or 0.0)
-    base = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src]
+    base = ["ffmpeg", "-hide_banner", "-nostats", "-y", *seek_to(window["start"]), "-i", src]
     if window["limited"]:
         base += ["-t", f"{window['dur'] + lead:.3f}"]
     base += ["-map", f"0:{aplan['index']}", "-vn"]
@@ -2237,7 +2366,7 @@ def process_audio(src, plan, window, workdir):
     # Input gaps and leading silence were already handled by aresample.
     # Clock the filtered samples consecutively, including the limiter retry.
     finish_audio = ",apad=pad_dur=3,asettb=1/sr,asetpts=N"
-    o, e = run(base + ["-af", chain + finish_audio, "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out],
+    o, e = run(base + ["-af", chain + finish_audio, "-ar", "48000", "-c:a", "aac", "-b:a", rate, out],
                "Cleaning the sound", capture=True)
     after = measure_loudness(out)
     # loudnorm can fall short of the target (very quiet sound with a few loud peaks, or
@@ -2251,7 +2380,7 @@ def process_audio(src, plan, window, workdir):
     if before_i is not None and before_i > -70 and now_i is not None and abs(now_i - target) > 1.5:
         gain = max(min(target - now_i, 20.0), -20.0)
         run(base + ["-af", chain + f",volume={gain:.2f}dB,alimiter=limit=0.89:level=disabled" + finish_audio,
-                    "-ar", "48000", "-c:a", "aac", "-b:a", "192k", out], "Evening out the loudness", capture=True)
+                    "-ar", "48000", "-c:a", "aac", "-b:a", rate, out], "Evening out the loudness", capture=True)
         after = measure_loudness(out)
     if after:
         after = dict(after, output_i=after.get("input_i"))
@@ -2306,7 +2435,7 @@ def time_breakdown(times, total):
 # more padding and setup work. Keep the older allowance for other models.
 EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 EST_COMBINE = 0.2
-FASTER_HALF, FASTER_CLEAN = 0.8, 0.28   # share of the clean-up time Faster saves
+FASTER_HALF, FASTER_CLEAN = 0.85, 0.5   # share of the clean-up time Faster saves
 
 
 def estimate_seconds(plan, window, W, H, base, out_fps):
@@ -2428,10 +2557,10 @@ def show_estimates(plan, window, base, out_fps, args, parent):
     duration = window["dur"]
     seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
     if half_clean(plan, args):
-        # Measured with whole half-size frames: 33 s against 180 s of clean-up
+        # Measured with whole half-size frames: 33 s against 180 s of clean-up, then 30% less in one pass
         seconds -= FASTER_HALF * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     elif quick_clean(plan, args):
-        # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p
+        # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p, then 30% less in one pass
         seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True) is None:
         # Measured: about 60% of the upscaling time is hidden behind the clean-up
@@ -2453,10 +2582,11 @@ def show_estimates(plan, window, base, out_fps, args, parent):
     prep, frames, export = estimate_space(plan, duration, base, out_fps, count, args.evidence)
     # During joining, the encoded parts coexist with the final file.
     peak = prep + export + max(frames, export)
-    free = shutil.disk_usage(parent).free
+    free = free_space(parent)
     say(f"  Estimated peak disk use: {format_space(peak)} including the output"
-        f" (about {format_space(export)}). Free now: {format_space(free)}.")
-    if peak > free:
+        f" (about {format_space(export)}). " + ("The drive doesn't say how much is free." if free is None
+                                                else f"Free now: {format_space(free)}."))
+    if free is not None and peak > free:
         hint = "Try a smaller --chunk-seconds value." if frames > export and part > float(base) else "Try a shorter preview."
         say(f"  The full estimate exceeds free space. {hint}")
 
@@ -2471,9 +2601,15 @@ def fmt_estimate(sec):
     return "1 hour" if rounded == 1 else f"{rounded:g} hours"
 
 
+def free_space(path):
+    """Free bytes, or None when the drive doesn't say. Some network drives report a size of 0."""
+    usage = shutil.disk_usage(path)
+    return usage.free if usage.total > 0 else None
+
+
 def disk_check(path, need_bytes, hint="Free up space, or use --chunk-seconds 4 to use less temporary space."):
-    free = shutil.disk_usage(path).free
-    if free < need_bytes:
+    free = free_space(path)
+    if free is not None and free < need_bytes:
         raise Stop(f"Not enough free disk space. This needs about {need_bytes / 1e9:.1f} GB free "
                    f"next to the output file, and there are {free / 1e9:.1f} GB.\n{hint}")
 
@@ -2505,7 +2641,25 @@ def jobs_for(args):
     return jobs
 
 
+def settle(path):
+    """Ask the drive to really store a file, so a power cut can't leave it empty."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        fcntl.fcntl(fd, getattr(fcntl, "F_FULLFSYNC", 51))
+    except OSError:
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
 def publish(tmp, dest, overwrite):
+    settle(tmp)
     if overwrite:
         os.replace(tmp, dest)
     else:
@@ -2513,16 +2667,17 @@ def publish(tmp, dest, overwrite):
         try:
             os.link(tmp, dest)
         except OSError as exc:
-            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
                 raise
-            # External volumes such as exFAT may lack hard links.
-            with dest.open("xb") as reservation:
-                try:
-                    os.replace(tmp, dest)
-                except OSError:
-                    if os.path.samestat(os.fstat(reservation.fileno()), dest.lstat()):
-                        dest.unlink()
-                    raise
+            # External volumes such as exFAT may lack hard links. Reserve the name with an empty
+            # file, closed again because network drives can refuse to replace an open one.
+            dest.open("xb").close()
+            try:
+                os.replace(tmp, dest)
+            except OSError:
+                if tmp.exists() and dest.lstat().st_size == 0:
+                    dest.unlink()
+                raise
         else:
             tmp.unlink()
 
@@ -2596,25 +2751,64 @@ def work_place(src, out, args, st):
     return token, out.parent / f".enhance-{token[:24]}.work"
 
 
+def job_note(src, out, args):
+    """What a hidden folder is for, so it can be found again after its source changed or went missing."""
+    options = {k: v for k, v in vars(args).items()
+               if k not in ("sources", "videos", "out", "overwrite", "dry_run", "keep_temp", "work_folder")}
+    return json.loads(json.dumps({"source": str(src.resolve()), "output": str(out), "options": options}))
+
+
+def lock_job(token, marker):
+    """Reserve a job, or raise BlockingIOError if it is running. Some network drives accept every
+    lock or none, so this Mac's own disk holds a second one. Keep the returned file open."""
+    try:
+        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS, errno.EBADF):
+            raise
+    folder = Path(tempfile.gettempdir()) / f"video-enhance-{os.getuid()}"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    local = (folder / f"{token[:24]}.lock").open("a")
+    try:
+        fcntl.flock(local, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        local.close()
+        raise
+    return local
+
+
 def unfinished_work(src, out, args):
-    """The folder an interrupted job left, or None if there is none, it isn't ours or it is in use."""
-    if not src.is_file():
-        return None
-    token, work = work_place(src, out, args, src.stat())
-    marker = work / ".owner"
-    if work.is_symlink() or not work.is_dir() or marker.is_symlink() or not marker.is_file():
-        return None
-    with marker.open("r+") as lock:
+    """The folder an interrupted job left, or None if there is none or it isn't ours.
+    Raises BlockingIOError if the job is running."""
+    places = []
+    if src.is_file():
+        places.append(work_place(src, out, args, src.stat())[1])
+    note = job_note(src, out, args)
+    for work in sorted(out.parent.glob(".enhance-*.work")):
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return None
-        return work if lock.read() == token else None
+            if work not in places and json.loads((work / "job.json").read_text()) == note:
+                places.append(work)
+        except (OSError, ValueError):
+            pass
+    for work in places:
+        marker = work / ".owner"
+        if work.is_symlink() or not work.is_dir() or marker.is_symlink() or not marker.is_file():
+            continue
+        with marker.open() as lock:
+            token = lock.read()
+            if work.name != f".enhance-{token[:24]}.work":
+                continue
+            with lock_job(token, lock):
+                return work
+    return None
 
 
 def enhance_one(src, out, args):
     global LOG
     LOG = None
+    Output.saved = False
     st = src.stat() if src.is_file() else None
     if st is None:
         raise Stop(f"Can't find the file: {src}")
@@ -2630,21 +2824,26 @@ def enhance_one(src, out, args):
         raise Stop(f"Unsafe work folder: {work}")
     if not created and not marker.is_file():
         raise Stop(f"Unrecognized work folder: {work}")
-    with marker.open("x+" if created else "r+") as lock:
+    if created:
+        # Closed at once: a network drive only stores a file when it is closed, and without its
+        # marker a job can't be resumed after a dropped connection
+        with marker.open("x") as f:
+            f.write(token)
+    with marker.open() as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            local = lock_job(token, lock)
         except BlockingIOError:
             raise Stop("This job is already running.")
-        if created:
-            lock.write(token)
-            lock.flush()
-        elif lock.read() != token:
+        if lock.read() != token:
             raise Stop(f"Unrecognized work folder: {work}")
         if any(work.resolve() in path.resolve().parents for path in args.sources):
             raise Stop("A video is inside the work folder. Move it before processing.")
         worker = FaceWorker()
         images = ImageWorker()
         encoder = PartEncoder()
+        note = work / "job.json"
+        if not note.exists() and not note.is_symlink():
+            note.write_text(json.dumps(job_note(src, out, args)))
         try:
             process_job(src, out, args, work, not created, worker, images, st, encoder)
         finally:
@@ -2658,6 +2857,13 @@ def enhance_one(src, out, args):
                     for name in ("tmp", "encoding"):
                         if not (work / name).is_symlink():
                             shutil.rmtree(work / name, ignore_errors=True)
+                local.close()
+                if args.dry_run and created and not args.keep_temp:
+                    shutil.rmtree(work, ignore_errors=True)      # a stopped estimate has nothing to resume
+    # A finished job deletes its folder, but network drives can keep the marker while it is open
+    if work.is_dir() and not any(f.name not in (".owner", "job.json") and not f.name.startswith("._")
+                                 for f in work.iterdir()):
+        shutil.rmtree(work, ignore_errors=True)
 
 
 class PartEncoder:
@@ -2793,15 +2999,21 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     def save_state():
         state["time_spent"] = time_before + time.monotonic() - t0
         state["esr_fallback"] = state.get("esr_fallback") or FALLBACK["esr"]
+        if FALLBACK["esr_torch"]:
+            state["esr_torch_fallback"] = True
         part = state_file.with_name("state.json.part")
         part.write_text(json.dumps(state, indent=1))
+        settle(part)
+        if state_file.exists():
+            os.replace(state_file, backup)
         os.replace(part, state_file)          # never a half-written file if the Mac stops mid-write
-    state = None
-    if state_file.exists():
+    state, backup = None, state_file.with_name("state.json.bak")
+    for saved in (state_file, backup):
         try:
-            state = json.loads(state_file.read_text())
-        except ValueError:
-            state = None
+            state = json.loads(saved.read_text())
+            break
+        except (OSError, ValueError):
+            pass
     # The work directory token uses path, length and mtime. A copied file
     # can preserve all three. Hash once per render attempt, never per part.
     source_hash = None
@@ -2820,7 +3032,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         state = {"key": key, "plan": plan, "done": []}
     else:
         if state is not None or (work / "prep.done").exists():
-            raise Stop(f"Resume information is inconsistent. Preserving {work}")
+            raise Stop("This export's saved progress can't be read, so it can't be resumed. Choose another output "
+                       f"name to start again. The old parts are in {work}")
         plan = build_plan(str(src), info, args, window)
         state = {"key": key, "plan": plan, "done": []}
     if source_hash and not state.get("source_sha256"):
@@ -2930,11 +3143,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         marker.unlink(missing_ok=True)
     if not preparation_done:
         say("\n  Step 1 of 4: cleaning up the picture…")
-        cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src]
+        cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", *seek_to(window["start"]), "-i", src]
         if window["limited"]:
             cmd += ["-t", f"{window['dur']:.3f}"]
         if plan.get("stab_detect"):
-            det = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-ss", f"{window['start']:.3f}", "-i", src.resolve()]
+            det = ["ffmpeg", "-hide_banner", "-nostats", "-y", *seek_to(window["start"]), "-i", src.resolve()]
             if window["limited"]:
                 det += ["-t", f"{window['dur']:.3f}"]
             run(det + ["-map", video_map, "-vf", plan["stab_detect"], "-f", "null", "-"],
@@ -3009,6 +3222,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         FALLBACK["vsr"] = True
     if state.get("esr_fallback"):
         FALLBACK["esr"] = True
+    if state.get("esr_torch_fallback"):
+        FALLBACK["esr_torch"] = True
 
     # An interrupted part is regenerated from prep. Reclaim its scratch files
     # before checking free space, keeping verified chunks and state intact.
@@ -3024,12 +3239,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     unfinished = pending_frames(chunks, state["done"]) / n_frames
     export *= unfinished
     if unfinished:
-        disk_check(out.parent, frames + export)
+        disk_check(out.parent, frames + export, "Free up space and retry. The finished parts are kept." if state["done"] else
+                   "Free up space, or use --chunk-seconds 4 to use less temporary space." if args.chunk_seconds > 4 else
+                   "Free up space and retry.")
     # Only worthwhile while a network is busy on the GPU. Two parts' frames then share the
     # disk, so keep the one-at-a-time route when space is tight.
     overlap = (len(chunks) > 1 and not args.evidence and
                bool(plan["ai_model"] or (plan.get("cleanup") or {}).get("strength")) and
-               shutil.disk_usage(out.parent).free >= 2 * frames + export)
+               (free_space(out.parent) or 0) >= 2 * frames + export)
 
     # 2. Per-chunk AI work
     say(f"\n  Step 2 of 4: processing {len(chunks)} part(s) of about {args.chunk_seconds} s each…")
@@ -3057,7 +3274,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     half = state["half_clean"]
     # Face repair from the video before AI clean-up (1.8.2). An unfinished job keeps the way it started.
     if "face_source" not in state:
-        state["face_source"] = not state["done"]
+        state["face_source"] = not state["done"] and faces_from_source(plan)
     if "faster_sizes" not in state:
         # Faster's Neural Engine upscaling for more sizes and 4x. Saved once, like face_half below.
         state["faster_sizes"] = not state["done"]
@@ -3067,6 +3284,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "quick_clean" not in state:
         state["quick_clean"] = quick_clean(plan, args) and not state["done"]
     brisk = state["quick_clean"]
+    if "one_pass" not in state:
+        state["one_pass"] = brisk and not state["done"]
     if half:
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
@@ -3137,13 +3356,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     tones = phase_tones(plan, slots, base, window["start"])
                 tk = time.monotonic()
                 plain = tmp / "plain" if from_source else None
-                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk, plain=plain):
+                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk,
+                                         one_pass=state["one_pass"], plain=plain):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")
                     quick = False
                     state["faster_failed"] = True
                     save_state()
                 if not quick:
-                    restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk, plain=plain)
+                    restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk, one_pass=state["one_pass"], plain=plain)
                 timer.add("clean", tk)
                 encoder.collect(wait=False)
                 shutil.rmtree(cur, ignore_errors=True)
@@ -3334,6 +3554,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         raise Stop(f"{exc}\nThe destination was left untouched. Check the input and try a short preview.") from exc
     source_unchanged(src, st)
     publish(tmp_out, out, args.overwrite)
+    Output.saved = True
 
     summary = write_summary(src, out, info, plan, state, loud, window, time_before + time.monotonic() - t0, args.overwrite, verified)
     if not args.keep_temp:
@@ -3760,6 +3981,12 @@ def use_full_ffmpeg():
             return
 
 
+def drive_lost(exc, folder):
+    """Whether a failure came from an external or network drive that went away."""
+    gone = (errno.ETIMEDOUT, errno.ENXIO, errno.ENODEV, errno.ESTALE, errno.ENOTCONN, errno.EHOSTDOWN, errno.EHOSTUNREACH)
+    return isinstance(exc, OSError) and exc.errno in gone or not os.path.isdir(folder)
+
+
 def main(argv=None):
     use_full_ffmpeg()
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -3774,10 +4001,13 @@ def main(argv=None):
         return 1
     args.sources = [src for src, _ in jobs]
     if getattr(args, "work_folder", False):
-        for src, out in jobs:
-            work = unfinished_work(src, out, args)
-            if work:
-                say(str(work))
+        try:
+            for src, out in jobs:
+                work = unfinished_work(src, out, args)
+                if work:
+                    say(str(work))
+        except BlockingIOError:
+            return 3
         return 0
     for index, (src, out) in enumerate(jobs, 1):
         # A fallback belongs to the affected job. A big clip can exhaust
@@ -3806,10 +4036,13 @@ def main(argv=None):
                 hint = "Run brew install ffmpeg, then reopen Terminal."
             else:
                 hint = ""
+            if drive_lost(exc, out.parent):
+                exc = "The drive for the finished video stopped responding or was disconnected."
+                hint = "Reconnect it, then retry with the same settings to reuse verified parts."
             say(f"\n❌ {src.name} · {exc}")
             if hint:
                 say(f"   {hint}")
-            if LOG and Path(LOG).is_file():
+            if LOG and os.path.isfile(LOG):
                 say(f"   Details in {LOG}")
                 say("   After resolving the problem, retry this file with the same settings to reuse verified parts.")
                 say("   To start fresh and preserve this work, use --out with a new filename.")
@@ -3819,7 +4052,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     if sys.argv[1:] == ["--image-worker"]:
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         sys.exit(image_worker_main())
+    # Elsewhere a closed pipe is an error to handle: a helper may have died
+    sys.stdout = Output(sys.stdout)
     sys.exit(main())
