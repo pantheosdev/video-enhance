@@ -378,6 +378,31 @@ class Light(unittest.TestCase):
                                       str(scale), "--device", "mps", "--require-gpu", *more], {})
                     self.close(cv2.imread(f"{d}/{name}{scale}/00000001.png"), scale)
 
+    @unittest.skipUnless(faster.MODEL.exists(), "needs the Faster files")
+    def test_strips_only_at_measured_sizes(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(faster, "SIZES", Path(d)):
+            def convolutions(w, h, units):
+                path, _ = faster.prepare(job(src_size=[w, h]), True, units)
+                return (path / "model.mil").read_text().count(" = conv(")
+            self.assertEqual(convolutions(1280, 720, True), 32 * 8)
+            self.assertEqual(convolutions(1280, 720, False), 32)        # older chips
+            self.assertEqual(convolutions(640, 360, True), 32)          # macOS needed 100 seconds for this one
+
+    @unittest.skipUnless(sys.platform == "darwin" and faster.HELPER.exists() and faster.MODEL.exists() and enhance.matrix_units(),
+                         "needs the Neural Engine of an M5 or later")
+    def test_strips_give_the_same_numbers(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(faster, "SIZES", Path(d)):
+            made = []
+            for units in (False, True):
+                model, shape = faster.prepare(job(), True, units)
+                x = (np.random.default_rng(1).standard_normal(shape, np.float32) * 0.5).astype(np.float16)
+                engine = faster.NeuralEngine(model, shape)
+                try:
+                    made.append(engine(x))
+                finally:
+                    engine.proc.kill()
+            np.testing.assert_array_equal(*made)
+
     @unittest.skipUnless(sys.platform == "darwin" and faster.HELPER.exists() and faster.MODEL.exists(), "needs the Neural Engine")
     def test_neural_engine(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(faster, "SIZES", Path(d)):

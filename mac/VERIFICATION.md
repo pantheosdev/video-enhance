@@ -335,3 +335,7 @@ The app itself is unchanged apart from its version. Tips, settings, queue and re
 ## 1.13.0 build 26, 22 December
 
 The app changed only in its version and the tip of Faster. Tips, settings, queue and recovery checks pass.
+
+## 1.13.1 build 27, 22 December
+
+The app itself is unchanged apart from its version.

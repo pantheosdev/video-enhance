@@ -42,6 +42,9 @@ SHAPE = (1, 64, 360, 640)
 SHARE = {(2, True): 0, (4, True): 1 / 4, (2, False): 1 / 4, (4, False): 1 / 4}      # (scale, with noise removal)
 LIGHT_SHARE = {True: 0, False: 1 / 2}      # the same for the lighter network: with and without noise removal
 WRITERS = 3             # pictures fitted and saved at the same time
+# Sizes (height, width) whose lighter middle is written in 8 strips, see write_light. Only sizes measured here:
+# macOS prepares these in 4 to 6 seconds, but needed 100 for 360x640 in 4 strips and over ten minutes for smaller pieces.
+STRIPS = {(720, 1280), (1280, 720), (1080, 1920), (1088, 1920), (1920, 1080)}
 AHEAD = 3               # frames that may wait for the Neural Engine then
 REPLY_SECONDS = 300     # the first prediction also prepares the model, longer for a new size
 DIGESTS = {
@@ -135,16 +138,30 @@ def make_variant(scale, weights, h, w, dest):
     os.replace(tmp, dest)
 
 
-def write_light(h, w, dest):
-    """The lighter network's middle for pictures of this size: 32 convolutions, each with its own slopes."""
+def write_light(h, w, dest, strips=1):
+    """The lighter network's middle for pictures of this size: 32 convolutions, each with its own slopes.
+    With strips, eight at a time are done strip by strip, with the 8 rows around a strip that they can see. The
+    numbers are the same, but more of them stay inside the Neural Engine, which leaves the graphics chip more of
+    the memory's speed: 6 to 9% less time per frame."""
     import torch
     from neural_faces import Program
     state = torch.load(LIGHT, map_location="cpu", weights_only=True)["params"]
     p = Program((1, 64, h, w))
     x = "picture"
-    for i in range(2, 66, 2):
-        x = p.conv(x, state[f"body.{i}.weight"].numpy(), state[f"body.{i}.bias"].numpy(), border=(1, 1, 1, 1))
-        x = p.alone("prelu", x, alpha=p.weight(state[f"body.{i + 1}.weight"].numpy()))
+    deep = 8 if strips > 1 else 32
+    slopes = [p.weight(state[f"body.{i + 1}.weight"].numpy()) for i in range(2, 66, 2)]
+    for first in range(0, 32, deep):
+        done = []
+        for k in range(strips):
+            top, end = h * k // strips, h * (k + 1) // strips
+            above, below = max(top - deep, 0), min(end + deep, h)
+            y = p.cut(x, (0, 0, above, 0), (1, 64, below, w)) if strips > 1 else x
+            for i in range(first, first + deep):
+                name = f"body.{2 + 2 * i}"
+                y = p.conv(y, state[name + ".weight"].numpy(), state[name + ".bias"].numpy(), border=(1, 1, 1, 1))
+                y = p.alone("prelu", y, alpha=slopes[i])
+            done.append(p.cut(y, (0, 0, top - above, 0), (1, 64, end - above, w)) if strips > 1 else y)
+        x = p.join(done, 2) if strips > 1 else done[0]
     p.step("add", p.shapes[x], name="result", x=x, y=p.half(0))
     tmp = dest.with_name(f"{dest.name}.{os.getpid()}.part")
     shutil.rmtree(tmp, ignore_errors=True)
@@ -188,17 +205,19 @@ def prune(keep):
             pass
 
 
-def prepare(plan, light=False):
-    """Make sure the middle for this job exists. Returns its model path and shape."""
+def prepare(plan, light=False, units=False):
+    """Make sure the middle for this job exists. Returns its model path and shape.
+    units: an M5 or later, where the lighter middle in strips was measured."""
     found = layout(plan, light)
     if found is None:
         raise ValueError("no Neural Engine upscaler for this job")
     scale, weights, h, w = found
-    path = SIZES / f"light-{h}x{w}.mlmodelc" if light else model_path(scale, h, w)
+    strips = 8 if light and units and (h, w) in STRIPS else 1
+    path = SIZES / f"light{'-strips' if strips > 1 else ''}-{h}x{w}.mlmodelc" if light else model_path(scale, h, w)
     if path != MODEL and not variant_ok(path):
         SIZES.mkdir(parents=True, exist_ok=True)
         if light:
-            write_light(h, w, path)
+            write_light(h, w, path, strips)
         else:
             make_variant(scale, weights, h, w, path)
         if not variant_ok(path):

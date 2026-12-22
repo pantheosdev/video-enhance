@@ -1914,7 +1914,7 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
         import faster
         try:
             light = bool(FALLBACK.get("light"))
-            model, shape = faster.prepare(plan, light)
+            model, shape = faster.prepare(plan, light, bool(FALLBACK.get("units")))
         except (OSError, RuntimeError, ValueError, KeyError) as e:
             log(f"Faster: could not prepare the Neural Engine copy: {e}")
             remove_tree(up)

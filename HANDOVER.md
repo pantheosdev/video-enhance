@@ -320,3 +320,11 @@ With Faster, new jobs upscale with realesr-general-x4v3 from the Real-ESRGAN pro
 - Up to three pictures are now fitted and saved at the same time.
 
 Tests: tests/faster_mode.py (Light, SmallVideoLight). Experiments: experiments/light-upscaler.
+
+## 1.13.1 build 27, 22 December: the lighter upscaler in strips
+
+On an M5 or later the Neural Engine's middle of the lighter upscaler is written in 8 strips at five common sizes (`STRIPS` in faster.py): 1280x720, 1920x1080, 1920x1088 and the upright forms of the first two. Eight layers at a time go strip by strip with 8 rows of overlap. The numbers and the finished files are identical to 1.13.0; 100 frames of 720p with noise removal take 44 s instead of 47 to 48.
+- Why: the network's full-size pictures don't fit in the Neural Engine's own memory, and moving them slowed noise removal on the graphics chip from 267 to 396 ms a frame. In strips it is 344.
+- Why only these sizes: how long macOS needs to prepare such a model can't be predicted. 4 to 6 seconds here, 100 for 640x360 in 4 strips, more than ten minutes for smaller pieces. Measure a size before adding it.
+
+Tests: tests/faster_mode.py (test_strips_only_at_measured_sizes, test_strips_give_the_same_numbers).
