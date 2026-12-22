@@ -1,4 +1,5 @@
 """Faster's upscaler on the matrix units: nearly the same picture, the usual way when it can't, one look per job."""
+import json
 import os
 import subprocess
 import sys
@@ -131,21 +132,48 @@ class Export(unittest.TestCase):
                                    stdin=subprocess.DEVNULL, env=dict(os.environ, ENHANCE_TOOLS=str(tools)))
                 self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-1000:])
                 return r.stdout
-            self.assertNotIn("no effect", go("--dry-run", "--faster"))
-            quick = go("--faster")
-            self.assertIn("Faster mode: quicker upscaling.", quick)
-            self.assertIn("detail, Faster", quick)
-            self.assertNotIn("isn't used", quick)
+            # Every export uses the matrix units, so Faster alone changes nothing here
+            self.assertIn("no effect", go("--dry-run", "--faster"))
             self.assertNotIn("Faster", go())
+            usual = (root / "out.mp4").read_bytes()
+            self.assertIn("The result is the standard one", go("--faster"))
+            self.assertEqual((root / "out.mp4").read_bytes(), usual)
+
+    def test_unfinished_job_keeps_its_way(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            src = root / "clip.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=3", "-pix_fmt",
+                            "yuv420p", src], check=True)
+
+            def go(out, stop=None):
+                p = subprocess.Popen([sys.executable, enhance.__file__, "--cleanup", "off", "--scale", "2", "--fps", "keep",
+                                      "--chunk-seconds", "1", "--out", root / out, src], stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL)
+                text = ""
+                for line in p.stdout:
+                    text += line
+                    if stop and stop in line:
+                        p.send_signal(2)
+                self.assertEqual(p.wait(), 130 if stop else 0, text[-2000:])
+            go("whole.mp4")
+            for name, change, same in (("a.mp4", False, True), ("b.mp4", True, False)):
+                go(name, "part 2/3")
+                work, = root.glob(".enhance-*.work")
+                state = json.loads((work / "state.json").read_text())
+                self.assertTrue(state["units"] and state["done"])
+                if change:      # begun before 1.12: no such note, so the rest is made the usual way
+                    del state["units"]
+                    (work / "state.json").write_text(json.dumps(state))
+                go(name)
+                self.assertEqual((root / name).read_bytes() == (root / "whole.mp4").read_bytes(), same)
 
 
 class Rules(unittest.TestCase):
-    def test_only_with_faster(self):
+    def test_when(self):
         plan = {"ai_model": "realesrgan-x2plus"}
         args = enhance.parse_args(["a.mp4"])
         with mock.patch.object(enhance, "matrix_units", return_value=True):
-            self.assertFalse(enhance.quick_upscale(plan, args))
-            args = enhance.parse_args(["--faster", "a.mp4"])
             self.assertTrue(enhance.quick_upscale(plan, args))
             self.assertFalse(enhance.quick_upscale({"ai_model": "realesr-animevideov3"}, args))
         with mock.patch.object(enhance, "matrix_units", return_value=False):

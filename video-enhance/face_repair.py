@@ -13,6 +13,7 @@ Usage:
   python face_repair.py FRAME_DIR --codeformer-dir DIR [--fidelity 0.8]
 """
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from contextlib import ExitStack, contextmanager
@@ -22,6 +23,7 @@ import json
 import os
 import sys
 import subprocess
+import threading
 import time
 from zipfile import BadZipFile
 import types
@@ -86,6 +88,47 @@ def half_parser(torch, net):
         def forward(self, x):
             return tuple(o.float() for o in self.net(x.half()))
     return HalfParser().eval()
+
+
+def half_detector(torch, net):
+    """The face finder with its large first steps at half precision. The last layers, which say where the eyes,
+    nose and mouth are, stay at full precision: at half they were up to 4.5 pixels off, this way 0.02.
+    A broken result is redone at full precision."""
+    first, usual, body, pyramid = (net.body, net.fpn), net.forward, net.body.forward, net.fpn.forward
+    kind = [torch.float16]
+    net.body.forward = lambda x: body(x.to(kind[0]))
+    net.fpn.forward = lambda x: [o.float() for o in pyramid(x)]
+    for part in first:
+        part.half()
+
+    def forward(x):
+        out = usual(x)
+        if not all(bool(torch.isfinite(o).all()) for o in out):
+            kind[0] = torch.float32
+            for part in first:
+                part.float()
+            try:
+                out = usual(x)
+            finally:
+                kind[0] = torch.float16
+                for part in first:
+                    part.half()
+        return out
+    net.forward = forward
+
+
+NEURAL_SHARE = 2        # with --neural, every second face goes to the Neural Engine...
+NEURAL_FACES = 60       # ...in a part with at least this many: its first use takes about 10 seconds
+
+
+def on_neural_engine(name, *given):
+    """Faster mode: a network on the Neural Engine, or None to keep the work on the graphics chip."""
+    try:
+        import neural_faces
+        return getattr(neural_faces, name)(*given)
+    except Exception as e:      # the usual way does the same job
+        print(f"      faces: not using the Neural Engine ({e})", file=sys.stderr, flush=True)
+        return None
 
 
 def keep_shape(cv2, np, face, out, sigma):
@@ -365,6 +408,33 @@ def read_reference(pipe, np, width, height):
 PARSE_COLOURS = [0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 255, 0, 0, 0]
 
 
+def quick_mask(helper, face):
+    """The parser's mask from the Neural Engine, or None if it isn't used here or failed (then never again)."""
+    skin = getattr(helper, "skin", None)
+    if not skin:
+        return None
+    try:
+        return skin[0](face)
+    except Exception as e:
+        print(f"      faces: the Neural Engine stopped, continuing without it ({e})", file=sys.stderr, flush=True)
+        skin.pop().close()
+        return None
+
+
+def usual_mask(helper, face_input, np, cv2, torch):
+    """Which pixels belong to the face, as ParseNet's class colours."""
+    from torchvision.transforms.functional import normalize
+    face_input = torch.from_numpy(cv2.cvtColor(face_input.astype("float32") / 255., cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy())
+    normalize(face_input, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+    with torch.no_grad():
+        parsed = helper.face_parse(torch.unsqueeze(face_input, 0).to(helper.device))[0]
+    parsed = parsed.argmax(dim=1).squeeze().cpu().numpy()
+    parse_mask = np.zeros(parsed.shape)
+    for idx, color in enumerate(PARSE_COLOURS):
+        parse_mask[parsed == idx] = color
+    return parse_mask
+
+
 def paste_faces(helper, np, cv2, torch):
     """CodeFormer's paste_faces_to_input_image, with the same numbers, for this program's one case (no extra
     upscaling, face parsing on, an 8-bit colour picture). Each face is worked on in a band of rows around it
@@ -373,12 +443,12 @@ def paste_faces(helper, np, cv2, torch):
     if (helper.upscale_factor != 1 or not helper.use_parse or img.ndim != 3 or img.shape[2] != 3
             or img.dtype != np.uint8):
         return helper.paste_faces_to_input_image()
-    from torchvision.transforms.functional import normalize
     h, w, _ = img.shape
     out = cv2.resize(img, (w, h), interpolation=cv2.INTER_LINEAR)
     fw, fh = helper.face_size
     corners = np.array([[0, 0, 1], [fw, 0, 1], [0, fh, 1], [fw, fh, 1]], np.float64)
-    for restored_face, inverse_affine in zip(helper.restored_faces, helper.inverse_affine_matrices):
+    masks = getattr(helper, "masks", None) or [None] * len(helper.restored_faces)
+    for restored_face, inverse_affine, parse_mask in zip(helper.restored_faces, helper.inverse_affine_matrices, masks):
         ys = (corners @ inverse_affine.T)[:, 1]
         margin = 8 + int(ys.max() - ys.min()) // 4
         y0 = min(max(int(np.floor(ys.min())) - margin, 0), h)
@@ -396,15 +466,9 @@ def paste_faces(helper, np, cv2, torch):
         w_edge = int(np.sum(whole) ** 0.5) // 20
         inv_mask_center = cv2.erode(inv_mask_erosion, np.ones((w_edge * 2, w_edge * 2), np.uint8))
         inv_soft_mask = cv2.GaussianBlur(inv_mask_center, (w_edge * 2 + 1, w_edge * 2 + 1), 0)[:, :, None]
-        face_input = cv2.resize(restored_face, (512, 512), interpolation=cv2.INTER_LINEAR)
-        face_input = torch.from_numpy(cv2.cvtColor(face_input.astype("float32") / 255., cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy())
-        normalize(face_input, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
-        with torch.no_grad():
-            parsed = helper.face_parse(torch.unsqueeze(face_input, 0).to(helper.device))[0]
-        parsed = parsed.argmax(dim=1).squeeze().cpu().numpy()
-        parse_mask = np.zeros(parsed.shape)
-        for idx, color in enumerate(PARSE_COLOURS):
-            parse_mask[parsed == idx] = color
+        if parse_mask is None:
+            face_input = cv2.resize(restored_face, (512, 512), interpolation=cv2.INTER_LINEAR)
+            parse_mask = usual_mask(helper, face_input, np, cv2, torch)
         parse_mask = cv2.GaussianBlur(parse_mask, (101, 101), 11)
         parse_mask = cv2.GaussianBlur(parse_mask, (101, 101), 11)
         parse_mask[:10, :] = 0
@@ -475,6 +539,8 @@ def repair(resources, argv, models):
     ap.add_argument("--half", action="store_true",
                     help="Faster mode: run the face model at half precision on the graphics chip (about twice as fast; "
                          "the faces differ by a fraction of a level)")
+    ap.add_argument("--neural", action="store_true",
+                    help="with --half: most of the face finder at half precision too, and the face parser on the Neural Engine")
     ap.add_argument("--timeline", help="source frame slots, committed endpoint and scene cuts for this part")
     ap.add_argument("--state", help="file that carries face tracks from one batch of frames to the next")
     ap.add_argument("--anchor", help="folder with the same frames made by plain (non-AI) enlarging of the "
@@ -538,7 +604,8 @@ def repair(resources, argv, models):
     # but rebuild all per-frame and per-track state from this request.
     device = pick_device(torch, args.device)
     half = bool(args.half and str(device) == "mps")
-    key = (repo, str(device), half)
+    neural = half and args.neural
+    key = (repo, str(device), half, neural)
     if models.get("key") != key:
         models.clear()
         old_cwd = os.getcwd()
@@ -550,6 +617,11 @@ def repair(resources, argv, models):
             configure_face_parser(helper, device, torch)
             if half and type(getattr(helper, "face_parse", None)).__name__ == "ParseNet":
                 helper.face_parse = half_parser(torch, helper.face_parse)
+                if neural:
+                    # A list, shared by the copies of the helper, so a failure is known to all
+                    helper.skin = [s for s in [on_neural_engine("Skin")] if s]
+            if neural:
+                half_detector(torch, helper.face_detector)
             models.update(key=key, registry=registry, helper=helper, gray=gray)
         finally:
             os.chdir(old_cwd)
@@ -652,6 +724,28 @@ def repair(resources, argv, models):
             net.quantize.get_codebook_feat = types.MethodType(codebook_feat, net.quantize)
         models["net"] = net
 
+    # Both chips repair faces. Which face goes where depends only on the part, so a resumed job gives the same file.
+    second = None
+    if neural and sum(map(len, plan)) >= NEURAL_FACES:
+        if "second" not in models:
+            models["second"] = on_neural_engine("Repair", net)
+        second = models["second"]
+    net_lock = threading.Lock()
+
+    def on_graphics_chip(tensor, fid):
+        with net_lock:
+            return face_model(torch, np, net, tensor.unsqueeze(0).to(device), fid, half)
+
+    def on_second(tensor, fid):
+        if models["second"]:
+            try:
+                return models["second"](tensor.numpy(), fid)
+            except Exception as e:
+                print(f"      faces: the Neural Engine stopped, continuing without it ({e})", file=sys.stderr, flush=True)
+                models["second"].close()
+                models["second"] = None
+        return on_graphics_chip(tensor, fid)
+
     # ---- pass 2: repair
     prev = {ti: t.history for ti, t in enumerate(tracks) if t.history is not None}
     committed_repairs = dict(prev)
@@ -660,6 +754,8 @@ def repair(resources, argv, models):
     # and blending with the next frame's inference, keeping at most one queued frame.
     def finish(snapshot, path, h, w, todo, anchors, predictions, slot):
         for (ti, _, fb, _, sigma), face, anchor, out in zip(todo, snapshot.cropped_faces, anchors, predictions):
+            if hasattr(out, "result"):
+                out = out.result()
             out = cv2.cvtColor(((out.transpose(1, 2, 0) + 1.0) * 127.5).round().astype(np.uint8),
                                cv2.COLOR_RGB2BGR)
             # Steady against this face's repair in the frame before. The faces are
@@ -679,6 +775,16 @@ def repair(resources, argv, models):
                 committed_repairs[ti] = prev[ti]
             restored = cv2.addWeighted(out, fb, face, 1.0 - fb, 0) if fb < 1.0 else out
             snapshot.add_restored_face(restored, face)
+        if paster is None:
+            paste(snapshot, path, h, w)
+            return
+        # The Neural Engine is slower to answer while it repairs faces too, so blending has its own thread
+        snapshot.masks = [quick_mask(snapshot, face) for face in snapshot.restored_faces]
+        while len(pasting) >= 2:
+            pasting.popleft().result()
+        pasting.append(paster.submit(paste, snapshot, path, h, w))
+
+    def paste(snapshot, path, h, w):
         result = paste_faces(snapshot, np, cv2, torch)
         if result.shape[:2] != (h, w):
             result = cv2.resize(result, (w, h), interpolation=cv2.INTER_AREA)
@@ -698,8 +804,11 @@ def repair(resources, argv, models):
 
     worker = resources.enter_context(ThreadPoolExecutor(max_workers=1)) if device.type == "mps" else None
     writer = resources.enter_context(ThreadPoolExecutor(max_workers=1)) if worker else None
+    paster = resources.enter_context(ThreadPoolExecutor(max_workers=1)) if worker and getattr(helper, "skin", None) else None
+    pasting = deque()
+    neural_pool = resources.enter_context(ThreadPoolExecutor(max_workers=1)) if second and worker else None
     writing = []
-    pending = None
+    pending = deque()
     start2 = time.monotonic()
     stream = None
     if args.anchor_size and any(plan):
@@ -735,12 +844,15 @@ def repair(resources, argv, models):
                 anchors = [cv2.warpAffine(aimg, M, helper.face_size, borderMode=cv2.BORDER_CONSTANT,
                                           borderValue=(135, 133, 132)) for M in helper.affine_matrices]
             predictions = []
-            for (_, _, _, fid, _), face, anchor in zip(todo, helper.cropped_faces, anchors):
+            for (ti, _, _, fid, _), face, anchor in zip(todo, helper.cropped_faces, anchors):
                 if args.from_anchor and anchor is not None:
                     face = anchor
                 tt = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
                 normalize(tt, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
-                out = face_model(torch, np, net, tt.unsqueeze(0).to(device), fid, half)
+                if neural_pool and (slots[i] + ti) % NEURAL_SHARE == 0:
+                    predictions.append(neural_pool.submit(on_second, tt, fid))
+                    continue
+                out = on_graphics_chip(tt, fid)
                 # Propagate failures to the outer retry instead of silently
                 # counting an unchanged or invalid prediction as repaired.
                 if not np.isfinite(out).all():
@@ -748,11 +860,12 @@ def repair(resources, argv, models):
                 predictions.append(out)
             helper.get_inverse_affine(None)
             if worker:
-                if pending is not None:
-                    pending.result()
+                # The Neural Engine may be a few frames behind
+                while len(pending) >= (4 if neural_pool else 1):
+                    pending.popleft().result()
                 # clean_all replaces the helper's per-frame lists. A shallow
                 # snapshot retains those lists and the image without copying models.
-                pending = worker.submit(finish, copy(helper), path, h0, w0, todo, anchors, predictions, slots[i])
+                pending.append(worker.submit(finish, copy(helper), path, h0, w0, todo, anchors, predictions, slots[i]))
             else:
                 finish(helper, path, h0, w0, todo, anchors, predictions, slots[i])
             if i < committed_count:
@@ -764,8 +877,10 @@ def repair(resources, argv, models):
             speed = (f" ({done / took:.1f} frames/s)" if done / took >= 0.5 else f" ({took / done:.0f} s per frame)") \
                 if took >= 2 else ""
             print(f"\r      faces: frame {done}/{n_fr}{speed}   ", end="", flush=True)
-    if pending is not None:
-        pending.result()
+    while pending:
+        pending.popleft().result()
+    while pasting:
+        pasting.popleft().result()
     if writing:
         writing.pop().result()
     print(f"\r      faces: repaired {faces_total} faces in {with_faces} of {n_fr} frames      ")

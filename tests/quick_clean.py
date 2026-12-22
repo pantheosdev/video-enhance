@@ -261,8 +261,8 @@ class Export(unittest.TestCase):
             self.assertEqual(code, 0, text)
             return text
         self.assertNotIn("no effect", dry("--faster"))
-        needs = "AI upscaling, noise removal" if enhance.matrix_units() else "noise removal"
-        self.assertIn(f"Faster has no effect here: it needs {needs}, Repair faces or in-between frames.", dry("--faster", "--cleanup", "off"))
+        more = " or AI upscaling of video up to 1920×1088" if enhance.matrix_units() else ""
+        self.assertIn(f"Faster has no effect here: it needs noise removal, Repair faces, in-between frames{more}.", dry("--faster", "--cleanup", "off"))
         self.assertNotIn("no effect", dry("--faster", "--cleanup", "off", "--faces"))
 
     @unittest.skipUnless(GPU and MODEL, "needs the graphics chip and the model")

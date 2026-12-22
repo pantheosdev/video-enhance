@@ -2061,7 +2061,7 @@ class FaceWorker:
 
 
 def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
-          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False):
+          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False):
     stats = workdir / "faces.json"
     track_state = framedir.parent / "faces_state.npz"
     previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
@@ -2077,6 +2077,8 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
             base.append("--from-anchor")
     if half:
         base.append("--half")
+        if neural:
+            base.append("--neural")
     if timeline is not None:
         metadata = framedir.parent / "faces_timeline.json"
         metadata.write_text(json.dumps(timeline))
@@ -2672,9 +2674,8 @@ def matrix_units():
 
 
 def quick_upscale(plan, args):
-    """Faster mode: Real-ESRGAN on the matrix units, for any size."""
-    return bool(getattr(args, "faster", False) and matrix_units()
-                and plan.get("ai_model") in ("realesrgan-x2plus", "realesrgan-x4plus"))
+    """Real-ESRGAN on the matrix units, for any size: closer to full precision than the usual way."""
+    return bool(matrix_units() and plan.get("ai_model") in ("realesrgan-x2plus", "realesrgan-x4plus"))
 
 
 def quick_clean(plan, args):
@@ -3285,10 +3286,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         if getattr(args, "combine", False) and not plan.get("combine"):
             hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
         quick_motion = plan["interp"] and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS
-        if getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not quick_motion and not quick_upscale(plan, args):
-            hints = ["Faster has no effect here: it needs AI upscaling, noise removal, Repair faces or in-between frames."
-                     if matrix_units() else
-                     "Faster has no effect here: it needs noise removal, Repair faces or in-between frames."] + hints[:2]
+        if (getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not quick_motion
+                and faster_problem(plan, args, True, both=quick_upscale(plan, args)) is not None):
+            hints = ["Faster has no effect here: it needs noise removal, Repair faces, in-between frames"
+                     + (" or AI upscaling of video up to 1920×1088." if matrix_units() else ".")] + hints[:2]
         for hint in hints:
             say("  Suggestion · " + hint)
         say("\n  (--dry-run: nothing was processed)")
@@ -3459,6 +3460,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "face_half" not in state:
         # Faster mode's half-precision face model. Saved once, so a resumed job keeps the way it started.
         state["face_half"] = bool(getattr(args, "faster", False) and not state["done"])
+    # The face parser on the Neural Engine, the face finder at half precision (1.12)
+    if "face_neural" not in state:
+        state["face_neural"] = state["face_half"] and not state["done"]
     if "quick_clean" not in state:
         state["quick_clean"] = quick_clean(plan, args) and not state["done"]
     brisk = state["quick_clean"]
@@ -3474,7 +3478,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     FALLBACK["units"] = state["units"]
     # Both chips together for 1080p and without noise removal (1.11)
     if "both_chips" not in state:
-        state["both_chips"] = state["units"] and not state["done"]
+        state["both_chips"] = bool(getattr(args, "faster", False) and state["units"] and not state["done"])
     # Apple's in-between frames. Saved once too: RIFE's look a little different.
     if "apple_motion" not in state:
         state["apple_motion"] = bool(getattr(args, "faster", False) and not state["done"] and MOTION_BIN.exists())
@@ -3487,8 +3491,6 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
         say("      Faster mode: quicker noise removal.")
-    elif state["units"]:
-        say("      Faster mode: quicker upscaling.")
     quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
     if quick:
         shared = both_networks if state["both_chips"] else images
@@ -3496,7 +3498,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         state["faster_used"] = quick = reason is None
         if reason:
             log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
-            if not brisk and not (state["apple_motion"] and motion) and not state["units"]:
+            if not brisk and not (state["apple_motion"] and motion) and not plan["faces"]:
                 say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
     for ci, ch in enumerate(chunks):
         source_unchanged(src, st)
@@ -3622,7 +3624,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                            src_short=min(plan["src_size"]), worker=worker if len(chunks) > 1 else None,
-                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", half=state["face_half"], timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", half=state["face_half"], neural=state["face_neural"], timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
                     shutil.rmtree(anchor, ignore_errors=True)
@@ -3976,8 +3978,6 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         if state.get("faster_used"):
             done[-1] += (", partly with the Neural Engine" if state.get("faster_failed")
                          else ", with the Neural Engine")
-        elif state.get("units") and not FALLBACK["esr"] and not FALLBACK["esr_cpu"] and not FALLBACK["esr_torch"]:
-            done[-1] += ", Faster"
     if plan["faces"]:
         done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames"
                     + (f" ({fstats['skipped_small']} too small to repair safely, left as they were)"
@@ -4107,8 +4107,9 @@ def parse_args(argv):
                    help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")
     p.add_argument("--faster", action="store_true", default=argparse.SUPPRESS,
                    help="saves time with tiny picture differences: about a quarter of the noise removal time, more on "
-                        "4K, about half the upscaling time (on an M5 or later, or with noise removal on), about a "
-                        "third of the face repair time and more than half of the time for in-between frames")
+                        "4K, about a third of the upscaling time or more for video up to 1080p (on an M5 or later, "
+                        "or with noise removal on), more than half of the face repair time and more than half of the "
+                        "time for in-between frames")
     p.add_argument("--combine", action="store_true", default=argparse.SUPPRESS,
                    help="before noise removal, average each frame with its neighbours where they show the same "
                         "thing. Recovers real detail in noisy video. Takes a little longer")

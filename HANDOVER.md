@@ -291,3 +291,20 @@ With Faster on an M5 or later, the Neural Engine now also upscales video up to 1
 - The report no longer mentions the Neural Engine if it failed on the first part.
 
 Tests: tests/faster_mode.py.
+
+## 1.12.0 build 25, 22 December: quicker upscaling in every export, faces on both chips
+
+**The normal export changed**, with the user's yes given on 22 December: on an M5 or later Real-ESRGAN runs on the matrix units (`_Units` in esr_arch.py) without Faster too. The condition was that no difference can be seen.
+- Against full precision it is slightly closer than the usual way (x2plus mean 0.032 against 0.043 of a level, x4plus 0.038 against 0.042). The largest difference between the two on real frames was 3 levels.
+- Whole normal exports of 1-second clips: 20 → 12 s, 12 → 11 s, 26 → 15 s. ProRes at least 54.6 dB against 1.11.0; MP4 at least 45.7 dB, mostly the encoder's own choices. No difference visible at 3x zoom where they differ most.
+- Unfinished jobs keep their way (state key `units`). In-between frames and noise removal in normal exports are as before.
+- Faster alone no longer changes anything for video that the Neural Engine can't upscale; `--dry-run` says so.
+
+**Faster repairs faces on both chips** (neural_faces.py, state key `face_neural`, option `--neural` of face_repair.py). Two faces per frame at 1096x1080: 380 → 209 ms per frame. A 5-second export with two people: 103 → 83 s, of which faces 50 → 30 s. Against the standard face repair 63 dB; Faster was at 65 before.
+- ParseNet, which finds the skin, always runs on the Neural Engine: 27 ms against 50 on the graphics chip, masks at most 0.03 apart. CodeFormer runs there for every second face, about 97 ms against 93.
+- The models are written on the Mac from the weights that are already there, as program text and numbers. No converter is needed. They are `tools/faster/faces-1.mlmodelc` and `repair-1.mlmodelc` (220 MB); give them a new number when their program changes. The first use of the second takes about 10 seconds, so parts with fewer than 60 faces don't use it.
+- Neural Engine lessons: the `pad` step made ParseNet 2.5 times slower than joining the mirrored rows on; `silu` and `sigmoid` were 18 times less exact in place than x/2 + x/2 tanh(x/2); variances need each group scaled to about 1 first, or squares overflow; CodeFormer's last two blocks reach 43,000, so they are made 64 times smaller before the last normalisation.
+- The face finder runs its large first steps at half precision, 45 → 25 ms. All of it at half precision moved the found points by up to 4.5 pixels; with the last layers at full precision it is 0.02.
+- If the Neural Engine fails, the graphics chip takes over within the same frame.
+
+Tests: tests/face_half.py, tests/matrix_units.py.

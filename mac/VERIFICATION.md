@@ -327,3 +327,7 @@ New: Speed in the main window and ProRes in Advanced. Tips, settings, queue and 
 ## 1.11.0 build 24, 22 December
 
 The app itself is unchanged apart from its version. Tips, settings, queue and recovery checks pass.
+
+## 1.12.0 build 25, 22 December
+
+The app itself is unchanged apart from its version. Tips, settings, queue and recovery checks pass.
