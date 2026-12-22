@@ -40,7 +40,7 @@ SHAPE = (1, 64, 360, 640)
 # without noise removal 0.53 -> 0.35 s (1280x720 made 2x), 1.21 -> 0.82 (1920x1080 2x), 0.50 -> 0.33 (640x360 4x).
 # With noise removal 640x360 made 4x gains as well. At 2x cleaning keeps the graphics chip busy: every share was slower.
 SHARE = {(2, True): 0, (4, True): 1 / 4, (2, False): 1 / 4, (4, False): 1 / 4}      # (scale, with noise removal)
-LIGHT_SHARE = {True: 0, False: 1 / 2}      # the same for the lighter network: with and without noise removal
+LIGHT_SHARE = {True: 0, "half": 1 / 3, False: 1 / 2}      # the same for the lighter network; "half": noise removal at half size (1.15)
 WRITERS = 3             # pictures fitted and saved at the same time
 # Sizes (height, width) whose lighter middle is written in 8 strips, see write_light. Only sizes measured here:
 # macOS prepares these in 4 to 6 seconds, but needed 100 for 360x640 in 4 strips and over ten minutes for smaller pieces.

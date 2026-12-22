@@ -108,7 +108,7 @@ class Suitable(unittest.TestCase):
             self.assertIsNotNone(faster.unsuitable(job(**change), ARGS, True, good, light=True), change)
         self.assertIn("damaged", faster.unsuitable(job(), ARGS, True, lambda p: "wrong" if p == faster.LIGHT else good(p), light=True))
         self.assertIsNone(faster.unsuitable(job(), ARGS, True, lambda p: "wrong" if p == faster.LIGHT else good(p)))
-        self.assertEqual(set(faster.LIGHT_SHARE), {True, False})
+        self.assertEqual(set(faster.LIGHT_SHARE), {True, "half", False})
 
     @unittest.skipUnless(faster.LIGHT.exists(), "needs the lighter upscaler")
     def test_when_the_lighter_upscaler_is_used(self):

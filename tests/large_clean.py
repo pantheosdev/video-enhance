@@ -53,14 +53,14 @@ class SlowProcessor(unittest.TestCase):
 
 class Scope(unittest.TestCase):
     def test_only_4k_with_faster_and_noise_removal(self):
-        on, off = SimpleNamespace(faster=True), SimpleNamespace()
+        on, off = SimpleNamespace(faster=True, ai_4x=False, cleanup="auto"), SimpleNamespace()
         self.assertTrue(enhance.half_clean(plan(), on))
         self.assertTrue(enhance.half_clean(plan(2160, 3840), on))
         self.assertTrue(enhance.half_clean(plan(strength=0.6), on))
         self.assertFalse(enhance.half_clean(plan(), off))
         self.assertFalse(enhance.half_clean(plan(strength=None), on))
         for size in ((1280, 720), (1920, 1080), (2560, 1440)):
-            self.assertFalse(enhance.half_clean(plan(*size), on))
+            self.assertFalse(enhance.half_clean(plan(*size), on))      # not enlarged; tests/light_noise.py has the rest
 
     def test_the_worker_is_told(self):
         for half in (False, True):

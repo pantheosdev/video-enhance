@@ -1877,7 +1877,7 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
     up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
-    half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back.
+    half: Faster mode for 4K and small video. The AI sees a half-size picture and fine detail is put back.
     quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames).
     one_pass: with quick, most of the network's work in one pass through memory (1.8.4).
     windows: with one_pass, on the matrix units of an M5 or later (1.8.5). deep: all levels (1.10.0).
@@ -1925,7 +1925,7 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
         job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
         if FALLBACK.get("units"):
             clean = bool(c.get("strength"))
-            job["units"], job["share"] = True, faster.LIGHT_SHARE[clean] if light else faster.SHARE[plan["ai_scale"], clean]
+            job["units"], job["share"] = True, faster.LIGHT_SHARE["half" if half else clean] if light else faster.SHARE[plan["ai_scale"], clean]
         if light:
             job["light"] = True
         cmd = [str(c) for c in args[1:]] + ["--device", "mps", "--faster-job", json.dumps(job)]
@@ -2670,9 +2670,23 @@ def format_space(size):
 
 
 def half_clean(plan, args):
-    """Faster mode for 4K and up: the AI clean-up works on a half-size picture."""
-    return bool(getattr(args, "faster", False) and (plan.get("cleanup") or {}).get("strength")
-                and math.prod(plan["src_size"]) >= HALF_CLEAN_PIXELS)
+    """Faster mode: the AI clean-up works on a half-size picture. For 4K and up, and since 1.15 for small
+    video that the lighter upscaler enlarges."""
+    if not getattr(args, "faster", False) or not (plan.get("cleanup") or {}).get("strength"):
+        return False
+    return math.prod(plan["src_size"]) >= HALF_CLEAN_PIXELS or half_small(plan, args)
+
+
+def half_small(plan, args):
+    """Measured in real exports against the original at 1080p, half size compared with whole: small text the
+    same, faces and noisy clips up to 0.4 dB less, no difference to the eye except the faintest lines. Dark
+    video lost up to 0.7 dB, and part of a guitar string once brightened, so it keeps the whole size. So do
+    1080p sources (0.8 dB less on small text), Combine frames and a full setting made by hand."""
+    if (math.prod(plan["src_size"]) >= 1920 * 1080 or not light_upscale(plan, args) or args.cleanup == "full"
+            or plan.get("combine")):
+        return False
+    lifted = plan.get("tone") or plan.get("tone_phases") or plan.get("zones") or plan.get("shadow_grain")
+    return bool(not lifted and plan["analysis"]["l_p90"] >= LIT_P90[0])
 
 
 @lru_cache(maxsize=1)
@@ -3550,7 +3564,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
         say("      Faster mode: quicker noise removal.")
-    quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
+    # 4K leaves no memory for both networks at once
+    quick = (getattr(args, "faster", False) and not (half and pixels >= HALF_CLEAN_PIXELS)
+             and not state.get("faster_failed"))
     if quick:
         shared = both_networks if state["both_chips"] else images
         reason = faster_problem(plan, args, shared is not None, state["faster_sizes"], state["both_chips"], state["light"])
@@ -3617,7 +3633,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     tones = phase_tones(plan, slots, base, window["start"])
                 tk = time.monotonic()
                 plain = tmp / "plain" if from_source else None
-                if quick and not restore(cur, tmp / "clean", plan, tones, shared, up=tmp / "up", quick=brisk,
+                if quick and not restore(cur, tmp / "clean", plan, tones, shared, up=tmp / "up", half=half, quick=brisk,
                                          one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"],
                                          plain=plain):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")

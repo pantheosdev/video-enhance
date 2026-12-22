@@ -267,8 +267,8 @@ def run_tiled(torch, net, x, tile, pad):
 
 
 def clean_half(torch, net, x, tile, pad):
-    """Faster clean-up for 4K: the network sees the picture at half size, about four times less
-    work. Brightness detail too fine for that size comes from the frame itself, only where it
+    """Faster clean-up for 4K, and for small video that is enlarged (1.15). The network
+    sees the picture at half size, about four times less work. Brightness detail too fine for that size comes from the frame itself, only where it
     stands out above the noise and the cleaned picture has structure too, so grain stays out.
     Compared with clean 4K originals it scored close to the full way. At 1080p it lost detail."""
     F = torch.nn.functional
@@ -306,7 +306,7 @@ def main(argv=None, models=None, on_clean=None):
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--tile", type=int, default=768)
     ap.add_argument("--half-size", action="store_true",
-                    help="clean a half-size picture and put fine detail back (for 4K)")
+                    help="clean a half-size picture and put fine detail back (for Faster)")
     ap.add_argument("--plain", help="also write each frame here with the same brightness changes but "
                                      "without the AI clean-up (face repair starts from these)")
     ap.add_argument("--quick", action="store_true",

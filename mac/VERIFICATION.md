@@ -343,3 +343,7 @@ The app itself is unchanged apart from its version.
 ## 1.14.0 build 28, 22 December
 
 The app itself is unchanged apart from its version. The tips, controls, queue and recovery checks pass.
+
+## 1.15.0 build 29, 22 December
+
+The app itself is unchanged apart from its version. The tips, controls, queue and recovery checks pass.

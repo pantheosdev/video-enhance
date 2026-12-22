@@ -337,3 +337,13 @@ The lighter upscaler smooths light noise by itself, so Faster skips the separate
 - The step also stays for video that is dark or gets brightened, blocky video, Combine frames, the Video model, 4x on request, and Full noise removal chosen by hand.
 
 Tests: tests/light_noise.py.
+
+## 1.15.0 build 29, 22 December: Faster removes noise at half size below 1080p too
+
+Faster already cleaned 4K at half size and put the fine detail back. It now does the same for well-lit video below 1080p that the lighter upscaler enlarges. 50 frames of noisy 720p made 1080p with noise removal took 24 s and now take 16; 480p 15 and 10. Standard exports are unchanged.
+- The rule is `half_small` in enhance.py. It is saved with the job as `half_clean`, so an unfinished job keeps its way.
+- Unlike 4K, both chips work at once. The graphics chip also upscales a third of the frames (`LIGHT_SHARE["half"]` in faster.py); a quarter to a half took the same time.
+- Real exports against the original at 1080p, whole and half size: small text 30.52 and 30.55 dB, noisy clip 36.82 and 36.61, faces 36.45 and 36.03, small faces 33.16 and 33.04. No more flicker. Zoomed in, only the faintest lines differ, such as a seam on a dark jacket.
+- The whole size stays for dark or brightened video (up to 0.7 dB less, and part of a guitar string was lost), for 1080p sources (0.8 dB less on small text), Combine frames, 4x on request, and Full noise removal chosen by hand.
+
+Tests: tests/light_noise.py (test_half_size_noise_removal_below_4k, test_half_size_stop_and_older_jobs).
