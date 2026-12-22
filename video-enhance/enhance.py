@@ -74,6 +74,8 @@ COMBINE_PIXELS = 2560 * 1440     # Combine frames: up to this size
 HALF_CLEAN_PIXELS = 6_000_000   # Faster: from about 4K up, noise removal works on a half-size picture
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
+REBUILD_WEIGHTS = TOOLS / "rebuild"      # Rebuild (rebuild.py): wan.safetensors 10 GB, flash.safetensors 0.1 GB
+REBUILD_MEMORY = 20e9    # bytes the Mac needs: the networks and their work take 12 to 16 GB
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
 INITIAL_BACKENDS = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
@@ -165,7 +167,7 @@ def need_file(path, fix="Run install.sh again."):
 
 
 def ffprobe(path):
-    out, _ = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
+    out, _ = run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_chapters", "-show_format", path],
                  "Reading the video file", capture=True)
     try:
         return json.loads(out)
@@ -1217,13 +1219,26 @@ def build_plan(src, info, args, window):
         model = "real"
     elif model == "lanczos":
         notes.append("no AI upscaler: plain (Lanczos) resizing, nothing is invented")
+    elif model == "rebuild":
+        problem = rebuild_problem()
+        if problem:
+            raise Stop(problem)
+        notes.append("Rebuild: AI draws new detail, so faces and small text can change")
     elif model == "video" and not VSR_WEIGHTS.exists():
         notes.append("the video upscaler isn't installed, so the photo upscaler is used")
         model = "real"
     elif model == "video" and max(w, h) > VSR_MAX_SIDE:
         notes.append("big source, so the photo upscaler is used instead of the video one")
         model = "real"
-    if s > 1.05 and model != "lanczos":
+    if model == "rebuild":
+        import rebuild
+        ai = ("relayvsr", 4)        # also at the same size, to repair damage
+        plan["feed"] = rebuild.feed_size(w, h, W, H)
+        if args.faces and not args.no_faces:
+            notes.append("Rebuild already redraws faces, so Repair faces is left out")
+        if args.sharpen == 0.3:
+            args = argparse.Namespace(**{**vars(args), "sharpen": 0.0})     # its picture is crisp already
+    elif s > 1.05 and model != "lanczos":
         if model == "video":
             ai = ("realbasicvsr", 4)
         elif model == "real":
@@ -1234,7 +1249,7 @@ def build_plan(src, info, args, window):
         else:
             f = 2 if s <= 2 else (3 if s <= 3 else 4)
             ai = (f"realesr-animevideov3-x{f}", f)
-        if s > 4.01:
+        if s > 4.01 and model != "rebuild":
             notes.append(f"needs {s:.1f}× enlargement; AI does 4×, the rest is regular scaling")
     plan.update(src_size=[w, h], out_size=[W, H], ai_model=ai[0] if ai else None, ai_scale=ai[1] if ai else 1)
 
@@ -1256,6 +1271,8 @@ def build_plan(src, info, args, window):
     if a.get("head_vf"):
         pre.append(a["head_vf"])
     strength, clean_level = cleanup_plan(a, args, w, h)
+    if model == "rebuild" and args.cleanup == "auto":
+        strength, clean_level = None, "off"         # Rebuild removes noise and compression damage by itself
     plan["cleanup"] = {"strength": strength, "level": clean_level}
     tone_options = {"cleaned": bool(strength) and strength >= 1.0, "auto_grain": args.denoise == "auto"}
     tone = None if args.no_color else tone_plan(a, **tone_options)
@@ -1481,7 +1498,7 @@ def build_plan(src, info, args, window):
             if "decoder" in err.lower() and "not found" in err.lower() or "no decoder" in err.lower():
                 raise Stop(f"This video's sound ({ast.get('codec_name') or 'unknown format'}) can't be read. "
                            "Set Audio to Mute (--no-audio) to export the picture.")
-    plan["faces"] = bool(args.faces) and not args.no_faces
+    plan["faces"] = bool(args.faces) and not args.no_faces and model != "rebuild"
     # Keep older checkpoints on their original detector geometry across parts.
     if plan["faces"]:
         plan["eye_spacing"] = True
@@ -1519,6 +1536,21 @@ def repeated_frames(src, window, plan, n_frames):
         log(f"repeated frames: counted {len(flags)} slots but the video has {n_frames}; not used")
         return None
     return "".join(flags)
+
+
+def chapter_file(info, start, length, slow, path):
+    """The source's chapters at their times in the result, or None if none is left."""
+    lines = [";FFMETADATA1"]
+    for c in info.get("chapters") or []:
+        t0, t1 = ((float(c[k]) - start) * slow for k in ("start_time", "end_time"))
+        t0, t1 = max(0.0, t0), min(length, t1)
+        if t1 - t0 > 0.01:
+            title = re.sub(r"([=;#\\\n])", r"\\\1", (c.get("tags") or {}).get("title", ""))
+            lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(t0 * 1000)}", f"END={round(t1 * 1000)}", f"title={title}"]
+    if len(lines) == 1:
+        return None
+    path.write_text("\n".join(lines) + "\n")
+    return path
 
 
 def slices(w, h):
@@ -1669,6 +1701,39 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
     log(f"combined {done} frames in {time.monotonic() - started:.1f} s")
 
 
+def rebuild_problem():
+    """Why Rebuild can't run on this Mac, or None if it can."""
+    missing = [n for n in ("wan.safetensors", "flash.safetensors") if not (REBUILD_WEIGHTS / n).is_file()]
+    if missing:
+        return (f"Rebuild needs its AI files (10 GB), and {' and '.join(missing)} can't be found in {REBUILD_WEIGHTS}.\n"
+                "Choose another Upscaling setting, or run install.sh --rebuild to download them.")
+    try:
+        memory = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"]))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "Rebuild only works on a Mac with an Apple chip. Choose another Upscaling setting."
+    if memory < REBUILD_MEMORY:
+        return f"Rebuild needs a Mac with 24 GB of memory. This one has {memory / 2**30:.0f} GB. Choose another Upscaling setting."
+    return None
+
+
+def upscale_rebuild(indir, outdir, plan, first, stretches, images, mix=1.0):
+    """Rebuild: key frames by a large AI, every frame by a small one. Makes frames of the final size."""
+    n = sum(hi - lo for *_, lo, hi in stretches)
+    job = json.dumps({"weights": str(REBUILD_WEIGHTS), "first": first, "stretches": stretches,
+                      "feed": plan["feed"], "size": plan["out_size"], "mix": mix})
+    for attempt in (1, 2):
+        shutil.rmtree(outdir, ignore_errors=True)
+        outdir.mkdir(parents=True)
+        log(f"\nrebuild {indir} {outdir} {job}")
+        with open(LOG, "a") as lf:
+            if images.run("rebuild", [str(indir), str(outdir), job], lf, outdir, n):
+                return
+        if attempt == 1:
+            say("      Rebuild had a problem. Trying this part once more…")
+    raise Stop(f"Rebuild failed. The finished parts are kept, so you can continue later.\n"
+               f"Close other large apps first: it needs up to 16 GB of memory. Details are in {LOG}.")
+
+
 def scene_cuts(prep, fps, n_frames):
     """Frames that start a new scene. ffmpeg's score depends on brightness, so a cut between two dark
     scenes stays under the fixed limit, and the in-between frame melted them together. A weaker jump
@@ -1809,6 +1874,9 @@ def image_worker_main():
         if stage == "faster":
             import faster
             faster.process(argv, restore, models)
+        elif stage == "rebuild":
+            import rebuild
+            rebuild.process(argv, models)
         else:
             helper = {"cleanup": restore, "upscale": upscale_esr}[stage]
             process_image_part(stage, argv, helper, models, boundary)
@@ -2093,6 +2161,7 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
         FALLBACK["restore_cpu"] = True
 
 
+VIDEO_MODELS = ("realbasicvsr", "relayvsr")      # these look at neighbouring frames
 VSR_CONTEXT = 4     # frames taken from the neighbouring parts, so each part starts with history
 
 
@@ -2730,6 +2799,7 @@ def time_breakdown(times, total):
 # more padding and setup work. Keep the older allowance for other models.
 EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 EST_COMBINE = 0.2
+EST_REBUILD = 0.3      # per million pixels of its own 4x picture
 FASTER_HALF, FASTER_CLEAN = 0.88, 0.6   # share of the clean-up time Faster saves
 EST_LIGHT = 0.25        # Faster's lighter upscaler, for 2x and 4x: 0.18 to 0.21 s for a 720p frame
 UNITS_SAVE = 0.45       # share of the upscaling time the matrix units save
@@ -2756,7 +2826,9 @@ def estimate_seconds(plan, window, W, H, base, out_fps):
     if plan.get("combine"):
         t += EST_COMBINE * mp_in * n_in
     model = plan["ai_model"]
-    if model:
+    if model == "relayvsr":
+        t += (EST_REBUILD * 16 * math.prod(plan["feed"]) / 1e6 + 0.03 * mp_out) * n_in + 12
+    elif model:
         rate = {"realesrgan-x2plus": EST_X2, "realesrgan-x4plus": EST_X4}.get(model, 6.0)
         t += rate * mp_in * n_in
     t += estimate_motion(plan, W, H, n_out)
@@ -2924,6 +2996,8 @@ def faster_problem(plan, args, shared_worker, sizes=True, both=False, light=Fals
 def show_estimates(plan, window, base, out_fps, args, parent):
     duration = window["dur"]
     seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
+    if plan["ai_model"] == "relayvsr":
+        args = argparse.Namespace(**{**vars(args), "faster": False})     # its own networks, Faster has nothing to change
     if half_clean(plan, args):
         # Measured with whole half-size frames: 33 s against 180 s of clean-up, then 30% less in one
         # pass and 24% less by windows
@@ -3483,9 +3557,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if plan["color"]:
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
-        kind = "video AI upscale, uses neighbouring frames" if plan["ai_model"] == "realbasicvsr" else "AI upscale"
+        kind = "video AI upscale, uses neighbouring frames" if plan["ai_model"] == "realbasicvsr" else "Rebuild" if plan["ai_model"] == "relayvsr" else "AI upscale"
         step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({LIGHT_WEIGHTS.stem if light_upscale(plan, args) else plan['ai_model']})"
-             + ("; AI draws freely (--ai-free)" if args.ai_free else "; kept to the video's own shapes and detail"))
+             + ("; new detail over the video's own colours" if plan["ai_model"] == "relayvsr" else
+                "; AI draws freely (--ai-free)" if args.ai_free else "; kept to the video's own shapes and detail"))
     elif (W, H) != tuple(plan["src_size"]):
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
@@ -3629,7 +3704,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             state["combined_sha256"] = digest(frames_from)
             save_state()
     if "chunks" not in state:
-        cuts = scene_cuts(prep, base, n_frames) if motion or plan["faces"] else []
+        rebuilding = plan["ai_model"] == "relayvsr"
+        cuts = scene_cuts(prep, base, n_frames) if motion or plan["faces"] or rebuilding else []
+        if rebuilding:
+            state["cuts"] = cuts
         state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds, repeats)
         state["n_frames"] = n_frames
         save_state()
@@ -3683,7 +3761,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     both_networks = images      # Faster checks the memory for larger video itself
-    if pixels > limit or plan["ai_model"] == "realbasicvsr":
+    if pixels > limit or plan["ai_model"] in VIDEO_MODELS:
         images = None
     # Keep one clean-up look across a resumed job, also one started before 4K was supported
     if "half_clean" not in state:
@@ -3734,7 +3812,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     elif brisk:
         say("      Faster mode: quicker noise removal.")
     # 4K leaves no memory for both networks at once
-    quick = (getattr(args, "faster", False) and not (half and pixels >= HALF_CLEAN_PIXELS)
+    quick = (getattr(args, "faster", False) and plan["ai_model"] != "relayvsr" and not (half and pixels >= HALF_CLEAN_PIXELS)
              and not state.get("faster_failed"))
     if quick:
         shared = both_networks if state["both_chips"] else images
@@ -3777,17 +3855,21 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             if plan["ai_model"] == "realbasicvsr":       # give the video upscaler history across part edges
                 head = min(VSR_CONTEXT, ch["start"])
                 tail = max(0, min(VSR_CONTEXT, n_frames - (ch["start"] + count)))
+            elif plan["ai_model"] == "relayvsr":
+                import rebuild
+                first, last, stretches = rebuild.schedule(ch["start"], ch["start"] + count, state["cuts"], n_frames)
+                head, tail = ch["start"] - first, last + 1 - (ch["start"] + count)
             need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
             # Face repair starts from the frames before AI clean-up, with the same brightness changes
             from_source = bool(plan["faces"] and state["face_source"] and plan["ai_model"]
-                               and plan["ai_model"] != "realbasicvsr" and (plan.get("cleanup") or {}).get("strength"))
+                               and plan["ai_model"] not in VIDEO_MODELS and (plan.get("cleanup") or {}).get("strength"))
             extract(frames_from, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
                     deep=need_restore and (a.get("bits", 8) > 8 or frames_from != prep))   # only restore.py reads 16-bit frames
             cur = tmp / "in"
             # Frames the camera only repeated: left out of the AI work (they'd cost time and
             # come out the same), and rebuilt at the end
             pos = None
-            if repeats and plan["ai_model"] != "realbasicvsr":
+            if repeats and plan["ai_model"] not in VIDEO_MODELS:
                 pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
                 if len(pos) == count:
                     pos = None
@@ -3827,6 +3909,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 trim_frames(cur, head, tail)
                 if FALLBACK["vsr"] and not state.get("vsr_fallback"):
                     state["vsr_fallback"] = True
+            elif plan["ai_model"] == "relayvsr":
+                upscale_rebuild(cur, tmp / "up", plan, first, stretches, both_networks, args.ai_mix)
+                fitted = True       # comes out at the final size
             elif quick:
                 fitted = True       # already done during the clean-up
             elif plan["ai_model"]:
@@ -3874,7 +3959,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     shutil.rmtree(anchor, ignore_errors=True)
                 state.setdefault("face_stats_by_part", {})[str(ci)] = fs
                 timer.add("faces", tk)
-            if plan["ai_model"] == "realbasicvsr" and repeats and motion:
+            # (Rebuild would draw a repeated picture a little differently each time)
+            if plan["ai_model"] in VIDEO_MODELS and repeats and (motion or plan["ai_model"] == "relayvsr"):
                 pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
                 if len(pos) == count:
                     pos = None
@@ -3929,8 +4015,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     tk = time.monotonic()
     encoder.collect()
     timer.add("encode", tk)
-    if images is not None:
-        images.close()
+    both_networks.close()
     worker.close()
     for fs in (state.get("face_stats_by_part") or {}).values():
         for k in face_stats:
@@ -3962,16 +4047,21 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     tmp_out.unlink(missing_ok=True)
     parts = sum((work / f"chunk_{ci:05d}.{ending}").stat().st_size for ci in range(len(chunks)))
     disk_check(out.parent, parts * 1.02, "Free up space and retry. The finished parts are kept.")
+    total_frames = sum(int(state["frames_out"][str(ci)]) for ci in range(len(chunks)))
+    vid_len = float(Fraction(total_frames) / out_fps)
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", joined]
     separate_audio = audio is not None and audio != src
     if separate_audio:
         cmd += ["-i", audio]
-    cmd += ["-i", src, "-map", "0:v:0"]
+    cmd += ["-i", src]
+    # Chapters move along with a preview's start and with slow motion
+    marks = chapter_file(info, window["start"], vid_len, plan.get("slow", 1), work / "chapters.txt")
+    if marks:
+        cmd += ["-f", "ffmetadata", "-i", marks]
+    cmd += ["-map_chapters", str(3 if separate_audio else 2) if marks else "-1", "-map", "0:v:0"]
     if audio:
         stream = "1:a:0" if separate_audio else f"1:{plan['audio']['index']}"
         cmd += ["-map", stream, "-c:a", "copy"]
-    total_frames = sum(int(state["frames_out"][str(ci)]) for ci in range(len(chunks)))
-    vid_len = float(Fraction(total_frames) / out_fps)
     if audio:
         # MP4 uses the last packet duration to trim encoder padding. A plain
         # -t drops later packets but can keep a fraction of an extra block.
@@ -3990,6 +4080,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if hevc10:
         cmd += ["-tag:v", "hvc1"]
     if ending == "mov":
+        tag = next(((s.get("tags") or {}).get("timecode") for s in info["streams"] if (s.get("tags") or {}).get("timecode")), None)
+        if tag and not plan.get("slow") and not window["start"] and out_fps == Fraction(a["src_fps"]):
+            cmd += ["-timecode", tag]       # lets an editing program line it up with the original
         cmd += ["-bsf:v", "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709"]
     else:
         codec = "hevc" if hevc10 else "h264"
@@ -4228,12 +4321,14 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         done.append(f"AI compression and noise clean-up ({cl['level']}{', at half size' if state.get('half_clean') else ', Faster' if state.get('quick_clean') else ''})")
     if plan["ai_model"] == "realbasicvsr" and not FALLBACK["vsr"]:
         done.append("video AI upscale (RealBasicVSR)")
+    elif plan["ai_model"] == "relayvsr":
+        done.append("picture rebuilt by AI (RelayVSR), with invented detail")
     elif plan["ai_model"]:
         m = LIGHT_WEIGHTS.stem if state.get("light") else plan["ai_model"]
         done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else
                     f"AI upscale ({m}, on the processor)" if FALLBACK["esr_cpu"] else
                     f"AI upscale ({ncnn_model(plan['ai_model']) if (m == 'realbasicvsr' or FALLBACK['esr_torch']) else m})")
-    if plan["ai_model"]:
+    if plan["ai_model"] and plan["ai_model"] != "relayvsr":
         done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
                      else ", kept to the video's own shapes and detail")
         if state.get("faster_used"):
@@ -4317,7 +4412,11 @@ def check_tools(plan):
     if plan["ai_model"] == "realbasicvsr":
         need_file(VSR_SCRIPT)
         need_file(VSR_WEIGHTS, "Run install.sh again, or use --model real.")
-    if plan["ai_model"] and FALLBACK["esr"]:
+    if plan["ai_model"] == "relayvsr":
+        need_file(HERE / "rebuild.py")
+        if not torch_ok:
+            raise Stop("PyTorch (needed for Rebuild) is missing. Run install.sh again.")
+    elif plan["ai_model"] and FALLBACK["esr"]:
         need_file(BACKUP_WEIGHTS)
     elif plan["ai_model"]:
         need_file(ESR_BIN)
@@ -4359,10 +4458,12 @@ def parse_args(argv):
                    help="slow motion: 2 plays at half speed, 4 at a quarter. Uses the video's own pictures where "
                         "there are enough, as in 60 fps phone video, and AI in-between frames for the rest. The "
                         "sound is slowed too")
-    p.add_argument("--model", choices=["auto", "video", "real", "fast", "anime", "lanczos"], default="auto",
+    p.add_argument("--model", choices=["auto", "video", "real", "fast", "anime", "rebuild", "lanczos"], default="auto",
                    help="upscaler: auto (default, same as real), real (photo upscaler on the graphics chip), "
                         "video (RealBasicVSR, uses neighbouring frames; much slower, try it on a preview first), "
-                        "fast (fastest, smoother 'painted' look), anime (cartoons), or lanczos "
+                        "fast (fastest, smoother 'painted' look), anime (cartoons), rebuild (for small, blurry or "
+                        "damaged video: a large AI draws new detail, which can change faces and small text; needs "
+                        "24 GB of memory and a 10 GB download), or lanczos "
                         "(no AI: plain resizing that invents nothing)")
     p.add_argument("--hevc10", action="store_true", default=argparse.SUPPRESS,
                    help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")

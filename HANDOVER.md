@@ -368,3 +368,22 @@ Two fresh reviewers, without these notes, tried the engine and the app on made-u
 Ideas from the reviews not done yet: queue a video during an export and a notice at the end, Compare for MKV, Replace in Save As, timecode and chapters at half speed, the picture kept in 10 bits all the way, Faster as the default (needs the user's yes), a face model for business use.
 
 Tests: tests/second_review.py.
+
+## 1.16.0 build 31, 22 December: Rebuild, a large AI for poor video
+
+Upscaling has a new choice, Rebuild (`--model rebuild`), for small, blurry or damaged video. It is only used when chosen; every other export is unchanged. The networks are RelayVSR (Apache-2.0), written again for the Mac in rebuild.py: a large one (5 billion numbers, 10 GB, built on Wan2.2) redraws one frame in 15 looking back at up to three earlier ones, and a small one (128 MB) makes every frame from the video, the frame before and the two key frames around it.
+- It gets the video at its own size, at most 1.5 times a quarter of the result and about 640x480. On test clips more took twice as long and looked the same.
+- Its picture comes out 4 times larger and is fitted to the final size. The broad colours and light of the video are put back underneath (`finish`), because the networks shift them by 3 to 5 levels of 255.
+- Key frames lie at fixed places in each scene (`schedule`), and each part rebuilds up to three before it. So a stopped export goes on with the same frames.
+- Noise removal set to Automatic, sharpening and Repair faces are left out: it does all three by itself.
+- Needs 24 GB of memory (it uses 12 to 16) and the files in tools/rebuild (`install.sh --rebuild`). Without them the export stops at the start and says so.
+- Measured on the M6: 0.3 s a frame from 320x180, about 0.6 s from 480x270, about 1.1 s from 640x360, plus 9 s to load.
+- Whole exports to 1080p: 3 seconds of 320x180 in 44 s (the standard way with Repair faces: 61 s), 4 seconds of 640x360 in 2 min 45 s.
+- Steady: on the piano clip, still areas change by 0.19 of 255 from frame to frame, the original by 0.31, and key frames don't show as a pulse.
+- Compared by eye on nine clips, among them night, dim, noisy and text: hair, faces, cloth, strings and book spines far closer to the original than the standard way with Repair faces. By the numbers it is about 1 dB further away, as expected from invented detail. Eyes and lips can come out slightly different.
+
+The app: drop several videos at once, or during an export, and they join the queue with the settings shown. The Dock icon bounces when an export ends in the background. Compare opens MKV, AVI and other files that macOS can't: ffmpeg takes the pictures, in the same video colours (stepping only, no moving split).
+
+Also: chapters follow slow motion and a preview's start, and a ProRes export keeps the original's timecode.
+
+Tests: tests/rebuild_mode.py, tests/second_review.py (test_chapters_and_timecode), mac/check-queue.sh, `mac/check-comparison.sh SOURCE RESULT 0 same COPY.mkv`.

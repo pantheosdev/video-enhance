@@ -86,7 +86,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
 fi
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py enhance.sh; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py enhance.sh; do
   [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
 done
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
@@ -219,6 +219,15 @@ if ! download_optional "$VSR_URL" "$TOOLS/restore/RealBasicVSR_x4.pth" "$W_VSR";
   info "To try again later, run install.sh again."
 fi
 
+if [ "${1:-}" = "--rebuild" ]; then      # 10 GB, so only when asked for
+  mkdir -p "$TOOLS/rebuild"
+  for f in flash wan; do
+    [ "$f" = wan ] && sha=638acb6a27c17ba87b2e66a1770f17e61a99ad87cfff6fa3d3e05c2d57f2eb98 || sha=7b8b8c99275fd5c4501b0589cc7b4c4506456a5df83160ef4e207e147b30f714
+    download_optional "https://huggingface.co/kopper/RelayVSR/resolve/main/$f.safetensors" "$TOOLS/rebuild/$f.safetensors" "$sha" \
+      || info "Couldn't download $f.safetensors, which Rebuild needs. Everything else works. To try again, run install.sh --rebuild."
+  done
+fi
+
 # --- 6. Python packages and the scripts ---------------------------------------
 bold "Step 6 of 6: Python packages (PyTorch for the Mac graphics chip) and the scripts"
 VENV="$INSTALL_DIR/venv"
@@ -241,7 +250,7 @@ if ! "$VENV/bin/python" -m pip install -q "${TESTED[@]}" 2>/dev/null; then
 fi
 ok "Python packages installed"
 
-FILES="enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py enhance.sh README.md"
+FILES="enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py enhance.sh README.md"
 if [ "$HERE" != "$INSTALL_DIR" ]; then
   # Copy everything first, so a failed copy never leaves a mix of old and new files
   for f in $FILES; do

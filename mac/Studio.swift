@@ -33,7 +33,7 @@ struct AdvancedOptions: Codable, Equatable {
         if model != "lanczos" && aiDetail != 100 {
             flags += ["--ai-mix",String(aiDetail/100)]
         }
-        if faces && fidelity != 80 { flags += ["--face-fidelity",String(fidelity/100)] }
+        if faces && model != "rebuild" && fidelity != 80 { flags += ["--face-fidelity",String(fidelity/100)] }
         if sharpening != 30 { flags += ["--sharpen",String(sharpening/100)] }
         if filmGrain != 0 { flags += ["--grain",String(filmGrain)] }
         if originalColor { flags.append("--no-color") }
@@ -74,7 +74,7 @@ struct PendingExport: Codable, Equatable, Identifiable {
         var args = ["--res",size,"--shadows",shadows]      // the engine names evidence jobs by it too
         if evidence { args.append("--evidence") } else {
             args += ["--fps",fps,"--model",model,"--cleanup",cleanup]
-            if faces { args.append("--faces") }
+            if faces && model != "rebuild" { args.append("--faces") }
             if stabilize { args.append("--stabilize") }
         }
         args += ["--out",destination]
@@ -200,6 +200,28 @@ extension Studio {
         var updated = exports
         updated.waiting.append(item)
         if storeList(updated) { status = "Added to queue · " + job.label }
+    }
+
+    // Several videos at once, each beside its original under a free name
+    func enqueue(_ urls:[URL]) {
+        guard !listLocked else { return }
+        var updated = exports
+        var taken = Set((unfinished + updated.waiting.map { $0.job }).map { $0.destination.lowercased() })
+        let fm = FileManager.default
+        var added = 0
+        for url in urls {
+            let stem = url.deletingPathExtension().lastPathComponent + (preview ? "_preview" : "_enhanced")
+            let free = (1...1000).lazy.map { url.deletingLastPathComponent().appendingPathComponent(stem + ($0 == 1 ? "" : "_\($0)")).appendingPathExtension(self.format) }
+                .first { !taken.contains($0.path.lowercased()) && !fm.fileExists(atPath:$0.path) &&
+                         !fm.fileExists(atPath:$0.deletingPathExtension().appendingPathExtension("summary.txt").path) }
+            guard let free, let item = ScheduledExport(PendingExport(self,url,free)) else { continue }
+            taken.insert(free.path.lowercased())
+            updated.waiting.append(item)
+            added += 1
+        }
+        guard added > 0, storeList(updated) else { return }
+        let text = "Added \(added) to queue"
+        if running { log += (log.isEmpty ? "" : "\n") + text } else { status = text + " · Open Queue to start" }
     }
 
     func removeQueued(_ entry:ScheduledExport) {
@@ -542,22 +564,25 @@ final class Studio: ObservableObject {
                                        time:relative,length:resultLength,previews:true)
     }
 
-    // Accept one local movie. Check again at drop time in case an export started.
-    func droppedMovie(_ board: NSPasteboard) -> URL? {
-        guard !running, board.pasteboardItems?.count == 1,
-              let path = board.string(forType:.fileURL),
-              let url = URL(string:path), url.isFileURL,
-              (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true,
-              FileManager.default.isReadableFile(atPath:url.path) else { return nil }
-        let type = UTType(filenameExtension:url.pathExtension)
+    // Local movies. Check again at drop time in case an export started.
+    func droppedMovies(_ board: NSPasteboard) -> [URL] {
+        guard let items = board.pasteboardItems, !items.isEmpty, !listLocked || (!running && items.count == 1) else { return [] }
         let other = ["mkv","avi","vob","mts","m2ts","ts","wmv","flv","webm","y4m","mpg","3gp","mxf","dv","m2v","ogv","asf",
                      "mod","tod","m2t","vro","divx","dav","gif"]
-        return type?.conforms(to:.movie) == true || type?.conforms(to:.video) == true ||
-            other.contains(url.pathExtension.lowercased()) ? url : nil
+        return items.compactMap { item in
+            guard let path = item.string(forType:.fileURL), let url = URL(string:path)?.standardizedFileURL, url.isFileURL,
+                  (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true,
+                  FileManager.default.isReadableFile(atPath:url.path) else { return nil }
+            let type = UTType(filenameExtension:url.pathExtension)
+            return type?.conforms(to:.movie) == true || type?.conforms(to:.video) == true ||
+                other.contains(url.pathExtension.lowercased()) ? url : nil
+        }
     }
+    // One video opens. Several, or any during an export, wait in the queue with the settings shown.
     func acceptDrop(_ board: NSPasteboard) -> Bool {
-        guard let url = droppedMovie(board) else { return false }
-        load(url)
+        let urls = droppedMovies(board)
+        guard let first = urls.first else { return false }
+        if urls.count == 1 && !running { load(first) } else { enqueue(urls) }
         return true
     }
     func show(_ url: URL) {
@@ -812,6 +837,8 @@ final class Studio: ObservableObject {
                     }
                 }
                 self.whenStopped?()
+                // The Dock icon bounces once if another app is in front
+                if !self.running && !self.stopped && !self.testing && !planOnly { NSApp.requestUserAttention(.informationalRequest) }
                 if self.testing {
                     print(self.log)
                     if self.result != nil {
@@ -832,7 +859,7 @@ final class Studio: ObservableObject {
 // Register both the empty window and the AVKit surface that covers it after loading.
 final class MovieHost: NSHostingView<Workspace> {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        rootView.studio.droppedMovie(sender.draggingPasteboard) == nil ? [] : .copy
+        rootView.studio.droppedMovies(sender.draggingPasteboard).isEmpty ? [] : .copy
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { draggingEntered(sender) }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -846,7 +873,7 @@ final class MovieHost: NSHostingView<Workspace> {
 final class DropPlayer: AVPlayerView {
     weak var studio: Studio?
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        studio?.droppedMovie(sender.draggingPasteboard) == nil ? [] : .copy
+        studio?.droppedMovies(sender.draggingPasteboard).isEmpty == false ? .copy : []
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { draggingEntered(sender) }
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -1026,7 +1053,7 @@ struct Workspace: View {
                     .keyboardShortcut("w").disabled(studio.running)
             }
             Button(action:studio.choose) { Label("Open Video…",systemImage:"folder") }
-                .tip("Choose a video, or drag one into the window.")
+                .tip("Choose a video, or drag one into the window. Several at once go to the queue.")
                 .keyboardShortcut("o").disabled(studio.running)
         }.padding(.horizontal,20).padding(.vertical,12)
     }
@@ -1209,11 +1236,14 @@ struct Workspace: View {
                                 Text("Fast preview").tag("fast")
                                 Text("Video model").tag("video")
                                 Text("Animation").tag("anime")
+                                Text("Rebuild").tag("rebuild")
                                 Text("Resize only").tag("lanczos")
                             }.labelsHidden().buttonSizing(.flexible)
                         }
-                            .tip("How a small video is enlarged. Resize only uses no AI.",
-                                 warning:"Video model is slow and can smear dark scenes.")
+                            .tip(studio.model == "rebuild" ? "Redraws small, blurry or damaged video with a large AI."
+                                     : "How a small video is enlarged. Resize only uses no AI.",
+                                 warning:studio.model == "rebuild" ? "Slow. Invents detail, so faces and text can change."
+                                     : "Video model is slow and can smear dark scenes.")
                         setting("Noise removal") {
                             Picker("Noise removal",selection:$studio.cleanup) {
                                 Text("Automatic").tag("auto")
@@ -1243,6 +1273,7 @@ struct Workspace: View {
                         option("Repair faces",$studio.faces)
                             .tip("Sharpens blurry faces with AI.",
                                  warning:"Can invent details and slightly change a face.")
+                            .disabled(studio.model == "rebuild")       // it redraws faces itself
                         option("Stabilize",$studio.stabilize)
                             .tip("Steadies shaky hand-held video.",
                                  warning:"Zooms in a little, which trims the edges.")

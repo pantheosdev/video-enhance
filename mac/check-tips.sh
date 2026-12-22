@@ -30,6 +30,8 @@ app.finishLaunching(); setvbuf(stdout,nil,_IONBF,0)
 let s = Studio(), movie = URL(fileURLWithPath:CommandLine.arguments[1])
 var all = scan("Main window",Workspace(studio:s),NSSize(width:1060,height:760)) { s.load(movie) }
 all.formUnion(scan("With a result",Workspace(studio:s),NSSize(width:1060,height:760)) { s.result = movie; s.advanced.faster = true })
+let r = Studio(); r.model = "rebuild"
+all.formUnion(scan("Rebuild",Workspace(studio:r),NSSize(width:1060,height:760)) { r.load(movie) })
 all.formUnion(scan("Advanced",AdvancedSettings(studio:s),NSSize(width:520,height:640)) {})
 all.formUnion(scan("Empty window",Workspace(studio:Studio()),NSSize(width:1060,height:760)) {})
 let q = Studio(historyURL:URL(fileURLWithPath:CommandLine.arguments[2]).appendingPathComponent("tips.json"))
@@ -39,7 +41,7 @@ all.formUnion(scan("Presets",PresetSheet(studio:q),NSSize(width:520,height:420))
 all.formUnion(scan("Compare",ComparisonSheet(request:ComparisonRequest(source:movie,result:movie,offset:0,playing:nil,time:0,length:1)),NSSize(width:980,height:700)) {})
 var missing = false
 for text in ["Full video can take hours","Where the preview begins","How long the preview","current player position",
-             "Size of the finished","in-between frames","Slow motion. The sound","Best for Final Cut","evens out the volume","no AI, for footage","How a small video",
+             "Size of the finished","in-between frames","Slow motion. The sound","Best for Final Cut","evens out the volume","no AI, for footage","How a small video","Redraws small",
              "Cleans speckles","Brightens dark","Uses nearby frames","Sharpens blurry faces","Steadies shaky","Quicker upscaling","Fine-tune",
              "Line up several","current export","time and space","Start the export","Clear the window","drag one into",
              "favourite settings","unused file name","folder and file name","original video","enhanced video","side by side",

@@ -22,6 +22,22 @@ struct CompareChecks {
         func request(_ url:URL, _ time:Double) -> ComparisonRequest {
             ComparisonRequest(source:original,result:result,offset:offset,playing:url,time:time,length:4)
         }
+        if args.count > 4 && args[4] == "same" {      // the original again in a format macOS can't open
+            let twin = ComparisonRequest(source:URL(fileURLWithPath:args[5]),result:result,offset:offset,playing:nil,time:0,length:4)
+            let a = try await ComparisonReader(request(original,offset)), b = try await ComparisonReader(twin)
+            require(a.other == nil && b.other != nil,"The other format is read by ffmpeg")
+            func small(_ image:CGImage) -> [UInt8] {
+                var data = [UInt8](repeating:0,count:64*36)
+                let c = CGContext(data:&data,width:64,height:36,bitsPerComponent:8,bytesPerRow:64,space:CGColorSpaceCreateDeviceGray(),bitmapInfo:0)!
+                c.interpolationQuality = .high; c.draw(image,in:CGRect(x:0,y:0,width:64,height:36)); return data
+            }
+            func apart(_ x:CGImage,_ y:CGImage) -> Double { Double(zip(small(x),small(y)).map { abs(Int($0)-Int($1)) }.reduce(0,+)) / 2304 }
+            for t in [0,a.frameDuration,7*a.frameDuration,a.last/2,a.last] {
+                let x = try await a.read(t).original, y = try await b.read(t).original
+                require(x.width == y.width && x.height == y.height && apart(x,y) < 3,"Same picture at \(t), \(String(format:"%.2f",apart(x,y))) levels apart")
+            }
+            return
+        }
         let job = request(original,offset + 0.4)
         require(abs(job.position-0.4) < 0.0001, "Original playhead maps to excerpt")
         require(request(result,0.4).position == 0.4, "Result playhead stays relative")

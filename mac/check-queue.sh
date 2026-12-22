@@ -27,6 +27,23 @@ first.advanced.hevc10 = true
 first.enqueue()
 precondition(first.exports.waiting.count == 2)
 let jobs = first.exports.waiting
+// Several files at once, also while an export runs: each gets its own free name and the settings shown
+let several = Studio(historyURL:folder.appendingPathComponent("several.json"))
+several.source = source; several.preview = false; several.model = "rebuild"; several.faces = true
+let extra = ["one.mp4","two.mp4"].map { folder.appendingPathComponent($0) }
+for url in extra { try FileManager.default.copyItem(at:source,to:url) }
+try Data().write(to:folder.appendingPathComponent("two_enhanced.mp4"))
+let board = NSPasteboard(name:NSPasteboard.Name("video-enhance-check")); board.clearContents(); board.writeObjects(extra.map { $0 as NSURL })
+precondition(several.acceptDrop(board) && several.source == source)
+several.running = true
+board.clearContents(); board.writeObjects([extra[0] as NSURL]); precondition(several.acceptDrop(board) && several.source == source)
+several.running = false
+let names = several.exports.waiting.map { $0.job.label }
+precondition(names == ["one_enhanced.mp4","two_enhanced_2.mp4","one_enhanced_2.mp4"],"\(names)")
+let sent = several.exports.waiting[0].job.command
+precondition(sent.contains("rebuild") && !sent.contains("--faces") && sent.last == extra[0].path)
+board.clearContents(); board.writeObjects([extra[1] as NSURL]); precondition(several.acceptDrop(board) && several.source?.lastPathComponent == "two.mp4")
+print("PASS Several videos join the queue, also during an export")
 precondition(jobs[0].job.advanced?.hevc10 == nil && jobs[1].job.advanced?.hevc10 == true)
 let reopened = Studio(historyURL:history)
 precondition(!reopened.running && reopened.exports.waiting.count == 2)

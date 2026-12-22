@@ -352,6 +352,23 @@ class Files(Case):
                 x = np.frombuffer(raw, "<i2")[8000:24000].astype(float)
                 self.assertLess(abs(np.argmax(abs(np.fft.rfft(x))) - tone), 20)
 
+    def test_chapters_and_timecode(self):
+        plain, marks, src = self.root / "plain.mp4", self.root / "marks.txt", self.root / "film.mov"
+        ff("-f", "lavfi", "-i", "testsrc=s=320x180:r=24:d=2", "-c:v", "libx264", plain)
+        marks.write_text(";FFMETADATA1\n" + "".join(f"[CHAPTER]\nTIMEBASE=1/1000\nSTART={a}\nEND={a + 1000}\ntitle={n}\n" for a, n in ((0, "One\\; a"), (1000, "Two"))))
+        ff("-i", plain, "-i", marks, "-map", "0:v", "-map_chapters", "1", "-c", "copy", "-timecode", "01:02:03:04", src)
+
+        def look(*options):
+            out = self.root / ("out.mov" if "--prores" in options else "out.mp4")
+            run = subprocess.run([sys.executable, ENGINE, *PLAIN, *options, "--out", str(out), "--overwrite", str(src)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout[-900:])
+            info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-of", "json", "-show_chapters", "-show_streams", str(out)], capture_output=True, text=True).stdout)
+            codes = {(s.get("tags") or {}).get("timecode") for s in info["streams"]} - {None}
+            return [(c["tags"]["title"], round(float(c["start_time"]), 1), round(float(c["end_time"]), 1)) for c in info["chapters"]], codes
+        self.assertEqual(look("--prores"), ([("One; a", 0, 1), ("Two", 1, 2)], {"01:02:03:04"}))
+        self.assertEqual(look("--slow", "2"), ([("One; a", 0, 2), ("Two", 2, 4)], set()))
+        self.assertEqual(look("--preview", "--start", "0.5", "--preview-seconds", "1")[0], [("One; a", 0, .5), ("Two", .5, 1)])
+
     def test_unreadable_file_leaves_nothing_behind(self):
         src = self.root / "broken.mp4"
         src.write_bytes(b"not a video" * 500)

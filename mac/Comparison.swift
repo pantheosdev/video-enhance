@@ -29,9 +29,38 @@ struct ComparisonFrames {
     let sourceTime, resultTime: Double
 }
 
+// macOS can't open MKV, AVI and other files the engine reads. ffmpeg, which the engine needs anyway, takes
+// single pictures out of those.
+struct OtherFormat {
+    let movie: URL
+    let half: Double        // half a frame, so rounding never picks the frame after
+    static let ffmpeg = ["/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg","/usr/local/opt/ffmpeg-full/bin/ffmpeg","/opt/homebrew/bin/ffmpeg","/usr/local/bin/ffmpeg"]
+        .first { FileManager.default.isExecutableFile(atPath:$0) }
+
+    func image(at time:Double) async throws -> CGImage {
+        guard let tool = Self.ffmpeg else { throw CocoaError(.fileReadUnknown) }
+        return try await Task.detached {
+            // At the very end there may be no later frame: step back a little
+            for back in [half,half*4,half*20] {
+                let p = Process(), pipe = Pipe(), at = max(0,time - back)
+                p.executableURL = URL(fileURLWithPath:tool)
+                p.arguments = ["-nostdin","-v","error"] + (at > 0 ? ["-ss",String(format:"%.6f",locale:Locale(identifier:"en_US_POSIX"),at)] : []) +
+                    ["-i",movie.path,"-map","0:V:0","-frames:v","1","-vf","scale=trunc(iw*max(sar\\,1)/2)*2:trunc(ih*max(1/sar\\,1)/2)*2,setsar=1","-f","image2pipe","-c:v","png","-"]
+                p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+                try p.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                if let source = CGImageSourceCreateWithData(data as CFData,nil), let image = CGImageSourceCreateImageAtIndex(source,0,nil) { return image }
+            }
+            throw CocoaError(.fileReadCorruptFile)
+        }.value
+    }
+}
+
 struct ComparisonReader {
     let request: ComparisonRequest
     let original, result: AVAssetImageGenerator
+    let other: OtherFormat?         // set when macOS can't open the source
     let frameDuration: Double
     let duration: Double
 
@@ -61,6 +90,8 @@ struct ComparisonReader {
             duration = min(seconds,ceil(available / interval - 1e-6) * interval)
         } else { duration = seconds }
         frameDuration = interval
+        let opens = (try? await left.loadTracks(withMediaType:.video))?.isEmpty == false
+        other = opens ? nil : OtherFormat(movie:request.source,half:interval / 2)
         original = AVAssetImageGenerator(asset:left)
         result = AVAssetImageGenerator(asset:movie)
         for reader in [original,result] {
@@ -88,6 +119,13 @@ struct ComparisonReader {
         let offset = CMTime(seconds:request.offset, preferredTimescale:600000)
         let passed = request.slow == 1 ? after.actualTime : CMTimeMultiplyByFloat64(after.actualTime, multiplier:1 / request.slow)
         let sourceMoment = CMTimeAdd(passed, offset)
+        if let other {
+            let image = try await other.image(at:sourceMoment.seconds)
+            // Shown in the same video colours as the result, not as a computer picture's
+            let shown = after.image.colorSpace.flatMap { image.copy(colorSpace:$0) } ?? image
+            try Task.checkCancellation()
+            return ComparisonFrames(original:shown,result:after.image,sourceTime:sourceMoment.seconds,resultTime:after.actualTime.seconds)
+        }
         let before = try await original.image(at:sourceMoment)
         try Task.checkCancellation()
         return ComparisonFrames(original:before.image, result:after.image,
@@ -286,7 +324,8 @@ struct ComparisonSheet: View {
                 Button(playing ? "Inspect frame" : "Play split") {
                     if playing { freeze() }
                     else { movieError = false; playing = true }
-                }.help("Play both versions side by side, or stop on one frame.").disabled(!playing && (loading || failed))
+                }.help(reader?.other == nil ? "Play both versions side by side, or stop on one frame."
+                          : "This Mac can't play the original's format, but you can compare frame by frame.").disabled(!playing && (loading || failed || reader?.other != nil))
                 Picker("Zoom",selection:$zoom) {
                     Text("Fit").tag(CGFloat(1))
                     Text("2×").tag(CGFloat(2))

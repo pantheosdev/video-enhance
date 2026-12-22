@@ -8,6 +8,7 @@ downloads tools and model files from their official release pages. Their licence
 | SCUNet network code (`video-enhance/restore_arch.py`) and weights | AI clean-up | https://github.com/cszn/SCUNet, weights from https://github.com/cszn/KAIR releases (Kai Zhang et al.) | Apache License 2.0 (code), KAIR: MIT |
 | SRVGGNetCompact code (`video-enhance/restore_arch.py`, and `Light` in `video-enhance/esr_arch.py`) | | https://github.com/xinntao/Real-ESRGAN (Xintao Wang) | BSD 3-Clause |
 | RealBasicVSR network (`video-enhance/vsr_arch.py`) and weights | `--model video` | https://github.com/ckkelvinchan/RealBasicVSR, MMEditing (Kelvin C.K. Chan et al., OpenMMLab) | Apache License 2.0 |
+| RelayVSR networks (written again in `video-enhance/rebuild.py`) and weights | `--model rebuild` | https://github.com/kopperx/RelayVSR, weights from https://huggingface.co/kopper/RelayVSR; its large network builds on Wan2.2, https://github.com/Wan-Video/Wan2.2 | Apache License 2.0 |
 | Real-ESRGAN (ncnn program, models, x4plus, x2plus and general-x4v3 weights) | AI upscaling (the x2plus weights for the 2× upscaler and the backup, general-x4v3 for Faster) | https://github.com/xinntao/Real-ESRGAN (Xintao Wang) | BSD 3-Clause |
 | RRDBNet network code (`video-enhance/esr_arch.py`) | AI upscaling on the graphics chip, and the backup upscaler | BasicSR, https://github.com/XPixelGroup/BasicSR (Xintao Wang et al.) | Apache License 2.0 |
 | Real-ESRGAN-ncnn-vulkan (the standard upscaler program) | AI upscaling when the graphics chip can't run the faster one | https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan (Xintao Wang) | MIT |
@@ -53,7 +54,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## Apache License 2.0 (SCUNet, RealBasicVSR, BasicSR)
+## Apache License 2.0 (SCUNet, RealBasicVSR, BasicSR, RelayVSR)
 
 ```
 

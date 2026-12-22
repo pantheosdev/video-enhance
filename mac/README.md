@@ -49,7 +49,7 @@ The progress bar shows the active stage within a part while the model reports fr
 
 The player shows the current file name and marks the selected Original or Result button. Both buttons preserve the playback position within the preview. A new export switches playback back to the source. The Output controls set resolution, frame rate and audio. The Enhancement controls adjust the picture. Start and length are in seconds. Advanced remains available below the scrolling settings.
 
-Photo detail uses Real-ESRGAN. Fast preview selects the fast model, Video model uses RealBasicVSR when available, Animation is for drawn content, and Resize only uses Lanczos for scaling. Automatic selects the photo model when upscaling is needed. The model identifiers used in saved jobs are unchanged.
+Photo detail uses Real-ESRGAN. Fast preview selects the fast model, Video model uses RealBasicVSR when available, Animation is for drawn content, and Resize only uses Lanczos for scaling. Rebuild redraws small, blurry or damaged video with a large AI. It invents detail, and needs 24 GB of memory and an extra download (`install.sh --rebuild`). Automatic selects the photo model when upscaling is needed. The model identifiers used in saved jobs are unchanged.
 
 The large progress bar tracks completed parts and the smaller bar tracks the current operation. Time left in frame processing excludes audio and the final file checks. On resume, the initial projection assumes saved parts will pass verification.
 

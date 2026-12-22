@@ -24,7 +24,7 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
           failed=""
-          for t in large_clean combine_frames quick_clean face_source face_half faster_mode old_formats scene_changes apple_motion steady_frames scrolling matrix_units slow_motion prores light_noise second_review; do
+          for t in large_clean combine_frames quick_clean face_source face_half faster_mode old_formats scene_changes apple_motion steady_frames scrolling matrix_units slow_motion prores light_noise second_review rebuild_mode; do
             echo "== $t"; ENHANCE_TOOLS=~/video-enhance/tools ~/video-enhance/venv/bin/python tests/$t.py || failed="$failed $t"
           done
           if [ -n "$failed" ]; then echo "Failed:$failed"; exit 1; fi
