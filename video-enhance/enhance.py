@@ -10,6 +10,7 @@ import contextlib
 import errno
 import hashlib
 import fcntl
+import itertools
 import unicodedata
 import json
 import math
@@ -349,6 +350,33 @@ def analysis_frames(src, times, window, stream, views):
     return tuple(map(list, zip(*rows)))
 
 
+def picture_area(np, grays):
+    """(x, y, w, h) of the picture between black bars, or None. Bars are flat black in every sample and about
+    equal on both sides; a dark scene has grain, and one dark edge is part of the picture."""
+    if len(grays) < 2:
+        return None
+    H, W = grays[0].shape
+    rows = np.max([np.percentile(g, 99.5, axis=1) for g in grays], axis=0)
+    cols = np.max([np.percentile(g, 99.5, axis=0) for g in grays], axis=0)
+
+    def inside(line):
+        lit = np.flatnonzero(line > 6)
+        if not len(lit):
+            return None
+        lo, hi, n = int(lit[0]), int(lit[-1]) + 1, len(line)
+        bar = min(lo, n - hi)
+        if bar < 0.03 * n or abs(lo - (n - hi)) > 0.02 * n or hi - lo < 0.4 * n:
+            return 0, n
+        return lo, hi
+    y, x = inside(rows), inside(cols)
+    if y is None or x is None or (y == (0, H) and x == (0, W)):
+        return None
+    # A little further in: the edge of a bar is soft
+    y0, y1 = (y[0] + (y[0] > 0) * 2, y[1] - (y[1] < H) * 2)
+    x0, x1 = (x[0] + (x[0] > 0) * 2, x[1] - (x[1] < W) * 2)
+    return x0, y0, x1 - x0, y1 - y0
+
+
 def noise_sigma(gray):
     """Immerkaer's fast noise estimate (in 8-bit levels)."""
     np = np_mod()
@@ -367,7 +395,28 @@ def parse_idet(text):
     return tuple(int(x) for x in m[-1])
 
 
-def frame_rate_from_times(src, start, dur, stream):
+def film_cadence(src, video_map, start, dur, vs):
+    """Film (24 pictures a second) stored as interlaced video shows every fourth or so field twice: once an
+    upper and once a lower one in every five frames. All of several places have to look like that."""
+    rate = frac(vs.get("r_frame_rate"), "0")
+    if not Fraction(29) < rate < Fraction(31) or dur < 1.5:
+        return False
+    part = min(6.0, dur)
+    for at in ({0.0} if dur <= 8 else {(dur - part) * f for f in (.05, .3, .5, .7, .95)}):
+        out, err = run(["ffmpeg", "-hide_banner", "-nostats", *seek_to(start + at), "-i", src, "-t", f"{part:.3f}",
+                        "-map", video_map, "-vf", "idet", "-f", "null", "-"], "Checking for film", capture=True, check=False)
+        m = re.findall(r"Repeated Fields: Neither:\s*(\d+)\s*Top:\s*(\d+)\s*Bottom:\s*(\d+)", out + err)
+        neither, top, bottom = map(int, m[-1]) if m else (0, 0, 0)
+        n = neither + top + bottom
+        if n < 30 or not (.12 <= top / n <= .26 and .12 <= bottom / n <= .26):
+            return False
+    return True
+
+
+FILM_VF = "fieldmatch=order={parity}:combmatch=full,yadif=deint=interlaced,decimate"
+
+
+def frame_rate_from_times(src, start, dur, stream, nominal=Fraction(0)):
     """The rate that keeps every real frame of a variable-rate video. Cameras that
     switch between rates (30 fps in daylight, 12 at night) would lose real frames at
     the average rate, so when there is a clearly faster rate in the mix, use that."""
@@ -386,6 +435,11 @@ def frame_rate_from_times(src, start, dur, stream):
     if iv.size < 10:
         return None
     mean, fast = float(iv.mean()), float(np.percentile(iv, 10))
+    # A phone that skipped a few frames still films at the file's own rate. The average is lower, and
+    # at that rate real pictures were thrown away and the motion became uneven. (Files store times
+    # rounded to a millisecond.)
+    if 0 < nominal <= 240 and fast > .75 / float(nominal) and np.mean(abs(iv - 1 / float(nominal)) < max(.0012, .04 / float(nominal))) >= .5:
+        return nominal
     if fast < mean / 1.25:          # a clearly faster rate in the mix (not just timing jitter)
         return Fraction(1 / fast).limit_denominator(1001)
     return Fraction(1 / mean).limit_denominator(1001)
@@ -394,8 +448,16 @@ def frame_rate_from_times(src, start, dur, stream):
 SAR_FIX = ("scale=w='if(gte(sar,1),trunc(iw*sar/2)*2,iw)':h='if(gte(sar,1),ih,trunc(ih/sar/2)*2)'"
            "{flags},setsar=1")    # make the short side bigger, so no source pixels are thrown away
 
-HDR_VF = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
-          "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format={fmt}")
+# Normal white in HDR video is 203 nits (ITU-R BT.2408). Up to half of it nothing changes, brighter light is
+# squeezed into what is left, up to about 1000 nits. (100 nits and "hable" made white light grey, all of it dim.)
+# The colour kind is named first: it can be marked in the file only, not in the frames.
+HDR_VF = ("setparams=color_trc={trc}:color_primaries={pri}:colorspace={mat}:range={rng},"
+          "zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,"
+          "tonemap=tonemap=mobius:param=0.6:desat=0:peak=5,zscale=t=bt709:m=bt709:r=tv,format={fmt}")
+# Normal video in wider colours than HD: the same colours, written the HD way
+WIDE_VF = ("setparams=color_trc=bt709:color_primaries={pri}:colorspace={mat}:range={rng},"
+           "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,zscale=t=bt709:m=bt709:r=tv,format={fmt}")
+WIDE = ("bt2020", "smpte431", "smpte432")
 
 
 def odd_pixels(vs):
@@ -460,6 +522,7 @@ def analyse_video(src, info, vs, window, args):
         log("not interlaced: whole pictures that scroll")
         interlaced = False
     a["interlaced"] = interlaced
+    a["film"] = bool(interlaced and not args.evidence and film_cadence(src, video_map, start, dur, vs))
     a["parity"] = "tff" if tff >= bff else "bff"
     a["idet"] = [tff, bff, prog]
 
@@ -476,7 +539,7 @@ def analyse_video(src, info, vs, window, args):
     a["vfr"] = vfr_ratio > 0.05 or (r > 0 and abs(float(r) - float(avg)) / float(r) > 0.02)
     rate = r
     if a["vfr"]:
-        rate = frame_rate_from_times(src, start, dur, vs["index"]) or avg
+        rate = frame_rate_from_times(src, start, dur, vs["index"], r) or avg
     # A known constant rate is already an exact clock. Snapping 29.5 to
     # 29.97 inserts pictures, and the old 60 fps cap discarded real ones.
     # Keep a bound on implausible rates reported by malformed timestamps.
@@ -499,7 +562,7 @@ def analyse_video(src, info, vs, window, args):
     elif cs in ("smpte170m", "bt470bg", "bt601"):
         a["matrix"] = "bt601"
     else:
-        a["matrix"] = "bt709" if h >= 720 else "bt601"
+        a["matrix"] = "bt709" if h > 576 or int(vs.get("width", 0)) >= 1280 else "bt601"
     a["range"] = "pc" if (vs.get("color_range") == "pc" or vs.get("pix_fmt", "").startswith("yuvj")) else "tv"
     trc = (vs.get("color_transfer") or "").lower()
     a["hdr"] = trc in ("smpte2084", "arib-std-b67")
@@ -514,12 +577,19 @@ def analyse_video(src, info, vs, window, args):
     # step reads the levels the same way. Full-range cameras (yuvj, "pc") are converted
     # once, here; HDR is turned into normal colours before anything is measured.
     a["range_src"] = a["range"]
+    primaries = (vs.get("color_primaries") or "").lower()
+    yuv_matrix = cs if cs in ("bt709", "smpte170m", "bt470bg", "bt2020nc", "bt2020c") else ""
+    yuv = (vs.get("pix_fmt") or "").startswith(("yuv", "p0", "p2", "p4", "nv"))
     head = ""
     a["hdr_ok"] = False
     if a["hdr"] and have_filter("zscale"):
-        head = HDR_VF.format(fmt=fmt)
+        head = HDR_VF.format(fmt=fmt, trc=trc, pri=primaries if primaries in WIDE else "bt2020", mat=yuv_matrix or "bt2020nc", rng=a["range"])
         a["hdr_ok"] = True
         a["matrix"] = "bt709"
+    elif primaries in WIDE and yuv and have_filter("zscale"):
+        head = WIDE_VF.format(fmt=fmt, pri=primaries, mat=yuv_matrix or {"bt601": "smpte170m"}.get(a["matrix"], "bt709"), rng=a["range"])
+        a["matrix"] = "bt709"
+        a["wide"] = primaries
     elif re.match(r"(gbr|rgb|bgr|argb|abgr|0rgb|0bgr|pal8|x2rgb|x2bgr)", vs.get("pix_fmt") or ""):
         # Screen recordings and animations: name the colour formula, or FFmpeg uses the SD one
         head = f"scale=out_color_matrix={a['matrix']}:out_range=tv,format={fmt}"
@@ -551,6 +621,15 @@ def analyse_video(src, info, vs, window, args):
         (small, "yuv444p", 320, sh),
         (rgb_vf, "rgb24", 320, sh),
     ))
+    # Black bars are not part of the picture: they made it look darker, cleaner and more squeezed than it is
+    area = picture_area(np, grays)
+    if area:
+        x, y, w, h = a["area"] = area
+        grays = [g[y:y + h, x:x + w] for g in grays]
+        q = fw / 320, fh / sh
+        box = slice(math.ceil(y / q[1]), int((y + h) / q[1])), slice(math.ceil(x / q[0]), int((x + w) / q[0]))
+        yuvs = [f[:, box[0], box[1]] for f in yuvs]
+        rgbs = [f[box] for f in rgbs]
     if grays:
         sig = sorted(noise_sigma(g) for g in grays)
         a["noise"], a["noise_peak"] = sig[len(sig) // 2], sig[-1]
@@ -595,7 +674,8 @@ def analyse_video(src, info, vs, window, args):
     if have_filter("blockdetect"):
         out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{start + dur * 0.4:.3f}", "-i", src,
                         "-t", f"{min(dur, 8):.3f}", "-map", video_map, "-vf",
-                        deint + "blockdetect=period_min=8:period_max=8", "-f", "null", "-"],
+                        deint + (sar_fix + "crop={2}:{3}:{0}:{1},".format(*a["area"]) if a.get("area") else "")
+                        + "blockdetect=period_min=8:period_max=8", "-f", "null", "-"],
                        "Checking for compression blocks", capture=True, check=False)
         m = re.findall(r"block mean:\s*([\d.]+)", out + err)
         if m:
@@ -636,6 +716,8 @@ def analyse_video(src, info, vs, window, args):
             br = 0
     fps_f = float(frac(vs.get("avg_frame_rate"), "0")) or float(frac(vs.get("r_frame_rate"), "30"))
     pixels = int(vs.get("width", 0) or 0) * int(vs.get("height", 0) or 0)
+    if a.get("area"):
+        pixels *= a["area"][2] * a["area"][3] / (fw * fh)
     a["bpp"] = round(br / (pixels * fps_f), 4) if (br > 0 and pixels and fps_f) else None
     a["size"] = (fw, fh)
     return a
@@ -830,6 +912,8 @@ def setting_suggestions(plan, args):
     elif plan.get("shadow_grain") and not args.no_color:
         hints.append("Deep shadows contain grain. Try Automatic shadows before Strong "
                      "and check whether skin texture survives the lift.")
+    elif plan.get("shade_hint"):
+        hints.append("Part of the picture is in shade. Compare Gentle shadows in a preview. Dark hair and clothes get lighter too.")
     elif plan.get("zones") and args.shadows == "auto" and not args.no_color:
         hints.append(f"Keep Automatic shadows for uneven lighting. About "
                      f"{plan['dark_share']:.0%} of the picture is in shade.")
@@ -945,9 +1029,10 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
     np = np_mod()
     fps = min(float(base), 15.0)
     w, h = 96, 54
-    vf = [f for f in (a.get("head_vf"), f"bwdif=mode=send_frame:parity={a['parity']}:deint=all" if bwdif_mode else None,
+    vf = [f for f in (a.get("head_vf"), f"bwdif=mode=send_frame:parity={a['parity']}:deint=all" if bwdif_mode or a.get("film") else None,
                       SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f]
-    vf += [f"fps={fps:.4f}", f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area",
+    crop = ["crop={2}:{3}:{0}:{1}".format(*a["area"])] if a.get("area") else []
+    vf += [f"fps={fps:.4f}", *crop, f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area",
            "format=rgb24"]
     cmd = ["ffmpeg", "-v", "error"] + whole["in"] + ["-i", str(src), "-map", f"0:{vs['index']}", "-vf", ",".join(vf),
                                                      "-f", "rawvideo", "-"]
@@ -1006,7 +1091,9 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
         times = [t0 + (t1 - t0) * (k + 0.5) / 8 for k in range(8)]
         fw, fh = a["size"]
         sh = even(320 * fh / fw)
-        probe = ",".join(vf[:-3])
+        fw, fh = a["area"][2:] if a.get("area") else (fw, fh)
+        sh = even(320 * fh / fw)
+        probe = ",".join(vf[:-3 - len(crop)] + crop)
         rgb_vf = (f"{probe + ',' if probe else ''}scale=320:{sh}:in_color_matrix={a['matrix']}"
                   f":in_range={a['range']}:flags=area,format=rgb24")
         rgbs = grab_frames(src, times, rgb_vf, "rgb24", 320, sh, whole, vs["index"])
@@ -1066,7 +1153,10 @@ def build_plan(src, info, args, window):
     elif src_fps > 60:
         notes.append(f"preserving the high source rate of {fmt_rate(src_fps)} fps increases processing time")
     bwdif_mode = None
-    if a["interlaced"]:
+    if a.get("film"):
+        base = src_fps * 4 / 5
+        notes.append(f"film stored as interlaced video → its {fmt_rate(base)} real pictures a second")
+    elif a["interlaced"]:
         # Each field becomes a frame: true, smooth motion straight from the source.
         bwdif_mode = ("send_frame" if want in ("25", "30", "keep") and getattr(args, "slow", 1) == 1 else "send_field")
         base = src_fps * 2 if bwdif_mode == "send_field" else src_fps
@@ -1159,6 +1249,8 @@ def build_plan(src, info, args, window):
                        "   brew install ffmpeg-full\n"
                        "then run the same enhance-video command again: the tool finds it by itself.")
         notes.append("HDR video → converted to normal (SDR) colours")
+    elif a.get("wide"):
+        notes.append("wide colours (" + ("BT.2020" if a["wide"] == "bt2020" else "P3") + ") → converted to HD colours")
     elif a.get("range_src") == "pc":
         notes.append("full-range camera video → levels read correctly")
     if a.get("head_vf"):
@@ -1193,15 +1285,18 @@ def build_plan(src, info, args, window):
     # On top of the night lift it changed how faces looked in testing, so only on request.
     # Only when the dark areas are shade, not dark things in a lit room (shade_weight).
     weight = 1.0 if args.shadows == "strong" else shade_weight(a)
-    if args.shadows != "off" and not args.no_color and (
-            args.shadows == "strong" or (not tone and plan["dark_share"] >= DARK_ZONE_MIN and weight >= 0.1)):
+    if args.shadows in ("auto", "strong") and not args.no_color and (
+            args.shadows == "strong" or (not tone and plan["dark_share"] >= DARK_ZONE_MIN and weight >= 0.3)):
         plan["zones"] = dict(ZONES[args.shadows], weight=weight)
+    elif args.shadows == "gentle" and not args.no_color and not tone:
+        plan["zones"] = dict(LOCAL_SHADE)
+        plan["dark_share"] = a.get("local_share", 0)
     elif (args.shadows == "auto" and not args.no_color and not tone
           and a["l_mid"] >= .32 and a["l_p90"] >= .65
           and a.get("local_share", 0) >= DARK_ZONE_MIN):
-        plan["zones"] = dict(LOCAL_SHADE)
-        plan["dark_share"] = a["local_share"]
-        notes.append("mixed lighting → gentle local shadow lift")
+        # Black hair and dark clothes look the same as shade here. Lifted by itself, this turned them grey in
+        # well-lit video (kids clip 31.5 dB from its original without the lift, 28.0 with it), so it is only offered.
+        plan["shade_hint"] = True
     deblock = None
     # The AI clean-up removes blocks far better than the old filter, which only blurs them
     if args.denoise != "off" and not strength:
@@ -1214,6 +1309,8 @@ def build_plan(src, info, args, window):
     if deblock:
         pre.append(deblock)
         notes.append("compression blocks found → deblocking")
+    if a.get("film"):
+        pre.append(FILM_VF.format(parity=a["parity"]))
     if bwdif_mode:
         pre.append(f"bwdif=mode={bwdif_mode}:parity={a['parity']}:deint=all")
     if odd_pixels(vs):
@@ -1227,7 +1324,7 @@ def build_plan(src, info, args, window):
     # What decides which picture lands in each frame slot, to find frames the camera dropped
     # (cheap cameras skip frames in low light and repeat the last one instead). Not for
     # interlaced video, whose frames are rebuilt from fields and never repeat exactly.
-    plan["slot_filters"] = None if bwdif_mode or args.evidence else ",".join(
+    plan["slot_filters"] = None if bwdif_mode or a.get("film") or args.evidence else ",".join(
         [f for f in (a.get("head_vf"), SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f]
         + [fps_vf, "setpts=N/FRAME_RATE/TB"])
     plan["stab_detect"] = None
@@ -1276,21 +1373,28 @@ def build_plan(src, info, args, window):
         # Only faded video (greyish blacks: haze, an old tape, a washed-out web copy) gets
         # its range stretched. When the blacks are already black, a picture with no white
         # in it is simply a scene with no white things: stretching it made faces paler.
-        faded = y_lo > lo_t + 6
+        # Whites must be dull too: a scene with bright whites and no true black (a charcoal shirt
+        # before a white wall) isn't faded, and stretching it crushed the shirt to black.
+        faded = y_lo > lo_t + 6 and a["y_hi"] < 218
         gain = min((hi_t - lo_t) / span, 1.25) if faded else 1.0
         exprs = {}
+        early = not strength or plan.get("zones")       # these run before the AI, at the source's own depth
+        k = 4 if early and a.get("bits", 8) > 8 else 1   # 10-bit numbers are four times as large
         if not tone and faded and (gain > 1.04 or y_lo > lo_t + 10):
             gain = max(gain, 1.0)
             new_lo = lo_t + max(0.0, (hi_t - lo_t) - gain * span) / 2
-            exprs["y"] = f"clip((val-{y_lo:.2f})*{gain:.4f}+{new_lo:.2f},{lo_t},{hi_t})"
+            exprs["y"] = f"clip((val-{y_lo * k:.2f})*{gain:.4f}+{new_lo * k:.2f},{lo_t * k},{hi_t * k})"
             color_desc.append("levels")
         du, dv = a["u_off"], a["v_off"]
         # At night the colour of the light (street lamps) is part of the scene, so leave it
-        if not tone and a["chroma"] > 3 and math.hypot(du, dv) > 5 and a.get("calm_mag", 99) < 14:
+        # A real cast moves all the greyest things the same way. In a colourful scene the least colourful things
+        # just have weak colours of their own (a warm wall), and "correcting" them tinted it green.
+        same_way = math.hypot(du, dv) > 0.8 * a.get("calm_mag", 99)
+        if not tone and a["chroma"] > 3 and math.hypot(du, dv) > 5 and a.get("calm_mag", 99) < 14 and same_way:
             # Only part of the way, so real colours (sunsets, lamplight) aren't wiped out
             cu, cv = max(min(-du * 0.5, 8), -8), max(min(-dv * 0.5, 8), -8)
-            exprs["u"] = f"clip(val{cu:+.2f},16,240)"
-            exprs["v"] = f"clip(val{cv:+.2f},16,240)"
+            exprs["u"] = f"clip(val{cu * k:+.2f},{16 * k},{240 * k})"
+            exprs["v"] = f"clip(val{cv * k:+.2f},{16 * k},{240 * k})"
             color_desc.append("colour cast")
         if exprs:
             colfx.append("lutyuv=" + ":".join(f"{k}='{v}'" for k, v in exprs.items()))
@@ -1298,12 +1402,17 @@ def build_plan(src, info, args, window):
             # gentle: only clearly washed-out colour gets a small boost. A scene of white
             # walls with one bright shirt is low on colour on average but isn't faded, so the
             # most colourful things must be weak too
-            colfx.append(f"eq=saturation={1.12 if a['chroma'] < 6 else 1.06}")
+            more = 1.12 if a["chroma"] < 6 else 1.06
+            # eq only works with 8 bits
+            colfx.append(f"eq=saturation={more}" if k == 1 else
+                         "lutyuv=" + ":".join(f"{c}='clip((val-512)*{more}+512,64,960)'" for c in "uv"))
             color_desc.append("faded colours")
     plan["color"] = color_desc
     if not strength or plan.get("zones"):
         # (with dark areas to lift, the colour fixes come first, so they can't darken the
         # lifted areas again)
+        if colfx:
+            pre.append("format=yuv420p10le" if a.get("bits", 8) > 8 else "format=yuv420p")
         pre += colfx
         colfx = []
     pre.append("format=yuv420p10le" if a.get("bits", 8) > 8 else "format=yuv420p")
@@ -1328,7 +1437,8 @@ def build_plan(src, info, args, window):
     # --- audio
     plan["audio"] = None
     if astreams and not args.no_audio:
-        ast = astreams[0]
+        # The track the file marks as its main one (several may be marked)
+        ast = next((s for s in astreams if (s.get("disposition") or {}).get("default")), astreams[0])
         try:
             low = float(ast.get("sample_rate") or 48000) < 16000
         except ValueError:
@@ -1411,6 +1521,45 @@ def repeated_frames(src, window, plan, n_frames):
     return "".join(flags)
 
 
+def slices(w, h):
+    """Four slices help the speed, but ffv1 can't cut a side of 4n+3 pixels that way."""
+    return [] if w % 4 == 3 or h % 4 == 3 else ["-slices", "4"]
+
+
+def held_gaps(np, pictures, repeats):
+    """Which gaps not to fill, as the places where the next picture starts. A camera that skips frames shows
+    moving things on both sides of the gap. A clock, a slide or a screen recording stands still, and then
+    another picture is simply there: anything in between would never have existed.
+    pictures: small grey frames, one per slot."""
+    real = [i for i, r in enumerate(repeats) if i == 0 or r == "0"]
+    change = [np.abs(pictures[b] - pictures[a]) for a, b in zip(real, real[1:])]
+    size = [float(c.mean()) for c in change]
+    held = []
+    for j, (a, b) in enumerate(zip(real, real[1:])):
+        gap = b - a
+        if gap < 2:
+            continue
+        # How much the picture changes per frame just before and after the gap
+        near = [size[n] / (real[n + 1] - real[n]) for n in (j - 1, j + 1) if 0 <= n < len(size)]
+        lone = size[j] > 6 * gap * max(near, default=0) and size[j] > 0.05
+        spread = float((change[j] > 1.5).mean())      # the part of the picture that is different
+        if lone or spread < 0.15:
+            held.append(b)
+    return held
+
+
+def small_pictures(prep, w=64, h=36):
+    np = np_mod()
+    small = Path(prep).parent / "gaps.gray"
+    try:
+        run(["ffmpeg", "-v", "error", "-y", "-i", prep, "-vf", f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough",
+             "-f", "rawvideo", small], "Checking the gaps", capture=True)
+        data = np.fromfile(small, np.uint8)
+    finally:
+        small.unlink(missing_ok=True)
+    return data[:len(data) // (w * h) * w * h].reshape(-1, h, w).astype(np.float32)
+
+
 def compact_frames(d, keep):
     """Keep only the frames at the given 0-based places and number them 1, 2, 3…"""
     files = frame_files(d)
@@ -1462,7 +1611,7 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
     same = f"scale=in_range={matrix_range}:out_range={matrix_range},format=yuv420p10le"
     read = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", same, "-f", "rawvideo", "-"]
     write = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-r", str(fps),
-             "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "4", str(dest)]
+             "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1", *slices(*size), str(dest)]
     again = dest.with_suffix(".repeats")
     if steady:
         again.write_text(repeats or "")
@@ -2271,11 +2420,12 @@ def can_defer_motion_crop(chunk, pos, width, height):
     return chunk["end"] - chunk["start"] + int(chunk["overlap"]) - start >= 2
 
 
-def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None, defer_crop=False):
+def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None, defer_crop=False, held=()):
     """Make extra in-between frames with RIFE, never across a scene change.
     pos: the place (frame slot in this part) of each picture in framedir. Slots with no
     picture are frames the camera dropped: they are made from the real frames on either
-    side, at the right moment, so motion stays even instead of stopping and jumping."""
+    side, at the right moment, so motion stays even instead of stopping and jumping.
+    held: places after a gap that isn't filled, because nothing moved there (see held_gaps)."""
     outdir.mkdir(parents=True, exist_ok=True)
     files = frame_files(framedir)
     if pos is None:
@@ -2332,14 +2482,19 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None, def
                     plan_out.append(("file", seg_files[ia]))
                     continue
                 ib = ia + 1
-                gap = seg_pos[ib] - seg_pos[ia]
+                gap, since = seg_pos[ib] - seg_pos[ia], seg_pos[ia]
+                if seg_pos[ib] + s in held:
+                    if p <= seg_pos[ib] - 1:
+                        plan_out.append(("file", seg_files[ia]))
+                        continue
+                    gap, since = 1, seg_pos[ib] - 1
                 if gap / float(base_fps) > 1.0:
                     # The camera froze for over a second: too much happens in between to
                     # make up honestly, so the last real picture is held instead
                     plan_out.append(("file", seg_files[ia]))
                     continue
                 K = steps_per_gap(ratio, gap)
-                m = int(round((p - seg_pos[ia]) / gap * K))
+                m = int(round((p - since) / gap * K))
                 if m <= 0:
                     plan_out.append(("file", seg_files[ia]))
                 elif m >= K:
@@ -3067,11 +3222,20 @@ def enhance_one(src, out, args):
         worker = FaceWorker()
         images = ImageWorker()
         encoder = PartEncoder()
+        unreadable = False
         note = work / "job.json"
         if not note.exists() and not note.is_symlink():
             note.write_text(json.dumps(job_note(src, out, args)))
         try:
             process_job(src, out, args, work, not created, worker, images, st, encoder)
+        except Exception as exc:
+            unreadable = created and not (work / "state.json").exists()
+            # Whatever step tripped over it, a full disk is the reason to give. Looked at before the
+            # frames of the unfinished part are deleted below.
+            left = [free_space(p) for p in (work, out.parent)]
+            if any(f is not None and f < 50e6 for f in left) and "space" not in str(exc).lower():
+                raise Stop("The disk is full. Free up space, then export again with the same settings: finished parts are kept.") from exc
+            raise
         finally:
             try:
                 encoder.close()
@@ -3084,8 +3248,8 @@ def enhance_one(src, out, args):
                         if not (work / name).is_symlink():
                             shutil.rmtree(work / name, ignore_errors=True)
                 local.close()
-                if args.dry_run and created and not args.keep_temp:
-                    shutil.rmtree(work, ignore_errors=True)      # a stopped estimate has nothing to resume
+                if (created and args.dry_run or unreadable) and not args.keep_temp:
+                    shutil.rmtree(work, ignore_errors=True)      # a stopped estimate or unreadable file has nothing to resume
     # A finished job deletes its folder, but network drives can keep the marker while it is open
     if work.is_dir() and not any(f.name not in (".owner", "job.json") and not f.name.startswith("._")
                                  for f in work.iterdir()):
@@ -3315,7 +3479,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
              " one steady setting for the whole clip")
     if plan.get("zones"):
         step(f"areas in shade (about {plan.get('dark_share', 0) * 100:.0f}% of the picture) → lifted area by area; "
-             "well-lit areas, and dark things in them, left as they are" + (" (--shadows strong)" if args.shadows == "strong" else ""))
+             "well-lit areas, and dark things in them, left as they are" + (f" (--shadows {args.shadows})" if args.shadows != "auto" else ""))
     if plan["color"]:
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
@@ -3393,7 +3557,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             run(det + ["-map", video_map, "-vf", plan["stab_detect"], "-f", "null", "-"],
                 "Measuring camera shake", cwd=work)
         cmd += ["-abort_on", "empty_output", "-map", video_map, "-vf", plan["pre_filters"], "-c:v", "ffv1", "-level", "3", "-g", "1",
-                "-slices", "4", "-an", "-sn", "-dn", prep.resolve()]
+                *slices(*plan["src_size"]), "-an", "-sn", "-dn", prep.resolve()]
         cmd[cmd.index(src)] = src.resolve()
         # The lossless copy measured about 0.3 bytes per pixel per frame; 0.5 leaves room
         # for very noisy video, which packs less well
@@ -3427,16 +3591,21 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         source_unchanged(src, st)
         if state["repeats"]:
             r = state["repeats"].count("1")
+            if r and (plan["interp"] or plan.get("fill_gaps")):
+                pictures = small_pictures(prep)
+                state["held"] = held_gaps(np_mod(), pictures, state["repeats"]) if len(pictures) == n_frames else []
             if r:
                 say(f"      {r} of {n_frames} frames repeat the picture before (the camera skipped them, or nothing moved)"
-                    + ("; in-between frames will fill those gaps" if plan["interp"] or plan.get("fill_gaps")
+                    + ("; in-between frames will fill the gaps where things move" if plan["interp"] or plan.get("fill_gaps")
                        else "; each gap repeats the last real picture"))
         save_state()
     repeats = state.get("repeats")
     # In-between frames run when the frame rate goes up, and also just to fill the gaps
     # where the camera skipped frames (at the same frame rate)
-    motion = bool(plan["interp"] or (plan.get("fill_gaps") and repeats and "1" in repeats))
-    state["filled_gaps"] = bool(motion and repeats and "1" in repeats)
+    gaps = bool(repeats) and any(b - a > 1 and b not in (state.get("held") or ()) for a, b in
+                                 itertools.pairwise([i for i, r in enumerate(repeats) if i == 0 or r == "0"]))
+    motion = bool(plan["interp"] or (plan.get("fill_gaps") and gaps))
+    state["filled_gaps"] = bool(motion and gaps)
     frames_from = prep
     if plan.get("combine"):
         frames_from = work / "combined.mkv"
@@ -3715,7 +3884,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             if motion and (ratio != 1 or pos is not None):
                 tk = time.monotonic()
                 defer = can_defer_motion_crop(ch, pos, W, H)
-                m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos, defer_crop=defer)
+                m = interpolate(cur, tmp / "interp", ch, ratio, base, tmp, pos=pos, defer_crop=defer,
+                                held={h - ch["start"] for h in state.get("held") or ()})
                 if defer:
                     filters = f"crop={W}:{H}:0:0,format=rgb24," + filters
                 timer.add("motion", tk)
@@ -3835,6 +4005,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     say("  Checking the full export before saving…")
     try:
         verified = verify_export(tmp_out, prep, dict(plan, check_start=window["start"], output_colour=colour, hevc10=hevc10,
+                                                      source=(src, window, a.get("head_vf")),
                                                       missing=missing, left_out=omitted), expected)
     except Stop as exc:
         raise Stop(f"{exc}\nThe destination was left untouched. Check the input and try a short preview.") from exc
@@ -3959,6 +4130,17 @@ def verify_export(path, prep, plan, count):
         base = float(Fraction(plan["base_fps"]))
         times = [max(0.0, (float(slot / ratio) - 0.5) / base) for slot in slots]
     before = samples(prep, plan["analysis"]["matrix"])
+    if len(before) == len(times) and plan.get("source"):
+        src, window, vf = plan["source"]
+        at = [window["start"] + window.get("v_lead", 0.0) + t / plan.get("slow", 1) for t in times]
+        first = grab_frames(src, at, f"{vf + ',' if vf else ''}scale=160:90:flags=area:in_color_matrix={plan['analysis']['matrix']},format=rgb24",
+                            "rgb24", 160, 90, window, plan["analysis"]["video_index"])
+        if len(first) == len(before):
+            moved = (np.mean(before, axis=(1, 2)) - np.mean(first, axis=(1, 2))) @ [.2126, .7152, .0722]
+            k = int(np.argmax(np.abs(moved)))
+            if abs(moved[k]) > 35:
+                warnings.append(f"The picture is much {'brighter' if moved[k] > 0 else 'darker'} than the original "
+                                f"({moved[k]:+.0f}/255) before the AI steps. Compare it with the original.")
     times = after_times
     after = samples(path, "bt709" if video.get("color_space") == "bt709" else "bt601")
     if len(before) == len(after) == len(times):
@@ -4029,6 +4211,8 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         done.append("frame rate limited to 240 fps, some source frames omitted")
     if plan.get("bwdif"):
         done.append("deinterlaced")
+    if a.get("film"):
+        done.append("film pictures taken back out of interlaced video")
     if plan.get("stab_detect") or "deshake=" in plan["pre_filters"]:
         done.append("stabilized")
     if not plan["ai_model"] and plan["src_size"] != plan["out_size"]:
@@ -4199,10 +4383,10 @@ def parse_args(argv):
                    help="AI removal of compression speckles, blocks and noise before upscaling (default auto)")
     p.add_argument("--ai-mix", type=float, default=1.0,
                    help="1.0 = all AI detail (default). Lower, like 0.75, keeps more of the original look")
-    p.add_argument("--shadows", choices=["auto", "strong", "off"], default="auto",
+    p.add_argument("--shadows", choices=["auto", "gentle", "strong", "off"], default="auto",
                    help="dark areas (a backlit room, a corner the light doesn't reach): auto (default) lifts "
-                        "them when there are any, area by area, leaving bright areas as they are; strong "
-                        "lifts them more; off leaves them")
+                        "them in clearly shaded video, area by area, leaving bright areas as they are; gentle lifts "
+                        "shade in well-lit video a little (dark hair and clothes too); strong lifts more; off leaves them")
     p.add_argument("--ai-4x", action="store_true",
                    help="always use the 4x AI upscaler. By default the 2x one is used when the video grows "
                         f"by up to {ESR_X2_MAX}x: about 4x faster and as faithful in testing, but on very noisy "

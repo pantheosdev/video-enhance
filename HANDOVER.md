@@ -347,3 +347,24 @@ Faster already cleaned 4K at half size and put the fine detail back. It now does
 - The whole size stays for dark or brightened video (up to 0.7 dB less, and part of a guitar string was lost), for 1080p sources (0.8 dB less on small text), Combine frames, 4x on request, and Full noise removal chosen by hand.
 
 Tests: tests/light_noise.py (test_half_size_noise_removal_below_4k, test_half_size_stop_and_older_jobs).
+
+## 1.15.1 build 30, 22 December: bugs found by two independent reviews
+
+Two fresh reviewers, without these notes, tried the engine and the app on made-up and public clips. Each bug below was shown by a test before it was fixed.
+- **10-bit video could come out nearly black.** The fixes for faded video, colour casts and pale colours used 8-bit numbers (16 to 235) on 10-bit video (64 to 940) whenever they run before the AI. Average light fell from 119 to 59 of 255. Phones record 10 bits for HDR. The numbers now follow the depth. A job begun before this version keeps its old plan: start such an export again.
+- **The final check missed it**, because it compared the result with the prepared picture. It now also compares the prepared picture with the original and warns above 35 of 255.
+- **Changing text melted.** A clock or a screen recording repeats its picture and then jumps. The step that fills frames a camera skipped drew something in between, such as "10:52" between 10:59 and 11:52. `held_gaps` leaves a gap alone if the picture stood still around it or only a small part changed. Gaps in real movement are still filled.
+- **Film on interlaced video** (24 pictures a second as 59.94 fields) came out at 59.94 frames, with uneven motion and 2.5 times the work. `film_cadence` looks at five places, and all of them must show the pattern; then every film picture is taken back out. Real interlaced video keeps every field.
+- **Black bars changed the treatment.** They made a video look darker, cleaner and more squeezed than it is, which switched noise removal or the shadow lift on or off. `picture_area` measures only the picture. The bars themselves stay in the export.
+- **Wide HD without a colour tag** (1280x536) was read as SD colour. Now anything from 1280 wide or above 576 high counts as HD.
+- **HDR came out grey and dim.** Normal white is 203 nits in HDR; the conversion assumed 100 and pressed everything down. White rises from 193 to about 235 of 255, and mid tones match what a normal screen shows. HDR marked only in the file, not in its frames, was refused and now works.
+- **Wide colours in normal video** (BT.2020, P3) were read as HD colours. They are now converted.
+- **Sizes of the form 4n+3** (853x479, 1279x719) failed at once: ffv1 refuses four slices there (`slices`).
+- **Phone video with skipped frames** was exported at its average rate, such as 28.65 instead of 30, without some real pictures. The file's own rate is used when at least half of the frames keep to it and no part is clearly faster, so a camera that speeds up later keeps its frames.
+- **Daylight video: the default look changes.** The shadow lift for mixed light also lifted black hair and dark clothes, although the notes said it left them alone. The kids, guitar and piano clips are 3.1, 4.5 and 3.7 dB closer to their originals without it. Automatic now only suggests it; the new choice Shadows, Gentle (`--shadows gentle`) does what Automatic did. The lift for dark video is unchanged, the one for clearly shaded video needs a surer sign (`weight` 0.3).
+- **"Faded" and "colour cast" fixes** changed good pictures. A dark shirt before a white wall isn't faded: whites must be dull too. A cast must move all the greyest things the same way.
+- **A full disk is named**, whatever step trips over it, so the app's queue pauses. **With several sound tracks, the one the file marks as its main one is now used**, as players do. Before, it was always the first; tests/source_rates.py used to require that and was changed with it. Without a mark it is still the first. An unreadable file leaves no hidden folder. The app takes .mod, .tod, .dav, .divx, .m2t, .vro and .gif.
+
+Ideas from the reviews not done yet: queue a video during an export and a notice at the end, Compare for MKV, Replace in Save As, timecode and chapters at half speed, the picture kept in 10 bits all the way, Faster as the default (needs the user's yes), a face model for business use.
+
+Tests: tests/second_review.py.

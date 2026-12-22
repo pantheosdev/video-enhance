@@ -13,7 +13,7 @@ def seam(a, b, step=704):   # error in 16-pixel bands around where the squares m
     for s in range(step, a.shape[1], step): m[:, s-8:s+8] = True
     for s in range(step, a.shape[0], step): m[s-8:s+8, :] = True
     return psnr(a[m], b[m]) if m.any() else float("nan")
-src = "/private/tmp/claude-501/s/657941261236/scratchpad/w2/"
+src = "samples/"
 for name, clean in (("1080p", src+"speed/clean1080.mkv"), ("720p aerial", src+"night/aerial_clean.mkv")):
     if not os.path.exists(clean):
         subprocess.run(["ffmpeg","-v","error","-y","-ss","40","-t","1","-i",os.path.expanduser("~/video-enhance/previews/hd/hd.mp4"),"-c:v","ffv1",clean])

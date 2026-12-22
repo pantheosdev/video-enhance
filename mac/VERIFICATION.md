@@ -347,3 +347,7 @@ The app itself is unchanged apart from its version. The tips, controls, queue an
 ## 1.15.0 build 29, 22 December
 
 The app itself is unchanged apart from its version. The tips, controls, queue and recovery checks pass.
+
+## 1.15.1 build 30, 22 December
+
+Shadows has a new choice, Gentle, and more kinds of files can be dropped on the window. The tips, controls, queue and recovery checks pass.

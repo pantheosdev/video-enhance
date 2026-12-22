@@ -130,9 +130,9 @@ class WorkFolder(unittest.TestCase):
                 return out.getvalue().strip()
             self.assertEqual(ask(), "")
             self.assertEqual(sorted(p.name for p in root.iterdir()), ["a.mp4"])
-            # An ordinary run that fails on this fake video leaves its folder behind
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(enhance.main(["--out", str(root / "b.mp4"), str(src)]), 1)
+            # A stopped run leaves its folder behind
+            with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(enhance, "process_job", side_effect=KeyboardInterrupt):
+                self.assertEqual(enhance.main(["--out", str(root / "b.mp4"), str(src)]), 130)
             work, = root.glob(".enhance-*.work")
             self.assertEqual(ask(), str(work))
             self.assertEqual(ask("--faces"), "")

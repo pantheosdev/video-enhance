@@ -550,7 +550,8 @@ final class Studio: ObservableObject {
               (try? url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile) == true,
               FileManager.default.isReadableFile(atPath:url.path) else { return nil }
         let type = UTType(filenameExtension:url.pathExtension)
-        let other = ["mkv","avi","vob","mts","m2ts","ts","wmv","flv","webm","y4m","mpg","3gp","mxf","dv","m2v","ogv","asf"]
+        let other = ["mkv","avi","vob","mts","m2ts","ts","wmv","flv","webm","y4m","mpg","3gp","mxf","dv","m2v","ogv","asf",
+                     "mod","tod","m2t","vro","divx","dav","gif"]
         return type?.conforms(to:.movie) == true || type?.conforms(to:.video) == true ||
             other.contains(url.pathExtension.lowercased()) ? url : nil
     }
@@ -1227,6 +1228,7 @@ struct Workspace: View {
                             } else {
                                 Picker("Shadows",selection:$studio.shadows) {
                                     Text("Automatic").tag("auto")
+                                    Text("Gentle").tag("gentle")
                                     Text("Strong").tag("strong")
                                     Text("Off").tag("off")
                                 }.labelsHidden().buttonSizing(.flexible)

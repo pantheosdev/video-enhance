@@ -10,7 +10,7 @@ def frame(path, n):
     raw = subprocess.run(["ffmpeg","-v","error","-i",path,"-vf",f"select=eq(n\\,{n})","-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","-"],capture_output=True).stdout
     return raw
 for name, size in (("v720", (720,1280)), ("v1080", (1080,1920))):
-    raw = frame(f"/private/tmp/claude-501/s/657941261236/scratchpad/w2/speed/{name}.mp4", 100)
+    raw = frame(f"samples/speed/{name}.mp4", 100)
     x = torch.from_numpy(np.frombuffer(raw, np.uint8).reshape(*size, 3).astype(np.float32).transpose(2,0,1)/255).unsqueeze(0).to(dev).half()
     ref = None
     for tile in (768, 1024, 1152, 1344, 2048):

@@ -4,7 +4,7 @@ from restore_arch import SCUNet
 net = SCUNet(in_nc=3, config=[4]*7, dim=64); net.load_state_dict(torch.load(os.path.expanduser("~/video-enhance/tools/restore/scunet_color_real_psnr.pth"), map_location="cpu", weights_only=True)); net.eval()
 h = net.half().to("mps")
 for name, (H, W) in (("v720", (720, 1280)), ("v1080", (1080, 1920))):
-    raw = subprocess.run(["ffmpeg","-v","error","-ss","3","-i",f"/private/tmp/claude-501/s/657941261236/scratchpad/w2/speed/{name}.mp4","-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","-"],capture_output=True).stdout
+    raw = subprocess.run(["ffmpeg","-v","error","-ss","3","-i",f"samples/speed/{name}.mp4","-frames:v","1","-f","rawvideo","-pix_fmt","rgb24","-"],capture_output=True).stdout
     x = torch.from_numpy(np.frombuffer(raw,np.uint8).reshape(H,W,3).astype(np.float32).transpose(2,0,1)/255).unsqueeze(0).to("mps").half()
     for fast, tile in ((False, 768), (True, 768), (True, 4096)):
         restore_arch.FAST_ATTENTION = fast

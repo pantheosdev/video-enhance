@@ -25,7 +25,7 @@ struct PictureSettings: Codable, Equatable {
         return ["720","1080","1440","2160"].contains(size)
             && ["auto","keep","24","25","30","50","60"].contains(fps)
             && ["auto","light","full","off"].contains(cleanup)
-            && ["auto","strong","off"].contains(shadows)
+            && ["auto","gentle","strong","off"].contains(shadows)
             && ["auto","keep","mute"].contains(audio)
             && ["auto","real","fast","video","anime","lanczos"].contains(model)
             && [a.aiDetail,a.fidelity,a.sharpening].allSatisfy { (0...100).contains($0) }

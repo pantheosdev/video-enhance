@@ -61,6 +61,8 @@ class SettingSuggestionTests(unittest.TestCase):
         self.plan.update(zones={"local": True}, dark_share=0.16)
         self.assertIn("16%", self.hints())
         self.assertNotIn("16%", self.hints("--shadows", "strong"))
+        self.plan.update(zones=None, shade_hint=True)
+        self.assertIn("Gentle", self.hints())
         self.plan.update(shadow_grain=True, ai_model="realbasicvsr", tone={"k": 2.0})
         self.assertIn("Photo detail", self.hints())
         self.assertIn("grain", self.hints())
