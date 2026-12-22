@@ -315,3 +315,7 @@ Engine changes only (see HANDOVER.md); the app differs in its version number.
 ## 1.8.5 build 21, 22 December
 
 The queue window's description line is built in steps. Settings, queue and recovery checks pass. The rest is engine work (see HANDOVER.md).
+
+## 1.9.0 build 22, 22 December
+
+Faster's tip names in-between frames. Tips, settings, queue and recovery checks pass. The rest is engine work (see HANDOVER.md).

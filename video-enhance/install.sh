@@ -253,6 +253,25 @@ if [ -f "$HERE/../THIRD-PARTY-NOTICES.md" ]; then
 fi
 chmod +x "$INSTALL_DIR/enhance.sh" "$INSTALL_DIR/enhance.py"
 
+# Two small helpers that use video tools built into macOS. Built here, so they need Apple's command line tools.
+# Without them (or on an older macOS) everything works, in the standard way.
+mkdir -p "$TOOLS/faster"
+helper() {      # helper NAME MACOS
+  local new="$TOOLS/faster/.$1.new"
+  if [ -f "$HERE/apple/$1.swift" ] && xcrun --find swiftc >/dev/null 2>&1 \
+       && xcrun swiftc -O -swift-version 5 -target "arm64-apple-macos$2" "$HERE/apple/$1.swift" -o "$new" >/dev/null 2>&1; then
+    mv -f "$new" "$TOOLS/faster/$1" && return 0
+  fi
+  rm -f "$new"
+  return 1
+}
+if [ "$ARCH" = "arm64" ]; then
+  helper motion 15.4 && ok "Quicker in-between frames for Faster (macOS 15.4 or newer)" \
+    || info "Faster will make in-between frames the standard way."
+  helper steady 26.0 && ok "Less flicker with Combine frames (macOS 26 or newer)" \
+    || info "Combine frames will work the standard way."
+fi
+
 # The 'enhance-video' command (a link in Homebrew's command folder, which is already on your PATH)
 ln -sf "$INSTALL_DIR/enhance.sh" "$BREW_PREFIX/bin/enhance-video" 2>/dev/null \
   && ok "Command 'enhance-video' added" \

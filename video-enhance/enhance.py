@@ -6,6 +6,7 @@ install.sh sets up). Run with --help to see all options.
 """
 from concurrent.futures import ThreadPoolExecutor
 import argparse
+import contextlib
 import errno
 import hashlib
 import fcntl
@@ -33,6 +34,8 @@ ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
 ESR_MODELS = TOOLS / "realesrgan" / "models"
 RIFE_BIN = TOOLS / "rife" / "rife-ncnn-vulkan"
 RIFE_MODEL = TOOLS / "rife" / "rife-v4.6"
+MOTION_BIN = TOOLS / "faster" / "motion"    # Apple's in-between frames, for Faster (macOS 15.4)
+STEADY_BIN = TOOLS / "faster" / "steady"      # Apple's noise filter over time, for Combine frames (macOS 26)
 CODEFORMER = TOOLS / "CodeFormer"
 FACE_SCRIPT = HERE / "face_repair.py"
 BACKUP_SCRIPT = HERE / "upscale_torch.py"
@@ -397,6 +400,35 @@ def odd_pixels(vs):
     return sar != 0 and abs(float(sar) - 1.0) > 0.01
 
 
+def scrolls(src, video_map, start, vs):
+    """True when what looks interlaced is whole pictures of something that scrolls, such as credits.
+    Give every second line to the next picture. Whole pictures then change equally whichever lines moved.
+    With real fields one way brings two moments closer and the other takes them further apart."""
+    np = np_mod()
+    w, h = 640, int(vs.get("height") or 0) // 2 * 2
+    if h < 16:
+        return False
+    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.3f}", "-i", str(src), "-map", video_map, "-frames:v", "60",
+                        "-vf", f"crop=iw:{h}:0:0,scale={w}:{h}:flags=area,format=gray", "-f", "rawvideo", "-"],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    x = np.frombuffer(r.stdout, np.uint8)
+    x = x[:len(x) // (w * h) * w * h].reshape(-1, h, w).astype(np.int16)
+    if len(x) < 10:
+        return False
+
+    def combing(f):
+        up, down = f[:, 1:-1] - f[:, :-2], f[:, 1:-1] - f[:, 2:]
+        return float((np.minimum(abs(up), abs(down)) * (up * down > 0)).mean())
+    mixed = []
+    for first in (0, 1):
+        f = x[:-1].copy()
+        f[:, first::2] = x[1:, first::2]
+        mixed.append(combing(f) + 0.01)
+    own, least, most = combing(x[:-1]) + 0.01, min(mixed), max(mixed)
+    # Heavy noise hides the difference; then all three are alike and the first answer stands
+    return least > 0.9 * most and not 0.7 < own / least < 3
+
+
 def analyse_video(src, info, vs, window, args):
     """Measure the source so the clean-up can be matched to it."""
     np = np_mod()
@@ -420,6 +452,9 @@ def analyse_video(src, info, vs, window, args):
         interlaced = steady_parity and dom >= max(30, 6 * prog)
     else:
         interlaced = steady_parity and dom >= max(10, 3 * prog)
+    if interlaced and scrolls(src, video_map, mid, vs):
+        log("not interlaced: whole pictures that scroll")
+        interlaced = False
     a["interlaced"] = interlaced
     a["parity"] = "tff" if tff >= bff else "bff"
     a["idet"] = [tff, bff, prog]
@@ -1385,8 +1420,22 @@ def expand_frames(d, pos, total):
     return full
 
 
-def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats):
-    """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py)."""
+def can_steady(size):
+    """Whether this Mac has Apple's noise filter for this picture size."""
+    try:
+        return STEADY_BIN.exists() and subprocess.run([str(STEADY_BIN), "check", *map(str, size)], timeout=60, stdin=subprocess.DEVNULL,
+                                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+class SteadyStopped(Exception):
+    """Apple's noise filter gave up; the frames can still be combined without it."""
+
+
+def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False):
+    """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py).
+    steady: then through Apple's noise filter, which takes out more of the flicker."""
     import combine
     np = np_mod()
     w, h = size
@@ -1398,11 +1447,20 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats):
     read = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", same, "-f", "rawvideo", "-"]
     write = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-r", str(fps),
              "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1", "-slices", "4", str(dest)]
-    log("\n$ " + " ".join(read) + " | combine | " + " ".join(write))
+    again = dest.with_suffix(".repeats")
+    if steady:
+        again.write_text(repeats or "")
+    between = [str(STEADY_BIN), str(w), str(h), "0.5", matrix_range, str(again)]
+    log("\n$ " + " ".join(read) + " | combine | " + (" ".join(between) + " | " if steady else "") + " ".join(write))
     started = time.monotonic()
-    with open(LOG, "a") as lf, \
-            subprocess.Popen(read, stdout=subprocess.PIPE, stderr=lf, stdin=subprocess.DEVNULL) as source, \
-            subprocess.Popen(write, stdin=subprocess.PIPE, stdout=lf, stderr=lf) as target:
+    with open(LOG, "a") as lf, contextlib.ExitStack() as programs:
+        source = programs.enter_context(subprocess.Popen(read, stdout=subprocess.PIPE, stderr=lf, stdin=subprocess.DEVNULL))
+        if steady:
+            target = programs.enter_context(subprocess.Popen(between, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=lf))
+            saving = programs.enter_context(subprocess.Popen(write, stdin=target.stdout, stdout=lf, stderr=lf))
+            target.stdout.close()        # or the filter would never hear that saving stopped
+        else:
+            target = saving = programs.enter_context(subprocess.Popen(write, stdin=subprocess.PIPE, stdout=lf, stderr=lf))
 
         def frames():
             while data := source.stdout.read(length):
@@ -1424,17 +1482,24 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats):
             target.stdin.close()
         except BaseException as exc:
             source.kill()
+            gave_up = isinstance(exc, BrokenPipeError) and steady and target.wait() not in (0, 4)    # 4: saving failed
             target.kill()
+            saving.kill()
             try:
                 target.stdin.close()         # or leaving this block raises again and hides the reason
             except BrokenPipeError:
                 pass
+            if gave_up:
+                raise SteadyStopped from exc
             if isinstance(exc, BrokenPipeError):
                 raise Stop("Could not save the combined frames. The disk may be full.") from exc
             raise
         finally:
             print(flush=True)
-        if source.wait() or target.wait() or done != n_frames:
+            again.unlink(missing_ok=True)
+        if steady and target.wait() not in (0, 4):
+            raise SteadyStopped
+        if source.wait() or target.wait() or saving.wait() or done != n_frames:
             raise Stop(f"Combining frames stopped early ({done} of {n_frames} frames). Details are in {LOG}.")
     log(f"combined {done} frames in {time.monotonic() - started:.1f} s")
 
@@ -2031,6 +2096,7 @@ def png_size(path):
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
 
 
+MOTION_PIXELS = 1280 * 720 * 0.95   # below this RIFE was more accurate
 RIFE_STEP = 64  # RIFE makes striped garbage when the width isn't a multiple of 32
 
 
@@ -2077,6 +2143,16 @@ def rife_run(indir, numframe, workdir, defer_crop=False):
     # then cut its frames back to the real size
     first = frame_files(indir)[0]
     W, H = png_size(first)
+    if FALLBACK.get("apple_motion") and W * H >= MOTION_PIXELS:
+        drop_companions(indir)
+        out = run([MOTION_BIN, indir, segout, numframe], "Making in-between frames", check=False)
+        got = frame_files(segout)
+        if len(got) == numframe and all(f.stat().st_size for f in got):
+            return got
+        FALLBACK["apple_motion"] = False
+        say("      motion: the quicker way isn't available for this video, using the standard one.")
+        shutil.rmtree(segout, ignore_errors=True)
+        segout.mkdir()
     PW, PH = -(-W // RIFE_STEP) * RIFE_STEP, -(-H // RIFE_STEP) * RIFE_STEP
     padded = (PW, PH) != (W, H)
     rife_in = indir
@@ -2451,6 +2527,15 @@ EST_COMBINE = 0.2
 FASTER_HALF, FASTER_CLEAN = 0.88, 0.6   # share of the clean-up time Faster saves
 
 
+def estimate_motion(plan, W, H, n_out, apple=False):
+    """Seconds for in-between frames. RIFE takes about 0.085 s per frame of a standard HD export, Apple's way
+    0.035 (0.075 at 4K)."""
+    mp = W * H / 1e6
+    seconds = (0.02 + 0.0065 * mp if apple else min(0.06 * mp, 0.02 + 0.032 * mp)) * n_out
+    # Without a higher frame rate it only works where the camera skipped frames, if it did
+    return seconds if plan["interp"] else seconds * 0.3 if plan.get("fill_gaps") else 0
+
+
 def estimate_seconds(plan, window, W, H, base, out_fps):
     """A rough time for the whole job, from the measured speeds above."""
     n_in = float(window["dur"]) * float(base)
@@ -2466,12 +2551,7 @@ def estimate_seconds(plan, window, W, H, base, out_fps):
     if model:
         rate = {"realesrgan-x2plus": EST_X2, "realesrgan-x4plus": EST_X4}.get(model, 6.0)
         t += rate * mp_in * n_in
-    # A standard HD export spends about 0.085 s per frame on RIFE.
-    motion = min(0.06 * mp_out, 0.02 + 0.032 * mp_out) * n_out
-    if plan["interp"]:
-        t += motion
-    elif plan.get("fill_gaps"):
-        t += motion * 0.3     # only where the camera skipped frames, if it did
+    t += estimate_motion(plan, W, H, n_out)
     setup = 5 if mp_in < 0.5 and not plan.get("faces") else 10
     return t + EST_ENCODE * mp_out * n_out + setup
 
@@ -2581,6 +2661,9 @@ def show_estimates(plan, window, base, out_fps, args, parent):
         # Measured: about 60% of the upscaling time is hidden behind the clean-up
         rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
         seconds -= 0.6 * rate * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+    if getattr(args, "faster", False) and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS:
+        n_out = float(out_fps) * duration
+        seconds -= estimate_motion(plan, *plan["out_size"], n_out) - estimate_motion(plan, *plan["out_size"], n_out, True)
     if plan["faces"]:
         # M6 conversation benchmark, rounded. No detection pass during a dry run.
         per_face = 0.40 * float(base) * duration
@@ -3132,8 +3215,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         hints = setting_suggestions(plan, args)
         if getattr(args, "combine", False) and not plan.get("combine"):
             hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
-        if getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"]:
-            hints = ["Faster has no effect here: it needs noise removal or Repair faces on."] + hints[:2]
+        quick_motion = plan["interp"] and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS
+        if getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not quick_motion:
+            hints = ["Faster has no effect here: it needs noise removal, Repair faces or in-between frames."] + hints[:2]
         for hint in hints:
             say("  Suggestion · " + hint)
         say("\n  (--dry-run: nothing was processed)")
@@ -3221,7 +3305,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             disk_check(out.parent, combined_space(plan, base, window["dur"]),
                        "Free up space, or leave out Combine frames.")
             try:
-                combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats)
+                if "steady" not in state:            # a job begun before 1.9 keeps its look
+                    state["steady"] = not state["done"] and can_steady(plan["src_size"])
+                try:
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"])
+                except SteadyStopped:
+                    say("      The extra step against flicker stopped working, combining without it.")
+                    state["steady"] = False
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats)
             except BaseException:
                 frames_from.unlink(missing_ok=True)
                 raise
@@ -3303,6 +3394,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         state["one_pass"] = brisk and not state["done"]
     if "windows" not in state:
         state["windows"] = state["one_pass"] and not state["done"]
+    # Apple's in-between frames. Saved once too: RIFE's look a little different.
+    if "apple_motion" not in state:
+        state["apple_motion"] = bool(getattr(args, "faster", False) and not state["done"] and MOTION_BIN.exists())
+    FALLBACK["apple_motion"] = state["apple_motion"]
+    if state["apple_motion"] and motion and (ratio != 1 or plan.get("fill_gaps")) and W * H >= MOTION_PIXELS:
+        # The first time at each size macOS needs about 20 seconds. Let that pass during the clean-up.
+        subprocess.Popen([str(MOTION_BIN), "prepare", str(W), str(H)], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if half:
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
@@ -3313,7 +3412,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         state["faster_used"] = quick = reason is None
         if reason:
             log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
-            if not brisk:
+            if not brisk and not (state["apple_motion"] and motion):
                 say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
     for ci, ch in enumerate(chunks):
         source_unchanged(src, st)
@@ -3520,8 +3619,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     with open(joined, "w") as f:
         for ci in range(len(chunks)):
             frames = state["frames_out"][str(ci)]
-            name = (work / f"chunk_{ci:05d}.mp4").as_posix().replace("'", "'\\''")
-            f.write(f"file '{name}'\n"
+            # Next to this list, so the folder's own name doesn't matter (it can hold a line break)
+            f.write(f"file 'chunk_{ci:05d}.mp4'\n"
                     f"duration {float(Fraction(frames) / out_fps):.6f}\n")
     tmp_out = work / "joined.mp4"
     tmp_out.unlink(missing_ok=True)

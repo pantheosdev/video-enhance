@@ -239,3 +239,24 @@ App: one long expression in the queue window is split up; GitHub's older Swift c
 GitHub run 50965444993 on 1.8.4 failed in two tests that were wrong, not the tool: tests/faster_mode.py needed the Neural Engine helper that install.sh doesn't download, and tests/large_clean.py gave a slow Mac no margin. Both reproduced here and fixed.
 
 Tests: tests/quick_clean.py, tests/preview_efficiency.py.
+
+## 1.9.0 build 22, 22 December: macOS's own video tools
+
+Two small Swift helpers in video-enhance/apple, built by install.sh into tools/faster. Without them, or on an older macOS, everything works as before.
+
+`motion` (macOS 15.4): in-between frames with VideoToolbox's frame rate conversion, only with Faster and from 1280x720 up. Same meaning as RIFE's `-n`; real frames are copied. Below that size RIFE was more accurate (48.6 against 43.8 dB at 704x384).
+- 92 frames made 186 in whole exports: 15 → 6.7 s at 1080p; 4K, 50 frames: 21 → 3.6 s. Fast hands that RIFE loses stay visible.
+- With other work on the graphics chip macOS 27.3 now and then returned a wrong frame, a few of them visibly. Every frame is made twice and only taken when both agree to under one level. Keep that.
+- The first use of a picture size costs macOS 16 to 21 s once. A job starts that in the background (`motion prepare`).
+- State key `apple_motion`. Any problem falls back to RIFE.
+
+`steady` (macOS 26): VideoToolbox's temporal noise filter after the averaging of Combine frames. Against a noise-free original of a noisy 1080p clip: 57% less flicker where nothing moves, fine detail 0.946 against 0.922, about 20 ms per frame at 720p. On its own it is much weaker than SCUNet; in 8 bits it cost detail in dark clips, so it works in 10.
+- Results come in a packed format; macOS unpacks them exactly. Making a frame again without a reset hangs the filter, and resetting makes it weaker. So two filters run side by side, and where they disagree both start afresh a few frames back.
+- It sees scene cuts itself. Repeated frames stay repeated.
+- State key `steady`. If it stops, the frames are combined without it.
+
+Fixed: whole pictures that scroll (credits) were taken for interlaced video and lost lines (`scrolls`); a line break in a folder name failed at the final join.
+
+Looked at and left alone: colour lands at most 0.4 of a pixel off in a finished export, and exactly right at 1080p in the test. HDR lies between macOS's two conversions (darker for PQ, brighter for HLG), so changing it is a matter of taste.
+
+Tests: tests/apple_motion.py, tests/steady_frames.py, tests/scrolling.py.

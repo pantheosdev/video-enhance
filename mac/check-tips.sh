@@ -40,7 +40,7 @@ all.formUnion(scan("Compare",ComparisonSheet(request:ComparisonRequest(source:mo
 var missing = false
 for text in ["Full video can take hours","Where the preview begins","How long the preview","current player position",
              "Size of the finished","in-between frames","evens out the volume","no AI, for footage","How a small video",
-             "Cleans speckles","Brightens dark","Uses nearby frames","Sharpens blurry faces","Steadies shaky","Saves time when noise","Fine-tune",
+             "Cleans speckles","Brightens dark","Uses nearby frames","Sharpens blurry faces","Steadies shaky","Saves time on noise","Fine-tune",
              "Line up several","current export","time and space","Start the export","Clear the window","drag one into",
              "favourite settings","unused file name","folder and file name","original video","enhanced video","side by side",
              "AI detail","closer to the original","Makes edges crisper","light texture","original look","larger upscaler",
