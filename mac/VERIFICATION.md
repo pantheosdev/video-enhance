@@ -355,3 +355,7 @@ Shadows has a new choice, Gentle, and more kinds of files can be dropped on the 
 ## 1.16.0 build 31, 22 December
 
 Upscaling has a new choice, Rebuild. Several videos can be dropped at once, and videos can be dropped during an export; they join the queue. The Dock icon bounces when an export ends in the background. The tips, controls, queue and recovery checks pass, with new checks for both.
+
+## 1.17.0 build 32, 22 December
+
+The app is unchanged apart from its version. The tips, controls, queue and recovery checks pass.

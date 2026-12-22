@@ -149,6 +149,8 @@ To see every option: `enhance-video --help`
 
 - The video goes out as MP4 (H.264), so it plays on any phone, Mac, PC or TV.
 - If a file contains multiple video tracks, the enhancer uses the first picture track in file order and skips attached cover art. The chosen stream is shown in the plan. Select and export a different angle in a video editor before enhancing it.
+- For large videos a few measured numbers are kept in `~/Library/Caches/video-enhance`, so the next preview starts sooner. No pictures, names or places. You can delete that folder at any time.
+- Black bars are left out of the AI's work and put back at the end, unless something appears in them.
 - Temporary files go in a hidden folder next to the output (its name starts with a dot). They are deleted when the video finishes. If a run stops early, they stay so the next run can pick up where it stopped; delete that folder if you give up on the video.
 - Everything is installed in the folder `video-enhance` in your home folder.
 - **Licences:** SCUNet (Apache-2.0), RealBasicVSR (Apache-2.0), Real-ESRGAN (BSD-3) and RIFE (MIT) are free to use, also for business. CodeFormer's licence (S-Lab 1.0) allows **non-commercial use only**. Family and personal videos are fine. Face repair is off by default; if you'll sell or use the results for business, don't add `--faces`. Details: `THIRD-PARTY-NOTICES.md` in the download.

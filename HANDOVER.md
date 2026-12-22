@@ -387,3 +387,15 @@ The app: drop several videos at once, or during an export, and they join the que
 Also: chapters follow slow motion and a preview's start, and a ProRes export keeps the original's timecode.
 
 Tests: tests/rebuild_mode.py, tests/second_review.py (test_chapters_and_timecode), mac/check-queue.sh, `mac/check-comparison.sh SOURCE RESULT 0 same COPY.mkv`.
+
+## 1.17.0 build 32, 22 December: no work on black bars, a quicker start for large video
+
+- **Black bars are left out of the AI's work.** `picture_window` takes the picture and about 16 pixels of bar around it, at a place that falls on even pixels in the source and the result (to within 0.16 of a pixel), so nothing shifts. The bars are put back, pure black, when a part is saved. Measured on two clips: 36 → 30 s and 40 → 31 s, 44.7 and 44.9 dB from the export made the old way, no difference to the eye.
+- Only if the bars are flat black in every frame (`bars_are_black`): subtitles in a bar, or one taller scene, and the whole frame is worked on as before. Bars that save less than 8% are left alone. Never in an evidence copy. A job begun before 1.17 goes on the old way (`state["window"]`).
+- **Large video starts sooner.** Three slow measurements (uneven frame times, compression blocks, light changes over the whole video) are kept in ~/Library/Caches/video-enhance, so the next preview, estimate or export of the same file skips them. Only numbers are kept, under a name that says nothing about the video, at most 200 of them; a changed file is measured again. `ENHANCE_CACHE` names another folder.
+- Video taller than 1152 lines isn't checked for interlacing unless the file says it is interlaced: no such format exists. HEVC from 1440p up is measured with Apple's decoder, which gives the same numbers.
+- A 1 second preview of 36 seconds of 4K HEVC: measuring took 39 s, now 21 s, and 3 s from the second time on. The plan is the same.
+
+Tests: tests/black_bars.py, tests/quick_start.py.
+
+Looked at and left: Apple's own phone tags (device, place, local recording date). ffmpeg can write them into an mp4, but AVFoundation doesn't read them back, so Photos would gain nothing. The ordinary recording date (creation_time) is kept, and that is the one that sorts the export.

@@ -462,6 +462,45 @@ WIDE_VF = ("setparams=color_trc=bt709:color_primaries={pri}:colorspace={mat}:ran
 WIDE = ("bt2020", "smpte431", "smpte432")
 
 
+def remembered(src, what, make):
+    """Numbers measured from a large video, kept for its next preview, estimate or export. Only numbers are
+    kept, under a name that says nothing about the video. A changed video, tool or question is measured again.
+    make returns the numbers, or None if it failed."""
+    folder = Path(os.environ.get("ENHANCE_CACHE") or "~/Library/Caches/video-enhance").expanduser()
+    try:
+        s, tool = os.stat(src), os.stat(shutil.which("ffmpeg"))
+        name = hashlib.sha256(json.dumps([1, str(Path(src).resolve()), s.st_size, s.st_mtime_ns, s.st_ino, tool.st_size, tool.st_mtime_ns,
+                                          [str(w) for w in what]]).encode()).hexdigest()[:32] + ".json"
+    except (OSError, TypeError):
+        return make()
+    try:
+        kept = json.loads((folder / name).read_text())["numbers"]
+        os.utime(folder / name)
+        return kept
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    began = time.monotonic()
+    numbers = make()
+    if numbers is not None and time.monotonic() - began > 1:      # quick ones aren't worth a file
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            part = folder / f".{name}.{os.getpid()}"
+            part.write_text(json.dumps({"numbers": numbers}))
+            os.replace(part, folder / name)
+            for old in sorted(folder.glob("*.json"), key=lambda f: f.stat().st_mtime)[:-200]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return numbers
+
+
+def apple_decoder(vs):
+    """Apple's video decoder gives the same pictures. It wins for HEVC and 10-bit video of 1440p or more; for the
+    rest the processor is quicker."""
+    large = int(vs.get("width") or 0) * int(vs.get("height") or 0) >= 2560 * 1440
+    return ["-hwaccel", "videotoolbox"] if large and vs.get("codec_name") == "hevc" and sys.platform == "darwin" else []
+
+
 def odd_pixels(vs):
     """True when the pixels are clearly not square (1% or more)."""
     sar = frac((vs.get("sample_aspect_ratio") or "1:1").replace(":", "/"), "1")
@@ -507,10 +546,13 @@ def analyse_video(src, info, vs, window, args):
 
     # Interlacing
     mid = start + dur * 0.3
-    out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{mid:.3f}", "-i", src, "-t", f"{min(dur, 20):.3f}",
-                    "-map", video_map, "-vf", "idet", "-f", "null", "-"], "Checking for interlacing", capture=True)
-    tff, bff, prog = parse_idet(out + err)
     fo = (vs.get("field_order") or "").lower()
+    if int(vs.get("height") or 0) > 1152 and fo not in ("tt", "bb", "tb", "bt"):
+        tff = bff = prog = 0          # no interlaced format is that tall, and looking takes long
+    else:
+        out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{mid:.3f}", "-i", src, "-t", f"{min(dur, 20):.3f}",
+                        "-map", video_map, "-vf", "idet", "-f", "null", "-"], "Checking for interlacing", capture=True)
+        tff, bff, prog = parse_idet(out + err)
     combed = tff + bff
     dom, other = max(tff, bff), min(tff, bff)
     steady_parity = dom >= 3 * max(other, 1)      # real interlacing keeps one field order
@@ -533,11 +575,13 @@ def analyse_video(src, info, vs, window, args):
     avg = frac(vs.get("avg_frame_rate"), str(r))
     if avg <= 0:
         avg = r
-    out, err = run(["ffmpeg", "-hide_banner", "-nostats", *seek_to(start), "-i", src,
-                    "-t", f"{min(dur, 60):.3f}", "-map", video_map, "-vf", "vfrdet", "-f", "null", "-"],
-                   "Checking the frame rate", capture=True)
-    m = re.findall(r"VFR:([\d.]+)", out + err)
-    vfr_ratio = float(m[-1]) if m else 0.0
+    look = ["ffmpeg", "-hide_banner", "-nostats", *apple_decoder(vs), *seek_to(start), "-i", src,
+            "-t", f"{min(dur, 60):.3f}", "-map", video_map, "-vf", "vfrdet", "-f", "null", "-"]
+
+    def uneven():
+        m = re.findall(r"VFR:([\d.]+)", "".join(run(look, "Checking the frame rate", capture=True)))
+        return float(m[-1]) if m else 0.0
+    vfr_ratio = remembered(src, look, uneven)
     a["vfr"] = vfr_ratio > 0.05 or (r > 0 and abs(float(r) - float(avg)) / float(r) > 0.02)
     rate = r
     if a["vfr"]:
@@ -674,14 +718,15 @@ def analyse_video(src, info, vs, window, args):
     # Compression blocks
     a["block"] = 0.0
     if have_filter("blockdetect"):
-        out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{start + dur * 0.4:.3f}", "-i", src,
-                        "-t", f"{min(dur, 8):.3f}", "-map", video_map, "-vf",
-                        deint + (sar_fix + "crop={2}:{3}:{0}:{1},".format(*a["area"]) if a.get("area") else "")
-                        + "blockdetect=period_min=8:period_max=8", "-f", "null", "-"],
-                       "Checking for compression blocks", capture=True, check=False)
-        m = re.findall(r"block mean:\s*([\d.]+)", out + err)
-        if m:
-            a["block"] = float(m[-1])
+        look = ["ffmpeg", "-hide_banner", "-nostats", "-ss", f"{start + dur * 0.4:.3f}", "-i", src,
+                "-t", f"{min(dur, 8):.3f}", "-map", video_map, "-vf",
+                deint + (sar_fix + "crop={2}:{3}:{0}:{1},".format(*a["area"]) if a.get("area") else "")
+                + "blockdetect=period_min=8:period_max=8", "-f", "null", "-"]
+
+        def blocks():
+            m = re.findall(r"block mean:\s*([\d.]+)", "".join(run(look, "Checking for compression blocks", capture=True, check=False)))
+            return float(m[-1]) if m else None
+        a["block"] = remembered(src, look, blocks) or 0.0
     # Brightness on the same RGB picture the AI steps will see
     if rgbs:
         lum = np.stack(rgbs).astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32) / 255.0
@@ -1036,20 +1081,20 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
     crop = ["crop={2}:{3}:{0}:{1}".format(*a["area"])] if a.get("area") else []
     vf += [f"fps={fps:.4f}", *crop, f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area",
            "format=rgb24"]
-    cmd = ["ffmpeg", "-v", "error"] + whole["in"] + ["-i", str(src), "-map", f"0:{vs['index']}", "-vf", ",".join(vf),
-                                                     "-f", "rawvideo", "-"]
-    log("\n$ " + " ".join(cmd))
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    wts = np.array([0.2126, 0.7152, 0.0722], np.float32)
+    cmd = ["ffmpeg", "-v", "error"] + apple_decoder(vs) + whole["in"] + ["-i", str(src), "-map", f"0:{vs['index']}", "-vf", ",".join(vf),
+                                                                         "-f", "rawvideo", "-"]
     lvl = []
-    size = w * h * 3
-    while True:
-        buf = proc.stdout.read(size)
-        if len(buf) < size:
-            break
-        lum = np.frombuffer(buf, np.uint8).reshape(-1, 3).astype(np.float32) @ wts / 255.0
-        lvl.append(float(np.percentile(lum, 80)))
-    proc.wait()
+
+    def levels():
+        log("\n$ " + " ".join(cmd))
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        wts = np.array([0.2126, 0.7152, 0.0722], np.float32)
+        size = w * h * 3
+        while len(buf := proc.stdout.read(size)) == size:
+            lum = np.frombuffer(buf, np.uint8).reshape(-1, 3).astype(np.float32) @ wts / 255.0
+            lvl.append(float(np.percentile(lum, 80)))
+        return lvl if proc.wait() == 0 else None
+    lvl = remembered(src, cmd, levels) or lvl
     n = len(lvl)
     hold, short = int(round(fps * 1.5)), fps * 4.0
     if n < short * 2:
@@ -1822,7 +1867,67 @@ def chunk_list(n, fps, ratio, cuts, seconds, repeats=None):
     return chunks
 
 
-def extract(prep, start, count, fps, matrix, rng, outdir, deep=False):
+def picture_window(area, src, out, edge=16):
+    """The part of the frame worth the AI's time when the picture has black bars: (x, y, w, h) in the source and
+    the same in the result, or None. Even pixels on both sides, to within 0.16 of a pixel (854 made 1920 never
+    fits exactly), so nothing shifts; a little of the bars stays in, so the AI sees the edge it always saw."""
+    found = []
+    for lo, length, n, N in ((area[0], area[2], src[0], out[0]), (area[1], area[3], src[1], out[1])):
+        unit = Fraction(N, n)
+        fits = [v for v in (*range(0, n, 2), n) if v in (0, n) or abs(v * unit - 2 * round(v * unit / 2)) <= Fraction(16, 100)]
+        a = max(v for v in fits if v <= max(0, lo - edge))
+        b = min(v for v in fits if v >= min(n, lo + length + edge))
+        found.append((a, b - a, round(a * unit), round(b * unit) - round(a * unit)))
+    (x, w, X, W), (y, h, Y, H) = found
+    return None if w * h > 0.92 * src[0] * src[1] else [[x, y, w, h], [X, Y, W, H]]
+
+
+def bars_to_skip(plan, args):
+    """picture_window for this job, if there are bars and an AI step to spare them."""
+    area = plan["analysis"].get("area")
+    if not area or args.evidence or not (plan["ai_model"] or plan["faces"] or (plan.get("cleanup") or {}).get("strength")):
+        return None
+    return picture_window(area, plan["src_size"], plan["out_size"])
+
+
+def between_bars(plan, found):
+    """The plan for only the picture between the bars. They are put back when a part is saved."""
+    (W, H), (_, _, *inner), (X, Y, *placed) = plan["out_size"], *found
+    first, grain, rest = plan["post_filters"].partition(",noise=")      # film grain covers the bars as well
+    plan = {**plan, "src_size": inner, "out_size": placed, "post_filters": f"{first},pad={W}:{H}:{X}:{Y}:black{grain}{rest}"}
+    if plan.get("feed"):
+        import rebuild
+        plan["feed"] = list(rebuild.feed_size(*inner, *placed))
+    return plan
+
+
+def bars_are_black(prep, size, window, rng):
+    """Is everything outside the window flat black in every frame? Subtitles there, or one taller scene, say no."""
+    (x, y, w, h), (W, H) = window, size
+    strips = [s for s in ((W, y, 0, 0), (W, H - y - h, 0, y + h), (x, h, 0, y), (W - x - w, h, x + w, y)) if s[0] * s[1]]
+    low, high = (0, 6) if rng == "pc" else (12, 21)       # black, with the ripples compression leaves
+    # The brightest and darkest level of each strip, one line of text a frame
+    parts = [f"[s{i}]crop={a}:{b}:{c}:{d}:exact=1,signalstats,metadata=mode=print:file=-[o{i}]" for i, (a, b, c, d) in enumerate(strips)]
+    graph = f"[0:v]format=yuv420p,split={len(strips)}" + "".join(f"[s{i}]" for i in range(len(strips))) + ";" + ";".join(parts)
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-v", "error", "-i", str(prep), "-filter_complex", graph]
+    for i in range(len(strips)):
+        cmd += ["-map", f"[o{i}]", "-f", "null", "-"]
+    limits = {"YMIN": (low, 255), "YMAX": (0, high), "UMIN": (124, 255), "UMAX": (0, 132), "VMIN": (124, 255), "VMAX": (0, 132)}
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as p:
+        seen, good = 0, True
+        for line in p.stdout:
+            m = re.match(r"lavfi\.signalstats\.([YUV]M(?:IN|AX))=([\d.]+)", line)
+            if m:
+                a, b = limits[m[1]]
+                seen += 1
+                if not a <= float(m[2]) <= b:
+                    good = False
+                    p.kill()
+                    break
+    return good and p.returncode == 0 and seen > 0
+
+
+def extract(prep, start, count, fps, matrix, rng, outdir, deep=False, window=None):
     outdir.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y"]
     if start > 0:
@@ -1830,6 +1935,7 @@ def extract(prep, start, count, fps, matrix, rng, outdir, deep=False):
     # passthrough: after a seek ffmpeg would otherwise pad time 0 with an extra copy of the
     # first picture, so every part after the first started with a repeated frame
     cmd += ["-i", prep, "-frames:v", str(count), "-fps_mode", "passthrough", "-vf",
+            ("crop={2}:{3}:{0}:{1}:exact=1,".format(*window) if window else "") +
             f"scale=in_color_matrix={matrix}:in_range={rng}:flags=lanczos+accurate_rnd+full_chroma_int,format={'rgb48be' if deep else 'rgb24'}",
             "-compression_level", "1", "-start_number", "1", frame_path(outdir)]
     run(cmd, "Taking frames out of the video")
@@ -2995,6 +3101,9 @@ def faster_problem(plan, args, shared_worker, sizes=True, both=False, light=Fals
 
 def show_estimates(plan, window, base, out_fps, args, parent):
     duration = window["dur"]
+    full, found = plan, bars_to_skip(plan, args)
+    if found:
+        plan = between_bars(plan, found)
     seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
     if plan["ai_model"] == "relayvsr":
         args = argparse.Namespace(**{**vars(args), "faster": False})     # its own networks, Faster has nothing to change
@@ -3034,7 +3143,7 @@ def show_estimates(plan, window, base, out_fps, args, parent):
     q = Fraction(plan["ratio"]).denominator
     part = max(q, int(float(base) * args.chunk_seconds) // q * q)
     count = min(math.ceil(duration * float(base)), part + 1)
-    prep, frames, export = estimate_space(plan, duration, base, out_fps, count, args.evidence)
+    prep, frames, export = estimate_space(full, duration, base, out_fps, count, args.evidence)
     # During joining, the encoded parts coexist with the final file.
     peak = prep + export + max(frames, export)
     free = free_space(parent)
@@ -3742,6 +3851,17 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                bool(plan["ai_model"] or (plan.get("cleanup") or {}).get("strength")) and
                (free_space(out.parent) or 0) >= 2 * frames + export)
 
+    # Only the picture between black bars goes through the AI (1.17)
+    if "window" not in state:
+        found = None if state["done"] else bars_to_skip(plan, args)
+        state["window"] = found if found and bars_are_black(prep, plan["src_size"], found[0], a["range"]) else None
+        save_state()
+    whole = plan
+    if state["window"]:
+        plan = between_bars(plan, state["window"])
+        W, H = plan["out_size"]
+        say("      Black bars: only the picture between them ({}×{}) is worked on.".format(*plan["src_size"]))
+
     # 2. Per-chunk AI work
     say(f"\n  Step 2 of 4: processing {len(chunks)} part(s) of about {args.chunk_seconds} s each…")
     remaining = pending_frames(chunks, state["done"])
@@ -3863,7 +3983,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             # Face repair starts from the frames before AI clean-up, with the same brightness changes
             from_source = bool(plan["faces"] and state["face_source"] and plan["ai_model"]
                                and plan["ai_model"] not in VIDEO_MODELS and (plan.get("cleanup") or {}).get("strength"))
-            extract(frames_from, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in",
+            extract(frames_from, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in", window=state["window"] and state["window"][0],
                     deep=need_restore and (a.get("bits", 8) > 8 or frames_from != prep))   # only restore.py reads 16-bit frames
             cur = tmp / "in"
             # Frames the camera only repeated: left out of the AI work (they'd cost time and
@@ -3952,7 +4072,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 tk = time.monotonic()
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
-                           src_short=min(plan["src_size"]), worker=worker if len(chunks) > 1 else None,
+                           src_short=min(whole["src_size"]), worker=worker if len(chunks) > 1 else None,
                            anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", half=state["face_half"], neural=state["face_neural"], timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
@@ -4022,6 +4142,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             face_stats[k] += fs.get(k, 0)
     state["face_stats"] = face_stats if face_stats["frames"] else state.get("face_stats")
     save_state()
+
+    plan = whole
+    W, H = plan["out_size"]
 
     # 3. Sound
     source_unchanged(src, st)
