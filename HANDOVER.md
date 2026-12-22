@@ -280,3 +280,14 @@ Slow motion (`--slow 2|4`): the plan's `ratio` and `out_fps` carry it, `base_fps
 ProRes (`--prores`): 422 HQ in .mov, 4:2:2 10-bit. The parts are .mov as well.
 
 Tests: tests/matrix_units.py, tests/slow_motion.py, tests/prores.py, and new cases in tests/faster_mode.py, tests/quick_clean.py and tests/scene_changes.py.
+
+## 1.11.0 build 24, 22 December: both chips for 1080p and without noise removal
+
+With Faster on an M5 or later, the Neural Engine now also upscales video up to 1920x1088 made 2x (24 GB of memory or more) and video without noise removal. State key `both_chips`; a job begun earlier keeps its way.
+- Whole exports of a 2-second 1080p clip made 4K: 104 → 72 s with noise removal, 82 → 57 s without. A 4-second 720p clip without noise removal: 63 → 46 s. Against 1.10.0 at least 47.7 dB in every frame.
+- Without noise removal the graphics chip upscales every fourth frame itself (`SHARE` in faster.py). With it, at 2x, every share tried was slower: the chips compete for memory and power. Measure shares over 25 frames or more, leaving out the first ones: short runs count the wait for the last frames too heavily.
+- The first use of a new size takes about 5 seconds.
+- Above 720p only Faster uses the shared worker with both networks. If it fails, the worker is closed first and the standard way runs as before.
+- The report no longer mentions the Neural Engine if it failed on the first part.
+
+Tests: tests/faster_mode.py.

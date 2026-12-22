@@ -31,9 +31,10 @@ SIZES = TOOLS / "faster" / "sizes"      # variants made on this Mac
 KEEP_SIZES = 6                          # about 33 MB each; the least recently used go first
 SHAPE = (1, 64, 360, 640)
 # With matrix units (M5 or later) the graphics chip upscales as quickly as the Neural Engine, so it takes some
-# frames itself, always the same ones. Measured per frame: 640x360 made 4x 0.49 -> 0.38 s with a quarter (3/8:
-# 0.43 s). At 1280x720 made 2x cleaning keeps it busy, and every share tried was slower or no quicker.
-SHARE = {2: 0, 4: 1 / 4}
+# frames itself, always the same ones. Measured per frame in the middle of a part, on one chip and with a quarter:
+# without noise removal 0.53 -> 0.35 s (1280x720 made 2x), 1.21 -> 0.82 (1920x1080 2x), 0.50 -> 0.33 (640x360 4x).
+# With noise removal 640x360 made 4x gains as well. At 2x cleaning keeps the graphics chip busy: every share was slower.
+SHARE = {(2, True): 0, (4, True): 1 / 4, (2, False): 1 / 4, (4, False): 1 / 4}      # (scale, with noise removal)
 AHEAD = 3               # frames that may wait for the Neural Engine then
 REPLY_SECONDS = 300     # the first prediction also prepares the model, longer for a new size
 DIGESTS = {
@@ -177,9 +178,23 @@ def prepare(plan):
     return path, (1, 64, h, w)
 
 
-def unsuitable(plan, args, shared_worker, digest, sizes=True):
+def memory():
+    try:
+        return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) / 1024**3
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def large(plan):
+    """Above 1280x720, up to 1920x1088 made 2x: both networks together need up to 12 GB."""
+    w, h = plan["src_size"]
+    return 1280 * 720 < w * h <= 1920 * 1088 and MODELS.get(plan.get("ai_model")) == 2
+
+
+def unsuitable(plan, args, shared_worker, digest, sizes=True, both=False):
     """Why this job has to use the standard path, or None if Faster can do it.
-    sizes=False: a job begun before other sizes and the 4x upscaler were added keeps the old rule."""
+    sizes=False: a job begun before other sizes and the 4x upscaler were added keeps the old rule.
+    both: with matrix units, also 1080p and video without noise removal (1.11)."""
     if sys.platform != "darwin" or platform.machine() != "arm64":
         return "it needs a Mac with Apple silicon"
     if not sizes and (tuple(plan["src_size"]) != (1280, 720) or tuple(plan["out_size"]) != (1920, 1080)):
@@ -187,11 +202,12 @@ def unsuitable(plan, args, shared_worker, digest, sizes=True):
     found = layout(plan)
     if MODELS.get(plan.get("ai_model")) is None or args.ai_mix != 1 or args.ai_free:
         return "it needs the standard upscaling settings"
-    if found is None or found[2] * found[3] > 720 * 576 or min(found[2:]) < 128:
+    wide = both and large(plan) and memory() >= 24
+    if found is None or found[2] * found[3] > 720 * 576 and not wide or min(found[2:]) < 128:
         return "this video size isn't supported"
     if plan["analysis"].get("bits", 8) > 8:
         return "it only does 8-bit video"
-    if not (plan.get("cleanup") or {}).get("strength"):
+    if not both and not (plan.get("cleanup") or {}).get("strength"):
         return "it needs noise removal on"
     if not shared_worker:
         return "this Mac needs more memory for it"

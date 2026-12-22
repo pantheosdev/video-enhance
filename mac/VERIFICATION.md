@@ -323,3 +323,7 @@ Faster's tip names in-between frames. Tips, settings, queue and recovery checks 
 ## 1.10.0 build 23, 22 December
 
 New: Speed in the main window and ProRes in Advanced. Tips, settings, queue and recovery checks pass. The before/after view was checked on exports at half and quarter speed: both sides show the same moment, still and playing.
+
+## 1.11.0 build 24, 22 December
+
+The app itself is unchanged apart from its version. Tips, settings, queue and recovery checks pass.

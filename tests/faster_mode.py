@@ -77,6 +77,21 @@ class Suitable(unittest.TestCase):
         self.assertIsNotNone(faster.unsuitable(small, ARGS, True, good, sizes=False))
         self.assertIsNone(faster.unsuitable(job(), ARGS, True, good, sizes=False))
 
+    def test_both_chips(self):
+        # 1080p and video without noise removal, on a Mac with matrix units
+        hd = job(src_size=[1920, 1080], out_size=[3840, 2160])
+        for gb, fits in ((24, True), (16, False), (0, False)):
+            with mock.patch.object(faster, "memory", lambda: gb):
+                self.assertEqual(faster.unsuitable(hd, ARGS, True, good, both=True) is None, fits, gb)
+                for plain in (job(cleanup={"strength": 0}), job(cleanup=None)):
+                    self.assertIsNone(faster.unsuitable(plain, ARGS, True, good, both=True))
+        with mock.patch.object(faster, "memory", lambda: 64):
+            for change in (dict(src_size=[2560, 1440]), dict(src_size=[3840, 2160]),
+                           dict(src_size=[1920, 1080], ai_model="realesrgan-x4plus", ai_scale=4)):
+                self.assertIn("size", faster.unsuitable(job(**change), ARGS, True, good, both=True))
+            self.assertIn("8-bit", faster.unsuitable(job(analysis={"bits": 10}), ARGS, True, good, both=True))
+        self.assertEqual(set(faster.SHARE), {(scale, clean) for scale in (2, 4) for clean in (True, False)})
+
     def test_damaged_or_missing_files(self):
         self.assertIn("damaged", faster.unsuitable(job(), ARGS, True, lambda p: "wrong"))
         x4 = job(src_size=[640, 360], ai_model="realesrgan-x4plus", ai_scale=4)
@@ -347,6 +362,38 @@ class SmallVideo(unittest.TestCase):
         code, text = self.run_engine(self.root / "b.mp4", "--faster")
         self.assertEqual(code, 0, text[-3000:])
         self.assertNotIn("Neural Engine", (self.root / "b.summary.txt").read_text())
+
+    @unittest.skipUnless(enhance.matrix_units(), "needs an M5 or later")
+    def test_without_noise_removal(self):
+        def off(name, *extra, **stop):
+            code, text = self.run_engine(self.root / name, "--cleanup", "off", *extra, **stop)
+            self.assertEqual(code, 130 if stop else 0, text[-3000:])
+            return text if stop else (self.root / name).with_suffix(".summary.txt").read_text()
+        off("standard.mp4")
+        self.assertIn("with the Neural Engine", off("whole.mp4", "--faster"))
+        psnr = subprocess.run(["ffmpeg", "-i", str(self.root / "whole.mp4"), "-i", str(self.root / "standard.mp4"),
+                               "-lavfi", "psnr", "-f", "null", "-"], capture_output=True, text=True).stderr
+        self.assertGreater(float(psnr.split("average:")[1].split()[0]), 40)
+        off("c.mp4", "--faster", stop_after="part 3/4")
+        off("c.mp4", "--faster")
+        self.assertEqual((self.root / "c.mp4").read_bytes(), (self.root / "whole.mp4").read_bytes())
+        # Begun before this version: carries on with the graphics chip alone
+        off("b.mp4", "--faster", stop_after="part 2/4")
+        work, = self.root.glob(".enhance-*.work")
+        state = json.loads((work / "state.json").read_text())
+        self.assertTrue(state["done"] and state["both_chips"])
+        del state["both_chips"]
+        (work / "state.json").write_text(json.dumps(state))
+        self.assertNotIn("Neural Engine", off("b.mp4", "--faster"))
+        # The Neural Engine fails: the graphics chip does the rest
+        helper = self.root / "tools/faster/neural"
+        helper.unlink()
+        helper.write_text("#!/bin/sh\nexit 1\n")
+        helper.chmod(0o755)
+        digests = {k: v for k, v in faster.DIGESTS.items() if k != faster.HELPER}
+        self.assertEqual(digests, faster.DIGESTS)       # the helper itself isn't checked, so this gets as far as running it
+        self.assertNotIn("Neural Engine", off("d.mp4", "--faster"))
+        self.assertIn("Done:", (self.root / "d.summary.txt").read_text())
 
 
 if __name__ == "__main__":

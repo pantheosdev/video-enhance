@@ -118,10 +118,17 @@ class Export(unittest.TestCase):
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24:d=0.5", "-pix_fmt",
                             "yuv420p", src], check=True)
 
+            # Without the Neural Engine's files the graphics chip upscales alone
+            tools = root / "tools"
+            tools.mkdir()
+            for item in enhance.TOOLS.iterdir():
+                if item.name != "faster":
+                    (tools / item.name).symlink_to(item)
+
             def go(*extra):
                 r = subprocess.run([sys.executable, ENGINE / "enhance.py", "--cleanup", "off", "--scale", "2", "--overwrite",
                                     "--no-color", *extra, "--out", root / "out.mp4", src], capture_output=True, text=True,
-                                   stdin=subprocess.DEVNULL, env=dict(os.environ))
+                                   stdin=subprocess.DEVNULL, env=dict(os.environ, ENHANCE_TOOLS=str(tools)))
                 self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-1000:])
                 return r.stdout
             self.assertNotIn("no effect", go("--dry-run", "--faster"))

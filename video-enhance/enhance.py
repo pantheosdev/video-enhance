@@ -1915,7 +1915,7 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             return False
         job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
         if FALLBACK.get("units"):
-            job["units"], job["share"] = True, faster.SHARE[plan["ai_scale"]]
+            job["units"], job["share"] = True, faster.SHARE[plan["ai_scale"], bool(c.get("strength"))]
         cmd = [str(c) for c in args[1:]] + ["--device", "mps", "--faster-job", json.dumps(job)]
         log("\nfaster " + " ".join(cmd))
         with open(LOG, "a") as lf:
@@ -2693,13 +2693,13 @@ def combine_problem(plan):
     return None
 
 
-def faster_problem(plan, args, shared_worker, sizes=True):
+def faster_problem(plan, args, shared_worker, sizes=True, both=False):
     """Why Faster mode can't be used for this job, or None if it can."""
     try:
         import faster
     except ImportError:
         return "its files are missing or damaged"
-    return faster.unsuitable(plan, args, shared_worker, digest, sizes)
+    return faster.unsuitable(plan, args, shared_worker, digest, sizes, both)
 
 
 def show_estimates(plan, window, base, out_fps, args, parent):
@@ -2713,8 +2713,9 @@ def show_estimates(plan, window, base, out_fps, args, parent):
         # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p, then 30%
         # less in one pass and 24% less by windows
         seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
-    if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True) is None:
-        # The Neural Engine. Measured: about 60% of the upscaling time is hidden behind the clean-up
+    if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True, both=quick_upscale(plan, args)) is None:
+        # The Neural Engine. Measured: about 60% of the upscaling time is hidden behind the clean-up, or saved
+        # by sharing the frames when there is none
         rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
         seconds -= 0.6 * rate * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     elif quick_upscale(plan, args):
@@ -3442,6 +3443,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 limit = 1280 * 720
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
+    both_networks = images      # Faster checks the memory for larger video itself
     if pixels > limit or plan["ai_model"] == "realbasicvsr":
         images = None
     # Keep one clean-up look across a resumed job, also one started before 4K was supported
@@ -3470,6 +3472,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "units" not in state:
         state["units"] = quick_upscale(plan, args) and not state["done"]
     FALLBACK["units"] = state["units"]
+    # Both chips together for 1080p and without noise removal (1.11)
+    if "both_chips" not in state:
+        state["both_chips"] = state["units"] and not state["done"]
     # Apple's in-between frames. Saved once too: RIFE's look a little different.
     if "apple_motion" not in state:
         state["apple_motion"] = bool(getattr(args, "faster", False) and not state["done"] and MOTION_BIN.exists())
@@ -3486,7 +3491,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Faster mode: quicker upscaling.")
     quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
     if quick:
-        reason = faster_problem(plan, args, images is not None, state["faster_sizes"])
+        shared = both_networks if state["both_chips"] else images
+        reason = faster_problem(plan, args, shared is not None, state["faster_sizes"], state["both_chips"])
         state["faster_used"] = quick = reason is None
         if reason:
             log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
@@ -3542,7 +3548,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 else:
                     compact_frames(cur, pos)
             real_n = n if pos is None else sum(1 for q in pos if q < n)
-            if need_restore:
+            if need_restore or quick:
                 tones = None
                 if plan.get("tone_phases"):
                     slots = ([ch["start"] + q for q in pos] if pos is not None
@@ -3550,20 +3556,24 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     tones = phase_tones(plan, slots, base, window["start"])
                 tk = time.monotonic()
                 plain = tmp / "plain" if from_source else None
-                if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk,
+                if quick and not restore(cur, tmp / "clean", plan, tones, shared, up=tmp / "up", quick=brisk,
                                          one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"],
                                          plain=plain):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")
                     quick = False
                     state["faster_failed"] = True
+                    state["faster_used"] = ci > 0       # parts before this one
                     save_state()
-                if not quick:
+                    if shared is not images:
+                        shared.close()      # its networks take memory the standard way needs
+                if not quick and need_restore:
                     restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk,
                             one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"], plain=plain)
-                timer.add("clean", tk)
+                timer.add("upscale" if quick and not plan["cleanup"]["strength"] else "clean", tk)
                 encoder.collect(wait=False)
-                shutil.rmtree(cur, ignore_errors=True)
-                cur = tmp / "clean"
+                if need_restore or quick:
+                    shutil.rmtree(cur, ignore_errors=True)
+                    cur = tmp / "clean"
             tk = time.monotonic()
             fitted = False
             if plan["ai_model"] == "realbasicvsr":
