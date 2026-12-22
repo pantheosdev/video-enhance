@@ -244,6 +244,16 @@ def np_mod():
         raise Stop("Python package numpy is missing. Run install.sh again.")
 
 
+def side_by_side():
+    """The largest frame, in pixels, that a few FFmpegs may decode at the same time. 4K on Macs with 16 GB
+    or more: about 0.5 GB each. One at a time, sample frames took 18 s of every 4K export."""
+    try:
+        memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        memory = 0
+    return 4096 * 2304 if memory >= 16 * 1024**3 else 1920 * 1080
+
+
 def grab_frames(src, times, vf, pix, w, h, window, stream="v:0"):
     """Grab single frames at the given times as numpy arrays."""
     np = np_mod()
@@ -267,7 +277,7 @@ def grab_frames(src, times, vf, pix, w, h, window, stream="v:0"):
     # samples. Cap concurrent decoders and avoid extra large raw frames.
     times = list(times)
     workers = min(3, os.cpu_count() or 1, len(times))
-    if workers < 2 or w * h * chans > 3 * 1920 * 1080 or window.get("serial_samples"):
+    if workers < 2 or w * h * chans > 3 * side_by_side() or window.get("serial_samples"):
         return [a for a in map(sample, times) if a is not None]
     with ThreadPoolExecutor(max_workers=workers) as pool:
         frames = list(pool.map(sample, times))
@@ -293,7 +303,7 @@ def analysis_frames(src, times, window, stream, views):
     # Avoid additional decoder buffers for large sources, non-POSIX systems
     # and extreme aspect ratios. Retain the original three-pass fallback.
     if (os.name != "posix" or window.get("serial_samples") or not times
-            or any(w * h > 1920 * 1080 for _, _, w, h in views)):
+            or any(w * h > side_by_side() for _, _, w, h in views)):
         return separate()
     np = np_mod()
     (_, _, fw, fh), (_, _, w, h), _ = views
@@ -999,7 +1009,7 @@ def build_plan(src, info, args, window):
     say("Measuring the video…")
     # Measure the whole video even for a preview, so the preview looks like the full run will
     whole = {"start": 0.0, "dur": float(window.get("full_dur") or window["dur"]), "limited": False,
-             "in": window["in"], "serial_samples": int(vs["width"]) * int(vs["height"]) > 1920 * 1080}
+             "in": window["in"], "serial_samples": int(vs["width"]) * int(vs["height"]) > side_by_side()}
     a = analyse_video(src, info, vs, whole, args)
     plan = {"analysis": a, "notes": []}
     notes = plan["notes"]
@@ -1767,13 +1777,14 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=No
     return None
 
 
-def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, one_pass=False, plain=None):
+def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, one_pass=False, windows=False, plain=None):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
     up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
     half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back.
     quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames).
     one_pass: with quick, most of the network's work in one pass through memory (1.8.4).
+    windows: with one_pass, on the matrix units of an M5 or later (1.8.5).
     plain: also write the frames here with the brightness changes but no AI clean-up, for face repair."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
@@ -1787,6 +1798,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             args.append("--quick")
             if one_pass:
                 args.append("--one-pass")
+                if windows:
+                    args.append("--windows")
         if plain is not None:
             args += ["--plain", plain]
     if tones is not None and len({json.dumps(t) for t in tones}) > 1:
@@ -2435,7 +2448,7 @@ def time_breakdown(times, total):
 # more padding and setup work. Keep the older allowance for other models.
 EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 EST_COMBINE = 0.2
-FASTER_HALF, FASTER_CLEAN = 0.85, 0.5   # share of the clean-up time Faster saves
+FASTER_HALF, FASTER_CLEAN = 0.88, 0.6   # share of the clean-up time Faster saves
 
 
 def estimate_seconds(plan, window, W, H, base, out_fps):
@@ -2557,10 +2570,12 @@ def show_estimates(plan, window, base, out_fps, args, parent):
     duration = window["dur"]
     seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
     if half_clean(plan, args):
-        # Measured with whole half-size frames: 33 s against 180 s of clean-up, then 30% less in one pass
+        # Measured with whole half-size frames: 33 s against 180 s of clean-up, then 30% less in one
+        # pass and 24% less by windows
         seconds -= FASTER_HALF * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     elif quick_clean(plan, args):
-        # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p, then 30% less in one pass
+        # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p, then 30%
+        # less in one pass and 24% less by windows
         seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True) is None:
         # Measured: about 60% of the upscaling time is hidden behind the clean-up
@@ -3286,6 +3301,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     brisk = state["quick_clean"]
     if "one_pass" not in state:
         state["one_pass"] = brisk and not state["done"]
+    if "windows" not in state:
+        state["windows"] = state["one_pass"] and not state["done"]
     if half:
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
@@ -3357,13 +3374,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 tk = time.monotonic()
                 plain = tmp / "plain" if from_source else None
                 if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk,
-                                         one_pass=state["one_pass"], plain=plain):
+                                         one_pass=state["one_pass"], windows=state["windows"], plain=plain):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")
                     quick = False
                     state["faster_failed"] = True
                     save_state()
                 if not quick:
-                    restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk, one_pass=state["one_pass"], plain=plain)
+                    restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk,
+                            one_pass=state["one_pass"], windows=state["windows"], plain=plain)
                 timer.add("clean", tk)
                 encoder.collect(wait=False)
                 shutil.rmtree(cur, ignore_errors=True)
@@ -3663,7 +3681,7 @@ def verify_export(path, prep, plan, count):
         vf = f"scale=160:90:flags=area:in_color_matrix={matrix},format=rgb24"
         return grab_frames(file, times, vf, "rgb24", 160, 90,
                            {"in": [], "serial_samples": max(math.prod(plan["out_size"]),
-                                                             math.prod(plan.get("src_size", plan["out_size"]))) > 1920 * 1080})
+                                                             math.prod(plan.get("src_size", plan["out_size"]))) > side_by_side()})
     before = samples(prep, plan["analysis"]["matrix"])
     after = samples(path, "bt709" if video.get("color_space") == "bt709" else "bt601")
     if len(before) == len(after) == len(times):

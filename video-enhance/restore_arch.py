@@ -6,6 +6,8 @@ Changes: removed training-only imports (thop, timm, basicsr registry); DropPath 
 """
 # -*- coding: utf-8 -*-
 
+import re
+import subprocess
 from functools import lru_cache
 
 import torch
@@ -103,9 +105,14 @@ def _fast_attention(module, q, k, v, bias, h_windows, w_windows, shift):
     heads, b, windows = q.shape[:3]
     output = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias.expand(heads, b, windows, 64, 64))
     if shift:
-        edge = [*range((h_windows - 1) * w_windows, windows), *range(w_windows - 1, (h_windows - 1) * w_windows, w_windows)]
-        edge = torch.tensor(edge, device=q.device)
-        mask = module.generate_mask(h_windows, w_windows, module.window_size, shift)[:, :, edge]
+        # Kept between frames: copying the list over makes the chip finish everything else first
+        key = h_windows, w_windows, shift, q.device
+        if module.__dict__.get("_edge", (None,))[0] != key:
+            edge = [*range((h_windows - 1) * w_windows, windows),
+                    *range(w_windows - 1, (h_windows - 1) * w_windows, w_windows)]
+            edge = torch.tensor(edge, device=q.device)
+            module.__dict__["_edge"] = key, edge, module.generate_mask(h_windows, w_windows, module.window_size, shift)[:, :, edge]
+        edge, mask = module.__dict__["_edge"][1:]
         mask = bias.expand(heads, b, len(edge), 64, 64).masked_fill(mask, float("-inf"))
         output[:, :, edge] = nn.functional.scaled_dot_product_attention(q[:, :, edge], k[:, :, edge], v[:, :, edge],
                                                                         attn_mask=mask)
@@ -301,6 +308,9 @@ class ConvTransBlock(nn.Module):
         if (ONE_PASS and self.conv_dim == self.trans_dim and self.trans_dim in ONE_PASS_SIZES and _reuse_temporaries(self, x)
                 and x.is_contiguous(memory_format=torch.channels_last) and x.storage_offset() % 4 == 0
                 and x.shape[2] % 8 == x.shape[3] % 8 == 0):
+            library = _window_kernels() if WINDOWS else None
+            if library is not None:
+                return _by_window(library, self, x)
             library = _block_kernels()
             if library is not None:
                 return _one_pass(library, self, x)
@@ -438,13 +448,12 @@ def _one_pass(library, block, x):
     return out
 
 
-@lru_cache(maxsize=1)
-def _block_kernels():
-    """The two kernels, or None if this Mac or PyTorch gives other results than the usual way."""
+def _checked_kernels(source, run):
+    """The kernels, or None if this Mac or PyTorch can't build them or gives other results than the usual way."""
     if not hasattr(torch.mps, "compile_shader") or _score_kernel() is None:
         return None
     try:
-        library = torch.mps.compile_shader(_BLOCK_SOURCE)
+        library = torch.mps.compile_shader(source)
         with torch.random.fork_rng(devices=[]), torch.no_grad():
             torch.manual_seed(1)
             for size in ONE_PASS_SIZES:
@@ -452,13 +461,228 @@ def _block_kernels():
                     block = ConvTransBlock(size, size, 32, 8, 0.0, kind, 256).eval()
                     x = torch.randn(1, 2 * size, 24, 40)
                     usual = block(x)
-                    ours = _one_pass(library, block.half().to("mps", memory_format=torch.channels_last),
-                                     x.half().to("mps").contiguous(memory_format=torch.channels_last)).float().cpu()
+                    ours = run(library, block.half().to("mps", memory_format=torch.channels_last),
+                               x.half().to("mps").contiguous(memory_format=torch.channels_last)).float().cpu()
                     if not float((ours - usual).abs().max()) < 0.02:
                         return None
         return library
     except (RuntimeError, TypeError, AttributeError, ValueError, SyntaxError):
         return None
+
+
+@lru_cache(maxsize=1)
+def _block_kernels():
+    return _checked_kernels(_BLOCK_SOURCE, _one_pass)
+
+
+# Faster mode, by windows: chips from the M5 on have matrix units inside the graphics cores. One
+# kernel takes an 8x8 window through the first convolution and the whole attention in the chip's
+# local memory, a second one does everything after the 3x3 convolutions. Tiles of 16 pixels were
+# fastest. At 128 channels and more the framework already uses these units and was quicker.
+WINDOWS = False
+
+_WINDOW_SOURCE = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+// As above: a broken frame has to stay visible.
+#pragma METAL fp math_mode(relaxed)
+#define LOCAL_BARRIER simdgroup_barrier(mem_flags::mem_threadgroup)
+constant int N = 16;                                    // pixels per tile, one SIMD group
+
+// left (N rows of I) times right, on the matrix units. f(row, column, value) gets every result.
+template<int I, int O, bool Turned, typename L, typename R, typename F>
+inline void multiply(L left, R right, F f) {
+    constexpr auto d = matmul2d_descriptor(N, O, I, false, Turned, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d, execution_simdgroup> op;
+    typedef extents<int, Turned ? I : O, Turned ? O : I> Shape;
+    tensor<remove_pointer_t<L>, extents<int, I, N>, tensor_inline> a(left, extents<int, I, N>());
+    tensor<remove_pointer_t<R>, Shape, tensor_inline> b(right, Shape());
+    auto c = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), half>();
+    op.run(a, b, c);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < c.get_capacity(); i++)
+        if (c.is_valid_element(i)) {
+            auto at = c.get_multidimensional_index(i);
+            f(at[1], at[0], c[i]);
+        }
+}
+// A layer of the network: weights as the framework stores them.
+template<int I, int O, typename L, typename F> inline void layer(L left, device half *weight, F f) {
+    multiply<I, O, true>(left, weight, f);
+}
+inline half gelu(half v) {
+    float x = v, z = abs(x) * 0.70710678f, t = 1.0f / (1.0f + 0.3275911f * z);
+    float e = 1.0f - t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f
+              + t * 1.061405429f)))) * exp(-z * z);
+    return half(0.5f * x * (1.0f + copysign(e, x)));
+}
+inline void layernorm(threadgroup half4 *r, threadgroup half4 *v, device half4 *ln, int groups) {
+    float mean = 0, var = 0;
+    for (int k = 0; k < groups; k++) mean += dot(float4(r[k]), float4(1));
+    mean /= 4 * groups;
+    for (int k = 0; k < groups; k++) { float4 d = float4(r[k]) - mean; var += dot(d, d); }
+    float q = rsqrt(var / (4 * groups) + 1e-5f);
+    for (int k = 0; k < groups; k++) v[k] = half4((float4(r[k]) - mean) * q * float4(ln[k]) + float4(ln[groups + k]));
+}
+template<int C> kernel void window(device half *x, device half *a, device half *out,
+        device half *conv, device half *convBias, device half *ln, device half *qkv, device half *qkvBias,
+        device half *position, device half *last, device half *lastBias,
+        constant uint& h, constant uint& w, constant uint& shift,
+        uint g [[threadgroup_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {
+    threadgroup half t[64 * C], n[64 * C], q[64 * 32], k[64 * 32], v[64 * 32], m[N * (2 * C > 64 ? 2 * C : 64)];
+    const uint wy = g / (w / 8), wx = g % (w / 8);
+    const bool lastRow = shift && wy == h / 8 - 1, lastColumn = shift && wx == w / 8 - 1;
+    auto pixel = [&](uint p) { return ((wy * 8 + p / 8 + shift) % h) * w + (wx * 8 + p % 8 + shift) % w; };
+
+    for (int s = 0; s < 64; s += N) {                   // 1x1 convolution, split in two
+        const uint p = l / 2, part = (l & 1) * (C / 4);
+        device half4 *from = (device half4 *)(x + pixel(s + p) * 2 * C) + part;
+        threadgroup half4 *to = (threadgroup half4 *)(m + p * 2 * C) + part;
+        for (int z = 0; z < C / 4; z++) to[z] = from[z];
+        LOCAL_BARRIER;
+        layer<2 * C, 2 * C>(&m[0], conv, [&](int p, int c, half z) {
+            z += convBias[c];
+            if (c < C) a[pixel(s + p) * C + c] = z; else t[(s + p) * C + c - C] = z;
+        });
+        LOCAL_BARRIER;
+    }
+    for (uint p = l; p < 64; p += 32)
+        layernorm((threadgroup half4 *)(t + p * C), (threadgroup half4 *)(n + p * C), (device half4 *)ln, C / 4);
+    LOCAL_BARRIER;
+    for (int e = 0; e < C / 32; e++) {                  // attention, one head at a time
+        for (int s = 0; s < 64; s += N)
+            layer<C, 96>(&n[s * C], qkv + e * 96 * C, [&](int p, int c, half z) {
+                z += qkvBias[e * 96 + c];
+                if (c < 32) q[(s + p) * 32 + c] = z;
+                else if (c < 64) k[(s + p) * 32 + c - 32] = z;
+                else v[(s + p) * 32 + c - 64] = z;
+            });
+        LOCAL_BARRIER;
+        device half4 *bias = (device half4 *)(position + e * 4096);
+        for (int s = 0; s < 64; s += N) {
+            multiply<32, 64, true>(&q[s * 32], &k[0], [&](int p, int c, half z) { m[p * 64 + c] = z; });
+            LOCAL_BARRIER;
+            // Softmax. Two threads share a row. In a shifted window on the edge, pixels from the far side don't count.
+            const uint row = l / 2, part = (l & 1) * 8, i = s + row;
+            threadgroup half4 *score = (threadgroup half4 *)(m + row * 64) + part;
+            float4 z[8];
+            float top = -INFINITY, sum = 0;
+            for (uint j = 0; j < 8; j++) {
+                z[j] = float4(score[j]) * 0.1767766952966369f + float4(bias[i * 16 + part + j]);
+                uint4 different = (i ^ ((part + j) * 4)) ^ uint4(0, 1, 2, 3);
+                bool4 far = (lastRow & bool4(different & 32)) | (lastColumn & bool4(different & 4));
+                z[j] = select(z[j], float4(-INFINITY), far);
+                top = max(top, max(max(z[j].x, z[j].y), max(z[j].z, z[j].w)));
+            }
+            top = max(top, simd_shuffle_xor(top, 1));
+            for (uint j = 0; j < 8; j++) { z[j] = exp(z[j] - top); sum += dot(z[j], float4(1)); }
+            sum = 1 / (sum + simd_shuffle_xor(sum, 1));
+            for (uint j = 0; j < 8; j++) score[j] = half4(z[j] * sum);
+            LOCAL_BARRIER;
+            threadgroup half *mixed = q + s * 32;       // these rows of q have been used
+            multiply<64, 32, false>(&m[0], &v[0], [&](int p, int c, half z) { mixed[p * 32 + c] = z; });
+            LOCAL_BARRIER;
+            layer<32, C>(mixed, last + e * 32 * C, [&](int p, int c, half z) {
+                t[(s + p) * C + c] += z + (e ? half(0) : lastBias[c]);
+            });
+            LOCAL_BARRIER;
+        }
+    }
+    for (uint p = l; p < 64; p += 32) {
+        device half4 *to = (device half4 *)(out + pixel(p) * C);
+        threadgroup half4 *from = (threadgroup half4 *)(t + p * C);
+        for (int z = 0; z < C / 4; z++) to[z] = from[z];
+    }
+}
+// Layernorm, the two-layer network, joining both halves, 1x1 convolution.
+template<int C> kernel void join(device half *a, device half *y, device half *r, device half *x, device half *out,
+        device half *ln, device half *up, device half *upBias, device half *down, device half *downBias,
+        device half *conv, device half *convBias,
+        uint g [[threadgroup_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {
+    threadgroup half m[N * 4 * C], t[N * C], n[N * C];
+    const uint first = g * N, i = first + l;
+    threadgroup half4 *own = (threadgroup half4 *)(t + l * C);
+    if (l < N) {
+        device half4 *from = (device half4 *)(r + i * C);
+        for (int k = 0; k < C / 4; k++) own[k] = from[k];
+        layernorm(own, (threadgroup half4 *)(n + l * C), (device half4 *)ln, C / 4);
+    }
+    LOCAL_BARRIER;
+    layer<C, 4 * C>(&n[0], up, [&](int p, int c, half z) { m[p * 4 * C + c] = gelu(z + upBias[c]); });
+    LOCAL_BARRIER;
+    layer<4 * C, C>(&m[0], down, [&](int p, int c, half z) { t[p * C + c] += z + downBias[c]; });
+    LOCAL_BARRIER;
+    if (l < N) {
+        threadgroup half4 *to = (threadgroup half4 *)(m + l * 2 * C);
+        device half4 *one = (device half4 *)(a + i * C), *two = (device half4 *)(y + i * C);
+        for (int k = 0; k < C / 4; k++) { to[k] = one[k] + two[k]; to[C / 4 + k] = own[k]; }
+    }
+    LOCAL_BARRIER;
+    layer<2 * C, 2 * C>(&m[0], conv, [&](int p, int c, half z) {
+        const uint o = (first + p) * 2 * C + c;
+        out[o] = z + convBias[c] + x[o];
+    });
+}
+typedef device half *D;
+#define SIZE(C) \\
+template [[host_name("window" #C)]] kernel void window<C>(D, D, D, D, D, D, D, D, D, D, D, \\
+    constant uint&, constant uint&, constant uint&, uint, uint); \\
+template [[host_name("join" #C)]] kernel void join<C>(D, D, D, D, D, D, D, D, D, D, D, D, uint, uint);
+SIZE(32) SIZE(64)
+"""
+
+
+def _by_window(library, block, x):
+    channels = block.trans_dim
+    h, w = x.shape[2:]
+    body, attention = block.trans_block, block.trans_block.msa
+    ready = block.__dict__.get("_window_weights")
+    if ready is None:
+        heads = channels // 32
+
+        def weight(layer):
+            return layer.weight.detach().flatten(1).contiguous()
+
+        def norm(layer):
+            return torch.cat((layer.weight.detach(), layer.bias.detach()))
+
+        def by_head(v):         # query, key and value of a head together
+            return v.detach().reshape(3, heads, 32, *v.shape[1:]).transpose(0, 1).contiguous()
+        qkv, last = attention.embedding_layer, attention.linear
+        ready = block.__dict__["_window_weights"] = (
+            (weight(block.conv1_1), block.conv1_1.bias.detach(), norm(body.ln1), by_head(qkv.weight), by_head(qkv.bias),
+             attention.relative_embedding().contiguous(),
+             last.weight.detach().reshape(channels, heads, 32).transpose(0, 1).contiguous(), last.bias.detach()),
+            (norm(body.ln2), weight(body.mlp[0]), body.mlp[0].bias.detach(), weight(body.mlp[2]), body.mlp[2].bias.detach(),
+             weight(block.conv1_2), block.conv1_2.bias.detach()))
+
+    def picture(c):
+        return torch.empty((1, c, h, w), device=x.device, dtype=x.dtype, memory_format=torch.channels_last)
+    a, r, out = picture(channels), picture(channels), picture(2 * channels)
+    # 32 threads take a window of 64 pixels, or a tile of 16
+    getattr(library, f"window{channels}")(x, a, r, *ready[0], h, w, 0 if attention.type == "W" else 4,
+                                          threads=h * w // 2, group_size=32)
+    y = block.conv_block(a).contiguous(memory_format=torch.channels_last)
+    getattr(library, f"join{channels}")(a, y, r, x, out, *ready[1], threads=h * w * 2, group_size=32)
+    return out
+
+
+def _matrix_units():
+    """Apple M5 or later."""
+    try:
+        name = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    chip = re.match(r"Apple M(\d+)", name)
+    return bool(chip) and int(chip[1]) >= 5
+
+
+@lru_cache(maxsize=1)
+def _window_kernels():
+    return _checked_kernels(_WINDOW_SOURCE, _by_window) if _matrix_units() else None
 
 
 class SCUNet(nn.Module):

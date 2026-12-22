@@ -1312,13 +1312,18 @@ struct Workspace: View {
 struct QueueSheet: View {
     @ObservedObject var studio:Studio
     @Environment(\.dismiss) private var dismiss
+    // In steps: older Swift compilers gave up on this as one expression
+    private func details(_ job:PendingExport) -> String {
+        var parts:[String] = [URL(fileURLWithPath:job.input).lastPathComponent]
+        parts.append(job.preview ? "Preview from \(job.start)s for \(job.duration)s" : "Full video")
+        parts.append("\(job.size)p")
+        if job.evidence { parts.append(job.advanced?.hevc10 == true ? "HEVC 10-bit" : "Evidence") }
+        return parts.joined(separator:" · ")
+    }
     private func description(_ job:PendingExport) -> some View {
         VStack(alignment:.leading,spacing:3) {
             Text(job.label).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(job.destination)
-            Text(URL(fileURLWithPath:job.input).lastPathComponent + " · " +
-                 (job.preview ? "Preview from " + job.start + "s for " + job.duration + "s" : "Full video") +
-                 " · " + job.size + "p" + (job.evidence ? (job.advanced?.hevc10 == true ? " · HEVC 10-bit" : " · Evidence") : ""))
-                .lineLimit(1).foregroundStyle(.secondary).help(job.input)
+            Text(details(job)).lineLimit(1).foregroundStyle(.secondary).help(job.input)
         }
     }
     var body:some View {

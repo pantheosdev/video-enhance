@@ -30,7 +30,7 @@ def plan(w=3840, h=2160, strength=1.0):
 
 
 class SlowProcessor(unittest.TestCase):
-    """The worker takes 4 seconds for its only frame. The stuck timer is set to 1."""
+    """The worker takes 8 seconds for its only frame. The stuck timer is set to 1, looked at every 2 seconds."""
 
     def run_worker(self, device):
         with tempfile.TemporaryDirectory() as d:
@@ -38,7 +38,7 @@ class SlowProcessor(unittest.TestCase):
             (root / "in").mkdir()
             (root / "up").mkdir()
             worker = root / "worker.py"
-            worker.write_text("import sys,time,pathlib\ntime.sleep(4)\n"
+            worker.write_text("import sys,time,pathlib\ntime.sleep(8)\n"
                               "pathlib.Path(sys.argv[2],'00000001.png').write_bytes(b'x')\n")
             with mock.patch.multiple(enhance, ESR_TORCH_SCRIPT=worker, ESR_STALL_SECONDS=1, LOG=root / "log.txt"), \
                     mock.patch.dict(enhance.FALLBACK, clear=False):

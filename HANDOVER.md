@@ -224,3 +224,18 @@ Whole exports with Faster: 720p made 1080p 84 → 65 s, 1080p 120 → 82 s (3-se
 `scene_cuts` also accepts a weaker jump when it stands out from its neighbours and the pictures differ over most of their area (`picture_match`; without the area rule, a small thing moving over a plain background counted as a cut). The fixed limit missed cuts between dark scenes and the in-between frame melted both together. This is a bug fix, so it also applies to default exports; clips without such a cut are byte-identical. Cuts are stored with the job, so unfinished exports keep theirs. See experiments/scene-cuts.
 
 Tests: tests/quick_clean.py, tests/scene_changes.py.
+
+## 1.8.5 build 21, 22 December: noise removal on the matrix units, quicker 4K start
+
+With Faster on an M5 or later, SCUNet's blocks at 32 and 64 channels run as two kernels on the graphics chip's matrix units (`_WINDOW_SOURCE` in restore_arch.py). The network takes 24% less time than in 1.8.4 and is slightly closer to full precision. Older chips, or a kernel that can't be built or differs from the usual way, keep 1.8.4's `_one_pass`.
+- State key `windows`: a job that has finished parts keeps its old way.
+- `_fast_attention` keeps its list of edge windows between frames; copying it made the chip wait six times per frame.
+- `side_by_side`: with 16 GB, sample frames of videos up to 4K are read together. They took 18 s of every 4K export, now 3 s, with identical measurements. This also applies without Faster.
+
+Whole exports with Faster: 720p made 1080p 67 → 56 s, 1080p 82 → 65 s (3-second clips), 4K 56 → 35 s (1 second). See experiments/speed5.
+
+App: one long expression in the queue window is split up; GitHub's older Swift compiler gave up on it.
+
+GitHub run 50965444993 on 1.8.4 failed in two tests that were wrong, not the tool: tests/faster_mode.py needed the Neural Engine helper that install.sh doesn't download, and tests/large_clean.py gave a slow Mac no margin. Both reproduced here and fixed.
+
+Tests: tests/quick_clean.py, tests/preview_efficiency.py.

@@ -84,6 +84,27 @@ class PreviewEfficiencyTests(unittest.TestCase):
                     self.assertEqual(a.shape, b.shape)
                     self.assertEqual(a.tobytes(), b.tobytes())
 
+    def test_4k_samples_are_read_together_with_enough_memory(self):
+        views = (("", "gray", 3840, 2160), ("scale=80:60", "yuv444p", 80, 60), ("scale=80:60,format=rgb24", "rgb24", 80, 60))
+        for gigabytes, together in ((8, False), (16, True), (24, True)):
+            pages = {"SC_PHYS_PAGES": gigabytes * 2**16, "SC_PAGE_SIZE": 2**14}
+            with self.subTest(gigabytes=gigabytes), patch.object(enhance.os, "sysconf", side_effect=pages.get):
+                self.assertEqual(enhance.side_by_side() >= 3840 * 2160, together)
+                self.assertGreaterEqual(enhance.side_by_side(), 1920 * 1080)
+        with patch.object(enhance.os, "sysconf", side_effect=OSError()):
+            self.assertEqual(enhance.side_by_side(), 1920 * 1080)
+        with tempfile.TemporaryDirectory() as folder:
+            clip = str(Path(folder) / "clip.mp4")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=10:d=1",
+                            "-c:v", "libx264", "-preset", "ultrafast", clip], check=True)
+            found = []
+            for limit in (1920 * 1080, 4096 * 2304):
+                with patch.object(enhance, "side_by_side", return_value=limit):
+                    found.append(enhance.analysis_frames(clip, [0.15, 0.75], {"in": []}, 0, views))
+            for one, other in zip(*found, strict=True):
+                self.assertEqual(len(one), 2)
+                self.assertEqual([a.tobytes() for a in one], [a.tobytes() for a in other])
+
     def test_group_falls_back_for_missing_plane_or_resource(self):
         views = (("", "gray", 2, 2), ("", "yuv444p", 2, 2), ("", "rgb24", 2, 2))
         for large, failure in [(True, AssertionError("parallel decoder")), (False, OSError()),

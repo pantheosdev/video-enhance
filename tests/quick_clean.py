@@ -88,17 +88,21 @@ class Network(unittest.TestCase):
         self.assertLess(float((plain - ordered).abs().max()) * 255, 1.0)
         self.assertLess(float((plain - ordered).abs().mean()) * 255, 0.05)
 
-    def one_pass(self, x):
+    def one_pass(self, x, windows=False):
         self.net.to(memory_format=torch.channels_last)
-        restore_arch.ONE_PASS = True
+        restore_arch.ONE_PASS, restore_arch.WINDOWS = True, windows
         try:
             return self.run_net(x.contiguous(memory_format=torch.channels_last), True)
         finally:
-            restore_arch.ONE_PASS = False
+            restore_arch.ONE_PASS = restore_arch.WINDOWS = False
             self.net.to(memory_format=torch.contiguous_format)
 
     def test_one_pass_is_close_and_really_used(self):
         self.assertIsNotNone(restore_arch._block_kernels())     # checks itself once, before counting
+        ways = [(False, "_one_pass")]
+        if restore_arch._matrix_units():
+            self.assertIsNotNone(restore_arch._window_kernels())
+            ways.append((True, "_by_window"))
         rng = np.random.default_rng(4)
         for h, w in ((64, 200), (72, 136), (360, 640)):
             for bright in (1.0, 0.1):
@@ -107,11 +111,12 @@ class Network(unittest.TestCase):
                     picture = np.clip(picture + rng.normal(0, 0.05, picture.shape), 0, 1).astype(np.float32) * bright
                     x = torch.from_numpy(picture.transpose(2, 0, 1)).unsqueeze(0).to("mps").half()
                     standard = self.run_net(x, False)
-                    with mock.patch.object(restore_arch, "_one_pass", wraps=restore_arch._one_pass) as used:
-                        quick = self.one_pass(x)
-                    self.assertEqual(used.call_count, 16)
-                    self.assertLess(float((standard - quick).abs().max()) * 255, 2.0)
-                    self.assertLess(float((standard - quick).abs().mean()) * 255, 0.05)
+                    for windows, name in ways:
+                        with mock.patch.object(restore_arch, name, wraps=getattr(restore_arch, name)) as used:
+                            quick = self.one_pass(x, windows)
+                        self.assertEqual(used.call_count, 16)
+                        self.assertLess(float((standard - quick).abs().max()) * 255, 2.0)
+                        self.assertLess(float((standard - quick).abs().mean()) * 255, 0.05)
 
     def test_one_pass_falls_back(self):
         x = torch.rand(1, 3, 128, 192, device="mps").half()
@@ -135,10 +140,31 @@ class Network(unittest.TestCase):
             finally:
                 kernel.cache_clear()
 
+    def test_windows_fall_back_to_one_pass(self):
+        x = torch.rand(1, 3, 128, 192, device="mps").half()
+        usual = self.one_pass(x)
+        kernels, source = restore_arch._window_kernels, restore_arch._WINDOW_SOURCE
+        wrong = source.replace("+ x[o]", "")
+        self.assertNotEqual(wrong, source)
+        for bad in ({"_matrix_units": lambda: False}, {"_WINDOW_SOURCE": "nonsense"}, {"_WINDOW_SOURCE": wrong}):
+            kernels.cache_clear()
+            try:
+                with mock.patch.multiple(restore_arch, **bad):
+                    self.assertTrue(torch.equal(self.one_pass(x, True), usual))
+            finally:
+                kernels.cache_clear()
+
+    def test_which_chips_have_matrix_units(self):
+        for name, has in (("Apple M4 Max", False), ("Apple M5", True), ("Apple M6 Pro", True), ("Apple M10", True),
+                          ("Intel(R) Core(TM) i9", False), ("", False)):
+            with mock.patch.object(restore_arch.subprocess, "run", return_value=SimpleNamespace(stdout=name + "\n")):
+                self.assertEqual(restore_arch._matrix_units(), has, name)
+
     def test_one_pass_keeps_broken_values_visible(self):
         x = torch.rand(1, 3, 128, 192, device="mps").half()
         x[0, 1, 40, 60] = float("nan")
         self.assertFalse(torch.isfinite(self.one_pass(x)).all().item())
+        self.assertFalse(torch.isfinite(self.one_pass(x, True)).all().item())
 
     def test_standard_way_is_unchanged(self):
         x = torch.rand(1, 3, 128, 192, device="mps").half()
@@ -234,8 +260,8 @@ class Export(unittest.TestCase):
         work, = self.root.glob(".enhance-*.work")
         state = json.loads((work / "state.json").read_text())
         self.assertTrue(state["done"])
-        self.assertTrue(state["one_pass"])
-        del state["quick_clean"], state["one_pass"]
+        self.assertTrue(state["one_pass"] and state["windows"])
+        del state["quick_clean"], state["one_pass"], state["windows"]
         (work / "state.json").write_text(json.dumps(state))
         code, text = self.run_engine("--faster", "--out", self.root / "b.mp4")
         self.assertEqual(code, 0, text)

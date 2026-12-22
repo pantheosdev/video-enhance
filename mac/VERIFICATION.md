@@ -311,3 +311,7 @@ mac/check-recovery.sh is new: forgetting, failed queue entries, resuming, a clos
 ## 1.8.4 build 20, 21 December
 
 Engine changes only (see HANDOVER.md); the app differs in its version number.
+
+## 1.8.5 build 21, 22 December
+
+The queue window's description line is built in steps. Settings, queue and recovery checks pass. The rest is engine work (see HANDOVER.md).

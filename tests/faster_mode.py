@@ -35,6 +35,13 @@ def good(path):
 
 
 class Suitable(unittest.TestCase):
+    def setUp(self):
+        # The rules don't depend on the helper, which the installer doesn't download
+        if not faster.HELPER.exists():
+            stand_in = mock.patch.object(faster, "HELPER", Path(sys.executable))
+            stand_in.start()
+            self.addCleanup(stand_in.stop)
+
     def test_supported(self):
         for strength in (1.0, 0.6):
             self.assertIsNone(faster.unsuitable(job(cleanup={"strength": strength}), ARGS, True, good))
@@ -78,6 +85,7 @@ class Suitable(unittest.TestCase):
         with mock.patch.object(faster, "HELPER", Path("/nowhere")):
             self.assertIn("missing", faster.unsuitable(job(), ARGS, True, good))
 
+    @unittest.skipUnless(faster.HELPER.exists(), "needs the Faster files")
     def test_installed_files_match(self):
         self.assertIsNone(faster.unsuitable(job(), ARGS, True, enhance.digest))
 
