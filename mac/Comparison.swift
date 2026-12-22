@@ -10,13 +10,16 @@ struct ComparisonRequest: Identifiable {
     let source, result: URL
     let offset, position: Double
     let previews: Bool
+    let slow: Double        // slow motion: one second of the source lasts this long in the result
 
-    init(source:URL, result:URL, offset:Double, playing:URL?, time:Double, length:Double, previews:Bool = false) {
+    // `offset` is in source time, `length` and `position` in result time
+    init(source:URL, result:URL, offset:Double, playing:URL?, time:Double, length:Double, previews:Bool = false, slow:Double = 1) {
+        self.slow = slow
         self.previews = previews
         self.source = source
         self.result = result
         self.offset = offset
-        let relative = time - (playing == source ? offset : 0)
+        let relative = playing == source ? (time - offset) * slow : time
         position = relative.isFinite && relative >= 0 && relative < length ? relative : 0
     }
 }
@@ -83,7 +86,8 @@ struct ComparisonReader {
         let after = try await result.image(at:moment)
         try Task.checkCancellation()
         let offset = CMTime(seconds:request.offset, preferredTimescale:600000)
-        let sourceMoment = CMTimeAdd(after.actualTime, offset)
+        let passed = request.slow == 1 ? after.actualTime : CMTimeMultiplyByFloat64(after.actualTime, multiplier:1 / request.slow)
+        let sourceMoment = CMTimeAdd(passed, offset)
         let before = try await original.image(at:sourceMoment)
         try Task.checkCancellation()
         return ComparisonFrames(original:before.image, result:after.image,
@@ -178,7 +182,8 @@ struct SplitMovie {
         let ar = try await a.load(.timeRange)
         let br = try await b.load(.timeRange)
         let start = CMTime(seconds:request.offset, preferredTimescale:600000)
-        let length = CMTimeMinimum(br.duration, CMTimeSubtract(ar.end,start))
+        let remaining = CMTimeSubtract(ar.end,start)
+        let length = CMTimeMinimum(br.duration, request.slow == 1 ? remaining : CMTimeMultiplyByFloat64(remaining,multiplier:request.slow))
         guard start >= ar.start, length.isNumeric, length > .zero else {
             throw CocoaError(.fileReadCorruptFile)
         }
@@ -191,7 +196,9 @@ struct SplitMovie {
             return copy
         }
         let span = CMTimeRange(start:br.start,duration:length)
-        let before = try insert(a,CMTimeRange(start:start,duration:length),.zero)
+        let shown = request.slow == 1 ? length : CMTimeMultiplyByFloat64(length,multiplier:1 / request.slow)
+        let before = try insert(a,CMTimeRange(start:start,duration:shown),.zero)
+        if request.slow != 1 { before.scaleTimeRange(CMTimeRange(start:.zero,duration:shown),toDuration:length) }
         let after = try insert(b,span,.zero)
         if let sound = try await right.loadTracks(withMediaType:.audio).first {
             let audio = CMTimeRangeGetIntersection(span,otherRange:try await sound.load(.timeRange))

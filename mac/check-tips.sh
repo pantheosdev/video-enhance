@@ -39,8 +39,8 @@ all.formUnion(scan("Presets",PresetSheet(studio:q),NSSize(width:520,height:420))
 all.formUnion(scan("Compare",ComparisonSheet(request:ComparisonRequest(source:movie,result:movie,offset:0,playing:nil,time:0,length:1)),NSSize(width:980,height:700)) {})
 var missing = false
 for text in ["Full video can take hours","Where the preview begins","How long the preview","current player position",
-             "Size of the finished","in-between frames","evens out the volume","no AI, for footage","How a small video",
-             "Cleans speckles","Brightens dark","Uses nearby frames","Sharpens blurry faces","Steadies shaky","Saves time on noise","Fine-tune",
+             "Size of the finished","in-between frames","Slow motion. The sound","Best for Final Cut","evens out the volume","no AI, for footage","How a small video",
+             "Cleans speckles","Brightens dark","Uses nearby frames","Sharpens blurry faces","Steadies shaky","Quicker upscaling","Fine-tune",
              "Line up several","current export","time and space","Start the export","Clear the window","drag one into",
              "favourite settings","unused file name","folder and file name","original video","enhanced video","side by side",
              "AI detail","closer to the original","Makes edges crisper","light texture","original look","larger upscaler",

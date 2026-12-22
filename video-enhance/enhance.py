@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 VERSION = "2.5.5"
@@ -64,6 +65,8 @@ ZONES = {"auto": {"target": 0.42, "amount": 0.7, "max": 3.0},
 # dark things (clothes, hair, a sofa) or shade; between the two values the lift fades out.
 LIT_P90 = (0.45, 0.58)
 ESR_STALL_SECONDS = 180   # no new frame for this long: the graphics chip is stuck, use the ncnn program
+PRORES_BYTES = 0.55        # a pixel, the most ProRes 422 HQ aims for
+SPEEDS = {2: "half", 4: "quarter"}
 SILENT_SECONDS = 1800      # the other steps report every few frames, also on a slow processor
 COMBINE_PIXELS = 2560 * 1440     # Combine frames: up to this size
 HALF_CLEAN_PIXELS = 6_000_000   # Faster: from about 4K up, noise removal works on a half-size picture
@@ -853,7 +856,7 @@ def setting_suggestions(plan, args):
             hints.append(f"Automatic noise removal selects {level.capitalize()}. {reason}")
         else:
             hints.append(f"{verb} {level.capitalize()} for noise removal. {reason}")
-    if plan.get("interp"):
+    if plan.get("interp") and not plan.get("slow"):
         hints.append(f"Choose Keep original at {fmt_rate(frac(plan['base_fps']))} fps to skip frame-rate conversion "
                      "if you do not need a higher frame rate.")
     return hints[:3]
@@ -1062,23 +1065,28 @@ def build_plan(src, info, args, window):
     bwdif_mode = None
     if a["interlaced"]:
         # Each field becomes a frame: true, smooth motion straight from the source.
-        bwdif_mode = "send_frame" if want == "30" or want == "25" or want == "keep" else "send_field"
+        bwdif_mode = ("send_frame" if want in ("25", "30", "keep") and getattr(args, "slow", 1) == 1 else "send_field")
         base = src_fps * 2 if bwdif_mode == "send_field" else src_fps
         notes.append(f"interlaced video → deinterlaced to {fmt_rate(base)} fps")
     else:
         base = src_fps
     ntsc = base.denominator == 1001
+    slow = getattr(args, "slow", 1)
+    real, base = base, base / slow      # slow motion: the real pictures come this many times slower
     if want == "keep":
-        target = base
+        target = real
     elif want == "auto":
-        target = (Fraction(30000, 1001) if ntsc else Fraction(30)) if base < Fraction(235, 10) else base
+        smooth = Fraction(235, 10)
+        # Slow motion: the lowest smooth rate that still shows every real picture
+        target = (base * math.ceil(smooth / base) if slow > 1 else base if base >= smooth
+                  else Fraction(30000, 1001) if ntsc else Fraction(30))
     else:
         t = Fraction(int(want))
         if ntsc and t in (24, 30, 60):
             t = t * 1000 / 1001
         target = t if t > base else base
         if t < base:
-            notes.append(f"source is already {fmt_rate(base)} fps; not lowering it")
+            notes.append(f"source is already {fmt_rate(base)} fps{' at this speed' if slow > 1 else ''}; not lowering it")
     interp = target > base * Fraction(101, 100)
     if not interp:
         target = base  # don't speed the movie up without making new frames
@@ -1086,10 +1094,15 @@ def build_plan(src, info, args, window):
     if interp and ratio.denominator > 50:
         ratio = ratio.limit_denominator(50)
         target = base * ratio
+    base = real
     plan.update(bwdif=bwdif_mode, base_fps=str(base), out_fps=str(target), interp=interp, ratio=str(ratio),
                 # Frames the camera skipped get in-between frames even when the frame rate
                 # stays the same (an evidence copy repeats the last real picture instead)
                 fill_gaps=not args.evidence)
+    if slow > 1:
+        plan["slow"] = slow
+    if getattr(args, "prores", False):
+        plan["prores"] = True
 
     # --- size decisions (frame size after deinterlace + square pixels)
     w, h = a["size"]
@@ -1301,7 +1314,7 @@ def build_plan(src, info, args, window):
         post.append(f"cas={args.sharpen:.2f}" if have_filter("cas") else f"unsharp=5:5:{args.sharpen * 1.5:.2f}")
     if args.grain > 0:
         post.append(f"noise=c0s={args.grain:.0f}:c0f=t")
-    post.append("format=yuv420p")
+    post.append("format=yuv422p10le" if getattr(args, "prores", False) else "format=yuv420p")
     plan["post_filters"] = ",".join(post)
     if args.evidence:
         notes.append("evidence copy: no AI, no clean-up, no colour, brightness or audio enhancement")
@@ -1324,7 +1337,7 @@ def build_plan(src, info, args, window):
             except (KeyError, TypeError, ValueError):
                 aligned = False
             plan["audio"]["bitrate"] = "128k" if ast.get("channels") == 1 else "192k"
-            plan["audio"]["copy"] = (aligned and not window["limited"] and window.get("v_lead", 0) < .001
+            plan["audio"]["copy"] = (aligned and slow == 1 and not window["limited"] and window.get("v_lead", 0) < .001
                                       and (ast.get("codec_name") or "").lower() in COPY_AUDIO
                                       and not (ast.get("codec_name") == "mp3" and low))   # not allowed in an MP4
             if (ast.get("codec_name") or "").lower() not in COPY_AUDIO:
@@ -1507,36 +1520,43 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
 def scene_cuts(prep, fps, n_frames):
     """Frames that start a new scene. ffmpeg's score depends on brightness, so a cut between two dark
     scenes stays under the fixed limit, and the in-between frame melted them together. A weaker jump
-    also counts if it stands out from the frames around it and the picture really is another one."""
+    also counts if it stands out from the frames around it and the picture really is another one. Noise
+    hides such a jump from ffmpeg, but not from tiny averaged pictures."""
     import numpy as np
     w, h = 32, 18
     small = Path(prep).parent / "cuts.gray"
     try:
         out, err = run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-i", prep, "-filter_complex",
                         "[0:v]split[a][b];[a]scale=256:-2,select='gte(scene,0)',metadata=print,nullsink;"
-                        f"[b]scale={w}:{h}:flags=area,format=gray[small]",
+                        f"[b]scale={w}:{h}:flags=area,format=gray16le[small]",
                         "-map", "[small]", "-fps_mode", "passthrough", "-f", "rawvideo", small],
                        "Finding scene changes", capture=True)
-        pictures = np.fromfile(small, np.uint8)
+        pictures = np.fromfile(small, "<u2")
     finally:
         small.unlink(missing_ok=True)
     found = re.findall(r"pts_time:([\d.]+)\s.*?scene_score=([\d.]+)", out + err, re.S)
     index = [int(round(float(t) * float(fps))) for t, _ in found]
     score = np.array([float(s) for _, s in found])
-    pictures = pictures[:len(pictures) // (w * h) * w * h].reshape(-1, w * h)
+    pictures = pictures[:len(pictures) // (w * h) * w * h].reshape(-1, w * h).astype(np.float32) / 256
+    shapes = pictures - pictures.mean(axis=1, keepdims=True)
+    moved = np.zeros(len(shapes))
+    moved[1:] = abs(np.diff(shapes, axis=0)).mean(axis=1)
     cuts = set()
     for k, i in enumerate(index):
         if not 0 < i < n_frames:
             continue
         cut = score[k] > 0.32
         if not cut and score[k] > 0.015 and k and len(pictures) == len(score):
-            near = max([*score[max(1, k - 4):k], *score[k + 1:k + 5]], default=1.0)
-            if score[k] > 2 * near:
+            around = [*range(max(1, k - 4), k), *range(k + 1, min(k + 5, len(score)))]
+            near = max((score[j] for j in around), default=1.0)
+            calm = max((moved[j] for j in around), default=1000.0)
+            lone = moved[k] / max(calm, 0.02) if moved[k] > 0.4 else 0
+            if score[k] > 2 * near or lone > 3.6:
                 # The more the two pictures have in common, the more the jump has to stand out. Looser
                 # limits found a few more real cuts, but also "found" some in fast pans.
                 match, changed = picture_match(np, pictures[k - 1], pictures[k])
-                cut = changed > 0.5 and (match < 0.2 or match < 0.5 and score[k] > 3 * near
-                                         or match < 0.85 and score[k] > 20 * near)
+                cut = changed > 0.5 and (match < 0.2 or match < 0.5 and (score[k] > 3 * near or lone > 6)
+                                         or match < 0.7 and lone > 7.5 or match < 0.85 and score[k] > 20 * near)
         if cut:
             cuts.add(i)
     return sorted(cuts)
@@ -1720,6 +1740,8 @@ def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps", images=Non
     twice as fast on a Mac. True if it did every frame; False if anything went wrong."""
     cmd = [sys.executable, str(ESR_TORCH_SCRIPT), str(indir), str(outdir), "--weights", str(weights),
            "--scale", str(scale), "--device", device] + (["--require-gpu"] if device == "mps" else [])
+    if FALLBACK.get("units") and device == "mps":
+        cmd.append("--units")
     if fit:
         width, height, mix, free = fit
         cmd += ["--fit", str(width), str(height), "--mix", str(mix)]
@@ -1842,14 +1864,15 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=No
     return None
 
 
-def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, one_pass=False, windows=False, plain=None):
+def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, one_pass=False, windows=False, deep=False,
+            plain=None):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
     up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
     half: Faster mode for 4K. The AI sees a half-size picture and fine detail is put back.
     quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames).
     one_pass: with quick, most of the network's work in one pass through memory (1.8.4).
-    windows: with one_pass, on the matrix units of an M5 or later (1.8.5).
+    windows: with one_pass, on the matrix units of an M5 or later (1.8.5). deep: all levels (1.10.0).
     plain: also write the frames here with the brightness changes but no AI clean-up, for face repair."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
@@ -1865,6 +1888,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
                 args.append("--one-pass")
                 if windows:
                     args.append("--windows")
+                    if deep:
+                        args.append("--deep")
         if plain is not None:
             args += ["--plain", plain]
     if tones is not None and len({json.dumps(t) for t in tones}) > 1:
@@ -1889,6 +1914,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             remove_tree(outdir)
             return False
         job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
+        if FALLBACK.get("units"):
+            job["units"], job["share"] = True, faster.SHARE[plan["ai_scale"]]
         cmd = [str(c) for c in args[1:]] + ["--device", "mps", "--faster-job", json.dumps(job)]
         log("\nfaster " + " ".join(cmd))
         with open(LOG, "a") as lf:
@@ -2372,6 +2399,11 @@ def timescale(fps):
 
 
 def encode_command(inputs, count, fps, filters, crf, out, matrix="bt709"):
+    if Path(out).suffix == ".mov":       # --prores
+        return ["ffmpeg", "-hide_banner", "-nostats", "-y", *inputs, "-frames:v", str(count), "-vf", filters,
+                "-c:v", "prores_ks", "-profile:v", "hq", "-vendor", "apl0", "-pix_fmt", "yuv422p10le",
+                "-colorspace", matrix, "-color_primaries", matrix, "-color_trc", matrix, "-color_range", "tv",
+                "-video_track_timescale", str(timescale(fps)), "-an", out]
     return ["ffmpeg", "-hide_banner", "-nostats", "-y", *inputs,
          "-frames:v", str(count), "-vf", filters,
          "-c:v", "libx264", "-preset", "slow", "-crf", str(crf), "-profile:v", "high",
@@ -2415,13 +2447,18 @@ def process_audio(src, plan, window, workdir):
     lead = float(window.get("v_lead") or 0.0)
     base = ["ffmpeg", "-hide_banner", "-nostats", "-y", *seek_to(window["start"]), "-i", src]
     if window["limited"]:
-        base += ["-t", f"{window['dur'] + lead:.3f}"]
+        base += ["-t", f"{window['dur'] * plan.get('slow', 1) + lead:.3f}"]
     base += ["-map", f"0:{aplan['index']}", "-vn"]
     # Line the sound up with the first picture: fill a late start with silence, drop sound
     # from before the picture starts, and pad the end so it is never shorter than the picture
     # (the final join cuts it to the picture's exact length).
     sync = f"aresample=async=1:first_pts=0,atrim=start={lead:.4f},asetpts=PTS-STARTPTS"
+    slow = plan.get("slow", 1)
+    # Slow motion: the sound is slowed with the picture, at the same pitch
+    stretch = ("" if slow == 1 else f",rubberband=tempo={1 / slow}" if have_filter("rubberband")
+               else ",atempo=0.5" * round(math.log2(slow)))
     if not aplan["clean"]:
+        sync += stretch
         if lead < 0.001 and aplan["copy"]:
             # Map this exact stream from the original at mux time. Seeking to
             # zero and copying via Matroska can discard the negative-PTS AAC
@@ -2429,7 +2466,7 @@ def process_audio(src, plan, window, workdir):
             return Path(src), None
         run(base + ["-af", sync + ",apad=pad_dur=3", "-c:a", "aac", "-b:a", aplan["bitrate"], out], "Converting the sound")
         return out, None
-    chain = sync + "," + aplan["chain"]
+    chain = sync + "," + aplan["chain"] + stretch
     o, e = run(base + ["-af", chain + ",loudnorm=I=-16:TP=-1:LRA=11:print_format=json", "-f", "null", "-"],
                "Measuring loudness", capture=True)
     m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", o + e, re.S)
@@ -2525,6 +2562,7 @@ def time_breakdown(times, total):
 EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 EST_COMBINE = 0.2
 FASTER_HALF, FASTER_CLEAN = 0.88, 0.6   # share of the clean-up time Faster saves
+UNITS_SAVE = 0.45       # share of the upscaling time the matrix units save
 
 
 def estimate_motion(plan, W, H, n_out, apple=False):
@@ -2539,7 +2577,7 @@ def estimate_motion(plan, W, H, n_out, apple=False):
 def estimate_seconds(plan, window, W, H, base, out_fps):
     """A rough time for the whole job, from the measured speeds above."""
     n_in = float(window["dur"]) * float(base)
-    n_out = float(window["dur"]) * float(out_fps)
+    n_out = float(window["dur"]) * float(out_fps) * plan.get("slow", 1)
     mp_in = plan["src_size"][0] * plan["src_size"][1] / 1e6
     mp_out = W * H / 1e6
     t = 0.0
@@ -2601,9 +2639,10 @@ def estimate_space(plan, duration, base, out_fps, part_frames, evidence):
         if plan["faces"]:
             peak = max(peak, dst * (3 if plan["ai_model"] else 2))
         if plan["interp"] or plan.get("fill_gaps"):
-            peak = max(peak, dst * (1 + float(out_fps / base)))
+            peak = max(peak, dst * (1 + float(out_fps / base * plan.get("slow", 1))))
         frames = part_frames * 3 * 0.6 * peak
-    export = dst * 0.15 * float(out_fps) * duration
+    duration *= plan.get("slow", 1)
+    export = dst * (PRORES_BYTES if plan.get("prores") else 0.15) * float(out_fps) * duration
     if plan["audio"]:
         export += duration * 24000
     return prep, frames, export
@@ -2619,6 +2658,23 @@ def half_clean(plan, args):
     """Faster mode for 4K and up: the AI clean-up works on a half-size picture."""
     return bool(getattr(args, "faster", False) and (plan.get("cleanup") or {}).get("strength")
                 and math.prod(plan["src_size"]) >= HALF_CLEAN_PIXELS)
+
+
+@lru_cache(maxsize=1)
+def matrix_units():
+    """Apple M5 or later: its graphics cores have matrix units."""
+    try:
+        name = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    chip = re.match(r"Apple M(\d+)", name)
+    return bool(chip) and int(chip[1]) >= 5
+
+
+def quick_upscale(plan, args):
+    """Faster mode: Real-ESRGAN on the matrix units, for any size."""
+    return bool(getattr(args, "faster", False) and matrix_units()
+                and plan.get("ai_model") in ("realesrgan-x2plus", "realesrgan-x4plus"))
 
 
 def quick_clean(plan, args):
@@ -2658,11 +2714,15 @@ def show_estimates(plan, window, base, out_fps, args, parent):
         # less in one pass and 24% less by windows
         seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True) is None:
-        # Measured: about 60% of the upscaling time is hidden behind the clean-up
+        # The Neural Engine. Measured: about 60% of the upscaling time is hidden behind the clean-up
         rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
         seconds -= 0.6 * rate * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+    elif quick_upscale(plan, args):
+        # Measured: 0.48 s against 0.89 s for a 720p frame
+        rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
+        seconds -= UNITS_SAVE * rate * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     if getattr(args, "faster", False) and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS:
-        n_out = float(out_fps) * duration
+        n_out = float(out_fps) * duration * plan.get("slow", 1)
         seconds -= estimate_motion(plan, *plan["out_size"], n_out) - estimate_motion(plan, *plan["out_size"], n_out, True)
     if plan["faces"]:
         # M6 conversation benchmark, rounded. No detection pass during a dry run.
@@ -2723,7 +2783,7 @@ def jobs_for(args):
             name = name.strip().strip("'\"")
         sources.append(Path(name).expanduser().absolute())
     reserved = {identity(src) for src in sources}
-    suffix = "_preview.mp4" if args.preview else "_enhanced.mp4"
+    suffix = ("_preview" if args.preview else "_enhanced") + (".mov" if getattr(args, "prores", False) else ".mp4")
     jobs = []
     for src in sources:
         out = Path(args.out).expanduser().absolute() if args.out else src.with_name(src.stem + suffix)
@@ -3091,6 +3151,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         key["opts"]["faster"] = True
     if getattr(args, "combine", False):
         key["opts"]["combine"] = True
+    if getattr(args, "slow", 1) > 1:
+        key["opts"]["slow"] = args.slow
+    if getattr(args, "prores", False):
+        key["opts"]["prores"] = True
+    ending = "mov" if getattr(args, "prores", False) else "mp4"
     state_file = work / "state.json"
     time_before = 0.0
 
@@ -3193,7 +3258,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         step(f"no upscale needed ({W}×{H})")
     step("face repair: " + (f"on (fidelity {args.face_fidelity})" if plan["faces"]
                             else "off (add --faces to turn it on)"))
-    step(f"motion: {fmt_rate(base)} → {fmt_rate(out_fps)} fps (AI in-between frames)" if plan["interp"]
+    if plan.get("slow"):
+        step(f"slow motion: {SPEEDS[plan['slow']]} speed, " + ("with AI in-between frames" if plan["interp"] else
+             "all real pictures, no in-between frames needed"))
+    step(f"motion: {fmt_rate(base / plan.get('slow', 1))} → {fmt_rate(out_fps)} fps (AI in-between frames)" if plan["interp"]
          else f"frame rate: {fmt_rate(out_fps)} fps")
     if plan["audio"] is None:
         step("sound: none")
@@ -3216,8 +3284,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         if getattr(args, "combine", False) and not plan.get("combine"):
             hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
         quick_motion = plan["interp"] and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS
-        if getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not quick_motion:
-            hints = ["Faster has no effect here: it needs noise removal, Repair faces or in-between frames."] + hints[:2]
+        if getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not quick_motion and not quick_upscale(plan, args):
+            hints = ["Faster has no effect here: it needs AI upscaling, noise removal, Repair faces or in-between frames."
+                     if matrix_units() else
+                     "Faster has no effect here: it needs noise removal, Repair faces or in-between frames."] + hints[:2]
         for hint in hints:
             say("  Suggestion · " + hint)
         say("\n  (--dry-run: nothing was processed)")
@@ -3394,6 +3464,12 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         state["one_pass"] = brisk and not state["done"]
     if "windows" not in state:
         state["windows"] = state["one_pass"] and not state["done"]
+    if "deep" not in state:
+        state["deep"] = state["windows"] and not state["done"]
+    # The upscaler on the matrix units: closer to full precision, so a job keeps to one way here as well
+    if "units" not in state:
+        state["units"] = quick_upscale(plan, args) and not state["done"]
+    FALLBACK["units"] = state["units"]
     # Apple's in-between frames. Saved once too: RIFE's look a little different.
     if "apple_motion" not in state:
         state["apple_motion"] = bool(getattr(args, "faster", False) and not state["done"] and MOTION_BIN.exists())
@@ -3406,17 +3482,19 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
         say("      Faster mode: quicker noise removal.")
+    elif state["units"]:
+        say("      Faster mode: quicker upscaling.")
     quick = getattr(args, "faster", False) and not half and not state.get("faster_failed")
     if quick:
         reason = faster_problem(plan, args, images is not None, state["faster_sizes"])
         state["faster_used"] = quick = reason is None
         if reason:
             log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
-            if not brisk and not (state["apple_motion"] and motion):
+            if not brisk and not (state["apple_motion"] and motion) and not state["units"]:
                 say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
     for ci, ch in enumerate(chunks):
         source_unchanged(src, st)
-        cfile = work / f"chunk_{ci:05d}.mp4"
+        cfile = work / f"chunk_{ci:05d}.{ending}"
         hashes = state.setdefault("hashes", {})
         tracking = work / f"faces_state_{ci:05d}.npz"
         if ci in state["done"]:
@@ -3473,14 +3551,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 tk = time.monotonic()
                 plain = tmp / "plain" if from_source else None
                 if quick and not restore(cur, tmp / "clean", plan, tones, images, up=tmp / "up", quick=brisk,
-                                         one_pass=state["one_pass"], windows=state["windows"], plain=plain):
+                                         one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"],
+                                         plain=plain):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")
                     quick = False
                     state["faster_failed"] = True
                     save_state()
                 if not quick:
                     restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk,
-                            one_pass=state["one_pass"], windows=state["windows"], plain=plain)
+                            one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"], plain=plain)
                 timer.add("clean", tk)
                 encoder.collect(wait=False)
                 shutil.rmtree(cur, ignore_errors=True)
@@ -3620,11 +3699,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         for ci in range(len(chunks)):
             frames = state["frames_out"][str(ci)]
             # Next to this list, so the folder's own name doesn't matter (it can hold a line break)
-            f.write(f"file 'chunk_{ci:05d}.mp4'\n"
+            f.write(f"file 'chunk_{ci:05d}.{ending}'\n"
                     f"duration {float(Fraction(frames) / out_fps):.6f}\n")
-    tmp_out = work / "joined.mp4"
+    tmp_out = work / f"joined.{ending}"
     tmp_out.unlink(missing_ok=True)
-    parts = sum((work / f"chunk_{ci:05d}.mp4").stat().st_size for ci in range(len(chunks)))
+    parts = sum((work / f"chunk_{ci:05d}.{ending}").stat().st_size for ci in range(len(chunks)))
     disk_check(out.parent, parts * 1.02, "Free up space and retry. The finished parts are kept.")
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y", "-f", "concat", "-safe", "0", "-i", joined]
     separate_audio = audio is not None and audio != src
@@ -3653,9 +3732,12 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     code = 6 if sd else 1
     if hevc10:
         cmd += ["-tag:v", "hvc1"]
-    codec = "hevc" if hevc10 else "h264"
-    cmd += ["-bsf:v", f"{codec}_metadata=colour_primaries={code}:transfer_characteristics={code}:"
-            f"matrix_coefficients={code}:video_full_range_flag=0"]
+    if ending == "mov":
+        cmd += ["-bsf:v", "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709"]
+    else:
+        codec = "hevc" if hevc10 else "h264"
+        cmd += ["-bsf:v", f"{codec}_metadata=colour_primaries={code}:transfer_characteristics={code}:"
+                f"matrix_coefficients={code}:video_full_range_flag=0"]
     cmd += ["-map_metadata", "2" if separate_audio else "1", "-c:v", "copy", "-t", f"{vid_len:.6f}", "-movflags", "+faststart",
             "-video_track_timescale", str(timescale(out_fps)),
             "-metadata", "comment=Enhanced with enhance.sh (SCUNet, RealBasicVSR, Real-ESRGAN, RIFE, CodeFormer, ffmpeg)", tmp_out]
@@ -3691,8 +3773,11 @@ def verify_export(path, prep, plan, count):
     if plan.get("hevc10") and (video.get("codec_name") != "hevc" or
             video.get("codec_tag_string") != "hvc1" or video.get("pix_fmt") != "yuv420p10le"):
         raise Stop("Export check failed. Expected 10-bit HEVC with the hvc1 tag.")
+    if plan.get("prores") and (video.get("codec_name") != "prores" or video.get("pix_fmt") != "yuv422p10le"):
+        raise Stop("Export check failed. Expected ProRes 422 HQ.")
     colour = plan.get("output_colour")
-    if colour and (video.get("color_range") != "tv" or any(
+    # ProRes has no field for the range: it is always the TV one
+    if colour and (video.get("color_range", "tv" if plan.get("prores") else None) != "tv" or any(
             video.get(k) != colour for k in ("color_space", "color_transfer", "color_primaries"))):
         raise Stop("Export check failed. The video colour tags do not match the output settings.")
     if bool(audio) != bool(plan["audio"]):
@@ -3772,7 +3857,8 @@ def verify_export(path, prep, plan, count):
     # Only compare output slots that land on a source frame. Seeking on a
     # nominal boundary can pick different frames on the millisecond MKV
     # and the finer MP4 clock. Start half an output frame before it.
-    step = Fraction(plan.get("ratio", 1)).numerator
+    ratio = Fraction(plan.get("ratio", 1))
+    step = ratio.numerator
     last = (count - 1) // step
     slots = sorted({round(last * f) * step for f in (.15, .5, .85)})
     times = [max(0.0, (slot - 0.5) / rate) for slot in slots]
@@ -3781,7 +3867,12 @@ def verify_export(path, prep, plan, count):
         return grab_frames(file, times, vf, "rgb24", 160, 90,
                            {"in": [], "serial_samples": max(math.prod(plan["out_size"]),
                                                              math.prod(plan.get("src_size", plan["out_size"]))) > side_by_side()})
+    after_times = times
+    if plan.get("slow"):         # the same pictures come earlier in the prepared video
+        base = float(Fraction(plan["base_fps"]))
+        times = [max(0.0, (float(slot / ratio) - 0.5) / base) for slot in slots]
     before = samples(prep, plan["analysis"]["matrix"])
+    times = after_times
     after = samples(path, "bt709" if video.get("color_space") == "bt709" else "bt601")
     if len(before) == len(after) == len(times):
         delta = np.mean(after, axis=(1, 2)) - np.mean(before, axis=(1, 2))
@@ -3793,7 +3884,7 @@ def verify_export(path, prep, plan, count):
                       f"{light:.1f}/255, channel imbalance change {colour:.1f}/255.")
         if light > 35:
             i = int(np.argmax(np.abs(shifts)))
-            tone = phase_tones(plan, [slots[i]], rate, plan.get("check_start", 0))[0]
+            tone = phase_tones(plan, [slots[i] / plan.get("slow", 1)], rate, plan.get("check_start", 0))[0]
             hint = ("Shadow lifting was active here. Check faces and highlights."
                     if tone and shifts[i] > 0 else "Review the lighting settings.")
             warnings.append(f"Large brightness change at {slots[i] / rate:.2f} s in the result "
@@ -3823,7 +3914,8 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         ("Picture size", f"{vs.get('width')}×{vs.get('height')}", f"{ov.get('width')}×{ov.get('height')}"),
         ("Frames per second", fmt_rate(frac(vs.get("avg_frame_rate"), "0")), fmt_rate(Fraction(plan["out_fps"]))),   # the container's average can be a little off
         ("Interlaced", "yes" if a["interlaced"] else "no", "no"),
-        ("Video codec", vs.get("codec_name", "?"), f"{ov.get('codec_name')} (CRF {state['key']['opts']['crf']})"),
+        ("Video codec", vs.get("codec_name", "?"), "ProRes 422 HQ" if plan.get("prores") else
+         f"{ov.get('codec_name')} (CRF {state['key']['opts']['crf']})"),
         ("Length", fmt_time(window["dur"]), fmt_time(float(o["format"].get("duration") or 0))),
         ("File size", mb(state["key"]["size"]) if not window["limited"] else "(part)", mb(out.stat().st_size)),
     ]
@@ -3874,6 +3966,8 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         if state.get("faster_used"):
             done[-1] += (", partly with the Neural Engine" if state.get("faster_failed")
                          else ", with the Neural Engine")
+        elif state.get("units") and not FALLBACK["esr"] and not FALLBACK["esr_cpu"] and not FALLBACK["esr_torch"]:
+            done[-1] += ", Faster"
     if plan["faces"]:
         done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames"
                     + (f" ({fstats['skipped_small']} too small to repair safely, left as they were)"
@@ -3882,6 +3976,10 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
             done.append(f"face tracks reconnected after brief gaps {fstats['reacquired']} time(s)")
     if plan["audio"] and not plan["audio"]["clean"] and not plan["audio"]["copy"]:
         done.append("audio converted to AAC for timing or compatibility")
+    if plan.get("slow"):
+        done.append(f"slowed to {SPEEDS[plan['slow']]} speed")
+    if plan.get("prores"):
+        done.append("saved as ProRes for editing")
     if plan["interp"]:
         done.append("AI in-between frames")
     elif state.get("filled_gaps"):
@@ -3983,6 +4081,13 @@ def parse_args(argv):
     p.add_argument("--scale", type=float, choices=[2, 3, 4], help="make it exactly 2, 3 or 4 times bigger instead")
     p.add_argument("--fps", choices=["auto", "keep", "24", "25", "30", "50", "60"], default="auto",
                    help="frame rate: auto (default), keep, or a number. Higher than the source adds AI in-between frames")
+    p.add_argument("--prores", action="store_true", default=argparse.SUPPRESS,
+                   help="save as ProRes 422 HQ in a .mov, for editing programs. Loses almost nothing when it is "
+                        "edited and saved again. Files are often 10 to 30 times larger")
+    p.add_argument("--slow", type=int, choices=[2, 4], default=argparse.SUPPRESS,
+                   help="slow motion: 2 plays at half speed, 4 at a quarter. Uses the video's own pictures where "
+                        "there are enough, as in 60 fps phone video, and AI in-between frames for the rest. The "
+                        "sound is slowed too")
     p.add_argument("--model", choices=["auto", "video", "real", "fast", "anime", "lanczos"], default="auto",
                    help="upscaler: auto (default, same as real), real (photo upscaler on the graphics chip), "
                         "video (RealBasicVSR, uses neighbouring frames; much slower, try it on a preview first), "
@@ -3991,9 +4096,9 @@ def parse_args(argv):
     p.add_argument("--hevc10", action="store_true", default=argparse.SUPPRESS,
                    help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")
     p.add_argument("--faster", action="store_true", default=argparse.SUPPRESS,
-                   help="saves time when noise removal or face repair is on, with tiny picture differences: about "
-                        "a quarter of the noise removal time, more on 4K, about half when the video is upscaled "
-                        "(the Neural Engine helps), and about a third of the face repair time")
+                   help="saves time with tiny picture differences: about a quarter of the noise removal time, more on "
+                        "4K, about half the upscaling time (on an M5 or later, or with noise removal on), about a "
+                        "third of the face repair time and more than half of the time for in-between frames")
     p.add_argument("--combine", action="store_true", default=argparse.SUPPRESS,
                    help="before noise removal, average each frame with its neighbours where they show the same "
                         "thing. Recovers real detail in noisy video. Takes a little longer")
@@ -4065,8 +4170,15 @@ def parse_args(argv):
         p.error("Use --start with --preview and a nonnegative time in seconds")
     if getattr(args, "faster", False) and args.evidence:
         p.error("--faster uses AI and can't be combined with --evidence")
+    if getattr(args, "slow", 1) > 1 and args.evidence:
+        p.error("--slow changes the video and can't be used with --evidence")
     if getattr(args, "combine", False) and args.evidence:
         p.error("--combine changes the picture and can't be used with --evidence")
+    if getattr(args, "prores", False):
+        if args.evidence:
+            p.error("--prores can't be used with --evidence")
+        if args.out and Path(args.out).suffix.lower() != ".mov":
+            p.error("--prores needs an output name that ends in .mov")
     if getattr(args, "hevc10", False):
         if not args.evidence:
             p.error("--hevc10 requires --evidence to avoid the 8-bit AI stages")

@@ -319,3 +319,7 @@ The queue window's description line is built in steps. Settings, queue and recov
 ## 1.9.0 build 22, 22 December
 
 Faster's tip names in-between frames. Tips, settings, queue and recovery checks pass. The rest is engine work (see HANDOVER.md).
+
+## 1.10.0 build 23, 22 December
+
+New: Speed in the main window and ProRes in Advanced. Tips, settings, queue and recovery checks pass. The before/after view was checked on exports at half and quarter speed: both sides show the same moment, still and playing.

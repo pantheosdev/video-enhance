@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -29,6 +30,11 @@ MODEL = TOOLS / "faster" / "body.mlmodelc"
 SIZES = TOOLS / "faster" / "sizes"      # variants made on this Mac
 KEEP_SIZES = 6                          # about 33 MB each; the least recently used go first
 SHAPE = (1, 64, 360, 640)
+# With matrix units (M5 or later) the graphics chip upscales as quickly as the Neural Engine, so it takes some
+# frames itself, always the same ones. Measured per frame: 640x360 made 4x 0.49 -> 0.38 s with a quarter (3/8:
+# 0.43 s). At 1280x720 made 2x cleaning keeps it busy, and every share tried was slower or no quicker.
+SHARE = {2: 0, 4: 1 / 4}
+AHEAD = 3               # frames that may wait for the Neural Engine then
 REPLY_SECONDS = 300     # the first prediction also prepares the model, longer for a new size
 DIGESTS = {
     WEIGHTS: "49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb",
@@ -232,19 +238,42 @@ class NeuralEngine:
 class SplitUpscaler:
     """Real-ESRGAN. The first and last layers stay on Metal, the steps next to the picture in full precision."""
 
-    def __init__(self, scale=2, weights=WEIGHTS, model=MODEL, shape=SHAPE):
+    def __init__(self, scale=2, weights=WEIGHTS, model=MODEL, shape=SHAPE, units=False):
         import torch
         from esr_arch import load_x4plus
         self.torch, self.scale = torch, scale
         self.size = (shape[2] * 2, shape[3] * 2) if scale == 2 else shape[2:]
         self.middle = NeuralEngine(model, shape)
         net = load_x4plus(str(weights), scale=scale, mapped=True)
+        self.units = None
+        if units:
+            import esr_arch
+            kernels = esr_arch._unit_kernels()
+            if kernels is not None:
+                self.units = esr_arch._Units(net, kernels)
         del net.body, net.conv_body
         self.first, self.up, self.last = (m.to("mps") for m in (net.conv_first, net.conv_up1, net.conv_last))
         del net.conv_first, net.conv_up1, net.conv_last
         self.rest = net.to("mps").half()
 
+    def alone(self, bgr):
+        """The whole network on the graphics chip."""
+        with self.torch.no_grad():
+            return self.picture(self.units(self.start(bgr).half()))
+
+    def picture(self, rgb):
+        from esr_arch import pack_bgr
+        out = pack_bgr(rgb)
+        if out is None:
+            raise RuntimeError("The upscaler returned broken numbers")
+        return out.numpy()
+
     def begin(self, bgr):
+        with self.torch.no_grad():
+            features = self.start(bgr)
+            return features, features.half().contiguous().cpu().numpy()
+
+    def start(self, bgr):
         import numpy as np
         torch = self.torch
         if bgr.shape != (*self.size, 3) or bgr.dtype != np.uint8:
@@ -252,8 +281,7 @@ class SplitUpscaler:
         rgb = np.ascontiguousarray(bgr[:, :, ::-1].transpose(2, 0, 1))
         with torch.no_grad():
             x = torch.from_numpy(rgb).float().div_(255).unsqueeze(0).to("mps")
-            features = self.first(torch.nn.functional.pixel_unshuffle(x, 2) if self.scale == 2 else x)
-            return features, features.half().contiguous().cpu().numpy()
+            return self.first(torch.nn.functional.pixel_unshuffle(x, 2) if self.scale == 2 else x)
 
     def finish(self, features, middle):
         import numpy as np
@@ -263,6 +291,8 @@ class SplitUpscaler:
             return torch.nn.functional.interpolate(x, scale_factor=2, mode="nearest")
         with torch.no_grad():
             x = features + torch.from_numpy(middle).to("mps")
+            if self.units is not None:
+                return self.picture(self.units.finish(x.half()))
             x = net.lrelu(self.up(double(x))).half()
             x = net.lrelu(net.conv_up2(double(x)))
             rgb = self.last(net.lrelu(net.conv_hr(x)).float())
@@ -287,29 +317,40 @@ def save(cleaned, upscaled, target, size=(1920, 1080)):
 
 class Pipeline:
     """Takes cleaned frames in order. All Metal work stays on the calling thread: the next frame's middle
-    starts on the Neural Engine before the previous frame is finished, and saving has its own thread."""
+    starts on the Neural Engine before the previous frame is finished, and saving has its own thread.
+    share: the part of the frames that the graphics chip upscales alone, spread evenly."""
 
-    def __init__(self, upscaler, folder, size=(1920, 1080)):
-        self.upscaler, self.folder, self.size = upscaler, folder, size
-        self.waiting = self.saving = None
+    def __init__(self, upscaler, folder, size=(1920, 1080), share=0):
+        self.upscaler, self.folder, self.size, self.share = upscaler, folder, size, share
+        self.waiting, self.saving, self.alone = deque(), None, False
         self.neural, self.writer = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=1)
 
-    def drain(self):
-        if self.waiting is None:
-            return
-        (future, features, cleaned, target), self.waiting = self.waiting, None
-        upscaled = self.upscaler.finish(features, future.result())
+    def store(self, cleaned, upscaled, target):
         if self.saving is not None:
             self.saving.result()
         self.saving = self.writer.submit(save, cleaned, upscaled, target, self.size)
 
+    def drain(self, keep=0):
+        """Finish the oldest frames until `keep` are left, and any more that are ready."""
+        while self.waiting and (len(self.waiting) > keep or self.waiting[0][0].done()):
+            future, features, cleaned, target = self.waiting.popleft()
+            self.store(cleaned, self.upscaler.finish(features, future.result()), target)
+
     def submit(self, path, cleaned):
+        target = self.folder / Path(path).name
+        # By the frame's number, so a part made again after a stop comes out the same. Never the first.
+        n = int(target.stem)
+        self.alone = int(n * self.share) > int((n - 1) * self.share)
+        if self.alone:
+            self.store(cleaned, self.upscaler.alone(cleaned), target)
+            self.drain(AHEAD)
+            return
         features, start = self.upscaler.begin(cleaned)
-        if self.waiting is not None:
-            self.waiting[0].result()
+        if not self.share and self.waiting:
+            self.waiting[0][0].result()
         future = self.neural.submit(self.upscaler.middle, start)
-        self.drain()
-        self.waiting = future, features, cleaned, self.folder / Path(path).name
+        self.drain(AHEAD if self.share else 0)
+        self.waiting.append((future, features, cleaned, target))
 
     def close(self):
         try:
@@ -338,7 +379,8 @@ def process(argv, restore, models):
         models.pop("faster", None)
         models.pop("faster_last", None)
         weights = WEIGHTS if job["scale"] == 2 else WEIGHTS_X4
-        models["faster"] = SplitUpscaler(job["scale"], weights, Path(job["model"]), tuple(job["shape"]))
+        models["faster"] = SplitUpscaler(job["scale"], weights, Path(job["model"]), tuple(job["shape"]),
+                                          job.get("units", False))
         models["faster_key"] = key
         print("      Faster mode: using the Neural Engine", flush=True)
     # A part usually ends with the frame that starts the next one. Reuse it only if the input is identical.
@@ -348,10 +390,11 @@ def process(argv, restore, models):
     if reusable and last and last[0] == options and last[1] == (src / names[0]).read_bytes():
         for folder, data in zip((dst, up), last[2:]):
             (folder / names[0]).write_bytes(data)
-    pipeline = Pipeline(models["faster"], up, tuple(job["out"]))
+    share = job.get("share", 0) if models["faster"].units else 0
+    pipeline = Pipeline(models["faster"], up, tuple(job["out"]), share)
     try:
         restore.main(argv, models, on_clean=pipeline.submit)
     finally:
         pipeline.close()
-    if reusable:
+    if reusable and not pipeline.alone:     # the next part would make this frame, its first, the other way
         models["faster_last"] = (options, *((folder / names[-1]).read_bytes() for folder in (src, dst, up)))

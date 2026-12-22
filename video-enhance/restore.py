@@ -316,6 +316,8 @@ def main(argv=None, models=None, on_clean=None):
                     help="with --quick: do most of the network's work in one pass through memory")
     ap.add_argument("--windows", action="store_true",
                     help="with --one-pass: use the matrix units of an M5 or later")
+    ap.add_argument("--deep", action="store_true",
+                    help="with --windows: the network's deeper levels on the matrix units too")
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
     args = ap.parse_args(argv)
@@ -393,6 +395,7 @@ def main(argv=None, models=None, on_clean=None):
         restore_arch.FAST_ATTENTION = bool(args.quick)
         restore_arch.ONE_PASS = bool(args.one_pass)
         restore_arch.WINDOWS = bool(args.windows)
+        restore_arch.DEEP = bool(args.deep)
         # Faster also keeps the half-precision network's numbers in channels-last order: about 9%
         # quicker on the graphics chip, under a quarter of a level different. Not for 4K's half-size way.
         layout = (torch.channels_last if (args.one_pass or args.quick and not args.half_size) and device.type == "mps"

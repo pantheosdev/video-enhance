@@ -119,18 +119,22 @@ class Upscaler:
         self.note("middle", int(x[0, 0, 0]))
         return x
 
+    def alone(self, bgr):
+        self.note("alone", int(bgr[0, 0, 0]))
+        return bgr
+
     def finish(self, features, middle):
         self.note("finish", int(middle[0, 0, 0]))
         return middle
 
 
 class Order(unittest.TestCase):
-    def run_frames(self, upscaler, count=4):
+    def run_frames(self, upscaler, frames=range(4), share=0):
         saved = []
         with mock.patch.object(faster, "save", lambda a, b, target, size: saved.append((int(a[0, 0, 0]), int(b[0, 0, 0]), target.name))):
-            p = faster.Pipeline(upscaler, Path("up"))
+            p = faster.Pipeline(upscaler, Path("up"), share=share)
             try:
-                for n in range(count):
+                for n in frames:
                     p.submit(f"clean/{n}.png", np.full((2, 2, 3), n, np.uint8))
             finally:
                 p.close()
@@ -140,6 +144,18 @@ class Order(unittest.TestCase):
         u = Upscaler()
         self.assertEqual(self.run_frames(u), [(n, n, f"{n}.png") for n in range(4)])
         self.assertTrue(all(main == (name != "middle") for name, _, main in u.steps))
+
+    def test_graphics_chip_takes_its_share(self):
+        for share, own in ((1 / 4, [4, 8, 12]), (3 / 8, [3, 6, 8, 11, 14])):
+            u = Upscaler()
+            saved = self.run_frames(u, range(1, 16), share)
+            self.assertEqual(sorted(saved), [(n, n, f"{n}.png") for n in range(1, 16)])
+            self.assertEqual([n for name, n, _ in u.steps if name == "alone"], own)
+            self.assertEqual([n for name, n, _ in u.steps if name == "middle"], [n for n in range(1, 16) if n not in own])
+            self.assertTrue(all(main == (name != "middle") for name, _, main in u.steps))
+        for fail in (("alone", 3), ("middle", 4), ("finish", 5)):
+            with self.assertRaises(RuntimeError):
+                self.run_frames(Upscaler(fail), range(1, 9), 3 / 8)
 
     def test_errors_are_not_hidden(self):
         for fail in (("begin", 2), ("middle", 3), ("finish", 3)):
@@ -240,12 +256,19 @@ class Variants(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "x4.mlmodelc"
             faster.make_variant(4, faster.WEIGHTS_X4, 128, 192, path)
-            up = faster.SplitUpscaler(4, faster.WEIGHTS_X4, path, (1, 64, 128, 192))
+            up = faster.SplitUpscaler(4, faster.WEIGHTS_X4, path, (1, 64, 128, 192), units=True)
+            units = up.units
+            self.assertEqual(units is not None, enhance.matrix_units())
             try:
                 y, x = np.mgrid[0:128, 0:192]
                 frame = np.stack([(x * 2.6) % 256, (y * 3.9) % 256, ((x + y) * 1.7) % 256], -1).astype(np.uint8)
                 features, start = up.begin(frame)
-                got = up.finish(features, up.middle(start))
+                middle = up.middle(start)
+                made = [up.finish(features, middle)]
+                if units:
+                    made.append(up.alone(frame))
+                    up.units = None
+                    made.append(up.finish(features, middle))        # the way before 1.10
             finally:
                 up.middle.proc.kill()
             net = load_x4plus(str(faster.WEIGHTS_X4), scale=4).to("mps").half()
@@ -253,10 +276,11 @@ class Variants(unittest.TestCase):
                 t = torch.from_numpy(np.ascontiguousarray(frame[:, :, ::-1].transpose(2, 0, 1))).float().div(255)
                 ref = net(t.unsqueeze(0).to("mps").half()).float().clamp(0, 1)[0].cpu().numpy()
             ref = np.rint(ref * 255).astype(np.uint8)[::-1].transpose(1, 2, 0)
-            self.assertEqual(got.shape, (512, 768, 3))
-            diff = np.abs(got.astype(int) - ref)
-            self.assertLess(diff.mean(), 0.5)
-            self.assertLessEqual(diff.max(), 12)
+            for got in made:
+                self.assertEqual(got.shape, (512, 768, 3))
+                diff = np.abs(got.astype(int) - ref)
+                self.assertLess(diff.mean(), 0.5)
+                self.assertLessEqual(diff.max(), 12)
 
 
 

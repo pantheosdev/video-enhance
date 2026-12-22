@@ -40,6 +40,12 @@ class SceneChanges(unittest.TestCase):
                         f"lutyuv=y='16+(val-16)*{bright}':u='128+(val-128)*{bright}':v='128+(val-128)*{bright}',"
                         f"noise=c0s={noise}:c0f=t"), [20, 40])
 
+    def test_noise_as_strong_as_the_cut(self):
+        # Noise makes every pair of frames differ, so the cut hardly stands out until it is averaged away
+        self.assertEqual(self.cuts((A, B, C), "".join(
+            f"[{i}]trim=end_frame=20,format=yuv420p,setsar=1[v{i}];" for i in range(3)) + "[v0][v1][v2]concat=n=3,"
+            "lutyuv=y='16+(val-16)*0.12':u='128+(val-128)*0.12':v='128+(val-128)*0.12',noise=c0s=20:c0f=t"), [20, 40])
+
     def test_scenes_laid_out_alike(self):
         self.assertEqual(self.cuts((A, ALIKE), "[0]trim=end_frame=20,format=yuv420p,setsar=1[a];[1]trim=end_frame=20,"
                                    "format=yuv420p,setsar=1[b];[a][b]concat=n=2,lutyuv=y='16+(val-16)*0.3'"), [20])

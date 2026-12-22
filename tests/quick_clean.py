@@ -88,21 +88,22 @@ class Network(unittest.TestCase):
         self.assertLess(float((plain - ordered).abs().max()) * 255, 1.0)
         self.assertLess(float((plain - ordered).abs().mean()) * 255, 0.05)
 
-    def one_pass(self, x, windows=False):
+    def one_pass(self, x, windows=False, deep=False):
         self.net.to(memory_format=torch.channels_last)
-        restore_arch.ONE_PASS, restore_arch.WINDOWS = True, windows
+        restore_arch.ONE_PASS, restore_arch.WINDOWS, restore_arch.DEEP = True, windows, deep
         try:
             return self.run_net(x.contiguous(memory_format=torch.channels_last), True)
         finally:
-            restore_arch.ONE_PASS = restore_arch.WINDOWS = False
+            restore_arch.ONE_PASS = restore_arch.WINDOWS = restore_arch.DEEP = False
             self.net.to(memory_format=torch.contiguous_format)
 
     def test_one_pass_is_close_and_really_used(self):
         self.assertIsNotNone(restore_arch._block_kernels())     # checks itself once, before counting
-        ways = [(False, "_one_pass")]
+        ways = [(False, False, "_one_pass", 16)]
         if restore_arch._matrix_units():
             self.assertIsNotNone(restore_arch._window_kernels())
-            ways.append((True, "_by_window"))
+            self.assertIsNotNone(restore_arch._deep_kernels())
+            ways += [(True, False, "_by_window", 16), (True, True, "_by_layer", 12)]
         rng = np.random.default_rng(4)
         for h, w in ((64, 200), (72, 136), (360, 640)):
             for bright in (1.0, 0.1):
@@ -111,10 +112,10 @@ class Network(unittest.TestCase):
                     picture = np.clip(picture + rng.normal(0, 0.05, picture.shape), 0, 1).astype(np.float32) * bright
                     x = torch.from_numpy(picture.transpose(2, 0, 1)).unsqueeze(0).to("mps").half()
                     standard = self.run_net(x, False)
-                    for windows, name in ways:
+                    for windows, deep, name, blocks in ways:
                         with mock.patch.object(restore_arch, name, wraps=getattr(restore_arch, name)) as used:
-                            quick = self.one_pass(x, windows)
-                        self.assertEqual(used.call_count, 16)
+                            quick = self.one_pass(x, windows, deep)
+                        self.assertEqual(used.call_count, blocks)
                         self.assertLess(float((standard - quick).abs().max()) * 255, 2.0)
                         self.assertLess(float((standard - quick).abs().mean()) * 255, 0.05)
 
@@ -154,6 +155,20 @@ class Network(unittest.TestCase):
             finally:
                 kernels.cache_clear()
 
+    def test_deep_levels_fall_back(self):
+        x = torch.rand(1, 3, 128, 192, device="mps").half()
+        usual = self.one_pass(x, True)
+        kernels, source = restore_arch._deep_kernels, restore_arch._DEEP_SOURCE
+        wrong = source.replace("v + before[i * all + c]", "v")
+        self.assertNotEqual(wrong, source)
+        for bad in ("nonsense", wrong):
+            kernels.cache_clear()
+            try:
+                with mock.patch.object(restore_arch, "_DEEP_SOURCE", bad):
+                    self.assertTrue(torch.equal(self.one_pass(x, True, True), usual))
+            finally:
+                kernels.cache_clear()
+
     def test_which_chips_have_matrix_units(self):
         for name, has in (("Apple M4 Max", False), ("Apple M5", True), ("Apple M6 Pro", True), ("Apple M10", True),
                           ("Intel(R) Core(TM) i9", False), ("", False)):
@@ -165,6 +180,7 @@ class Network(unittest.TestCase):
         x[0, 1, 40, 60] = float("nan")
         self.assertFalse(torch.isfinite(self.one_pass(x)).all().item())
         self.assertFalse(torch.isfinite(self.one_pass(x, True)).all().item())
+        self.assertFalse(torch.isfinite(self.one_pass(x, True, True)).all().item())
 
     def test_standard_way_is_unchanged(self):
         x = torch.rand(1, 3, 128, 192, device="mps").half()
@@ -245,7 +261,8 @@ class Export(unittest.TestCase):
             self.assertEqual(code, 0, text)
             return text
         self.assertNotIn("no effect", dry("--faster"))
-        self.assertIn("Faster has no effect here: it needs noise removal, Repair faces or in-between frames.", dry("--faster", "--cleanup", "off"))
+        needs = "AI upscaling, noise removal" if enhance.matrix_units() else "noise removal"
+        self.assertIn(f"Faster has no effect here: it needs {needs}, Repair faces or in-between frames.", dry("--faster", "--cleanup", "off"))
         self.assertNotIn("no effect", dry("--faster", "--cleanup", "off", "--faces"))
 
     @unittest.skipUnless(GPU and MODEL, "needs the graphics chip and the model")
@@ -260,8 +277,8 @@ class Export(unittest.TestCase):
         work, = self.root.glob(".enhance-*.work")
         state = json.loads((work / "state.json").read_text())
         self.assertTrue(state["done"])
-        self.assertTrue(state["one_pass"] and state["windows"])
-        del state["quick_clean"], state["one_pass"], state["windows"]
+        self.assertTrue(state["one_pass"] and state["windows"] and state["deep"])
+        del state["quick_clean"], state["one_pass"], state["windows"], state["deep"]
         (work / "state.json").write_text(json.dumps(state))
         code, text = self.run_engine("--faster", "--out", self.root / "b.mp4")
         self.assertEqual(code, 0, text)

@@ -14,11 +14,13 @@ struct AdvancedOptions: Codable, Equatable {
     var hevc10: Bool?
     var faster: Bool?      // nil when off, so older jobs and presets still match
     var combine: Bool?     // the same
+    var slow: Int?         // slow motion, 2 or 4 times
+    var prores: Bool?
 
-    // Faster and Combine frames have their own switches in the main window
+    // Faster, Combine frames and Speed have their own controls in the main window
     var customized: Bool {
         var other = self
-        other.faster = nil; other.combine = nil
+        other.faster = nil; other.combine = nil; other.slow = nil
         return other != AdvancedOptions()
     }
 
@@ -37,6 +39,8 @@ struct AdvancedOptions: Codable, Equatable {
         if originalColor { flags.append("--no-color") }
         if faster == true { flags.append("--faster") }
         if combine == true { flags.append("--combine") }
+        if let slow, slow > 1 { flags += ["--slow", String(slow)] }
+        if prores == true { flags.append("--prores") }
         if force4x && ["auto","real"].contains(model) { flags.append("--ai-4x") }
         return flags
     }
@@ -442,10 +446,17 @@ final class Studio: ObservableObject {
     static var engine = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("video-enhance/enhance.sh")
     var task: Process?
     var testing = false
+    var format: String { advanced.prores == true && !evidence ? "mov" : "mp4" }
     var destination: URL? {
         guard let input = source else { return nil }
         let stem = input.deletingPathExtension().lastPathComponent
-        return output ?? input.deletingLastPathComponent().appendingPathComponent(stem + (preview ? "_preview.mp4" : "_enhanced.mp4"))
+        guard let output else {
+            return input.deletingLastPathComponent().appendingPathComponent(stem + (preview ? "_preview." : "_enhanced.") + format)
+        }
+        // A name chosen before ProRes was switched on or off keeps everything but its ending
+        let ending = output.pathExtension.lowercased()
+        return ending != format && (ending == "mov" || format == "mov")
+            ? output.deletingPathExtension().appendingPathExtension(format) : output
     }
     // Pick a free path explicitly. A separate report can survive a moved
     // movie, and pending exports may not have published either file yet.
@@ -457,7 +468,7 @@ final class Studio: ObservableObject {
         let fm = FileManager.default
         for n in 1...1000 {
             let base = folder.appendingPathComponent(stem + (n == 1 ? "" : "_"+String(n)))
-            let url = base.appendingPathExtension("mp4")
+            let url = base.appendingPathExtension(format)
             if url == dst || pending.contains(url.path.lowercased()) { continue }
             let report = base.appendingPathExtension("summary.txt")
             if [url,report].contains(where: { fm.fileExists(atPath:$0.path)
@@ -472,15 +483,17 @@ final class Studio: ObservableObject {
     func completed(_ job: PendingExport, at url:URL) {
         let offset = job.preview ? (Double(job.start) ?? 0) : 0
         let length = job.preview ? (Double(job.duration) ?? .infinity) : .infinity
+        let slow = job.evidence ? 1 : Double(job.advanced?.slow ?? 1)
         previousPreview = nil
         if job.preview {
-            if let last = lastPreview, last.start == offset, last.duration == length, last.url != url {
+            if let last = lastPreview, last.start == offset, last.duration == length * slow, resultSlow == slow, last.url != url {
                 previousPreview = last.url
             }
-            lastPreview = (url,offset,length)
+            lastPreview = (url,offset,length * slow)
         }
         resultOffset = offset
-        resultLength = length
+        resultLength = length * slow
+        resultSlow = slow
         reviewNotes = ReviewNote.from(log)
         result = url
         show(url)
@@ -523,7 +536,8 @@ final class Studio: ObservableObject {
         }
         player.pause()
         let playing = (player.currentItem?.asset as? AVURLAsset)?.url
-        let relative = player.currentTime().seconds - (playing == source ? resultOffset : 0)
+        let now = player.currentTime().seconds
+        let relative = playing == source ? (now - resultOffset) * resultSlow : now
         comparison = ComparisonRequest(source:first,result:second,offset:0,playing:second,
                                        time:relative,length:resultLength,previews:true)
     }
@@ -552,14 +566,16 @@ final class Studio: ObservableObject {
     // Freeze the excerpt boundaries when an export finishes. Editing preview
     // controls afterwards must not move the comparison to a different scene.
     var resultOffset = 0.0
-    var resultLength = Double.infinity
+    var resultLength = Double.infinity      // in the result's own time
+    var resultSlow = 1.0                    // slow motion: how much longer the result lasts
     func compare(_ url: URL) {
         guard let result, let src = source,
               let current = (player.currentItem?.asset as? AVURLAsset)?.url,
               current != url else { return }
         let position = player.currentTime().seconds
-        let relative = (position.isFinite ? position : 0) - (current == src ? resultOffset : 0)
-        let target = url == result ? (relative >= resultLength ? 0 : max(0,relative)) : relative + resultOffset
+        let now = position.isFinite ? position : 0
+        let relative = current == src ? (now - resultOffset) * resultSlow : now
+        let target = url == result ? (relative >= resultLength ? 0 : max(0,relative)) : relative / resultSlow + resultOffset
         let playing = player.rate > 0
         let muted = player.isMuted, volume = player.volume
         show(url)
@@ -574,15 +590,15 @@ final class Studio: ObservableObject {
         player.pause()
         comparison = ComparisonRequest(source:source,result:result,offset:resultOffset,
                                        playing:(player.currentItem?.asset as? AVURLAsset)?.url,
-                                       time:player.currentTime().seconds,length:resultLength)
+                                       time:player.currentTime().seconds,length:resultLength,slow:resultSlow)
     }
 
     func setPreviewStart() {
         let seconds = player.currentTime().seconds
         guard seconds.isFinite else { status = "Wait for the movie to load."; return }
         let current = (player.currentItem?.asset as? AVURLAsset)?.url
-        let offset = result != nil && current == result ? resultOffset : 0
-        start = String(format:"%.3f",locale:Locale(identifier:"en_US_POSIX"),max(0,seconds+offset))
+        let inSource = result != nil && current == result ? seconds / resultSlow + resultOffset : seconds
+        start = String(format:"%.3f",locale:Locale(identifier:"en_US_POSIX"),max(0,inSource))
     }
     func load(_ url: URL) {
         guard !running, url.isFileURL else { return }
@@ -604,7 +620,7 @@ final class Studio: ObservableObject {
         player = AVPlayer()
         previousPreview = nil; lastPreview = nil; reviewNotes = []; comparison = nil
         source = nil; output = nil; result = nil; log = ""; progress = nil; stageProgress = nil
-        resultOffset = 0; resultLength = .infinity
+        resultOffset = 0; resultLength = .infinity; resultSlow = 1
         resetEstimate(); timeLeft = ""; part = ""; start = "0"
         status = "Choose a video to begin"
     }
@@ -615,8 +631,8 @@ final class Studio: ObservableObject {
     }
     func saveAs() {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.mpeg4Movie]
-        panel.nameFieldStringValue = destination?.lastPathComponent ?? "Enhanced.mp4"
+        panel.allowedContentTypes = [format == "mov" ? .quickTimeMovie : .mpeg4Movie]
+        panel.nameFieldStringValue = destination?.lastPathComponent ?? "Enhanced." + format
         if panel.runModal() == .OK, let url = panel.url {
             output = url
             status = FileManager.default.fileExists(atPath:url.path) ?
@@ -928,11 +944,18 @@ struct AdvancedSettings: View {
                     .font(.callout).foregroundStyle(.secondary)
             }
             Divider()
+            if !studio.evidence {
+                Toggle("Save as ProRes for editing",isOn:Binding(
+                    get:{ studio.draft.prores == true },
+                    set:{ studio.draft.prores = $0 ? true : nil }))
+                    .tip("Best for Final Cut and other editing apps.",warning:"Files are often 10 to 30 times larger.")
+            }
             Picker("Video quality",selection:$studio.draft.crf) {
                 Text("Higher · larger file").tag(14)
                 Text("Standard · default").tag(17)
                 Text("Smaller file").tag(20)
             }.tip("Higher keeps more detail and makes a larger file.")
+                .disabled(studio.draft.prores == true && !studio.evidence)
             Picker("Part length",selection:$studio.draft.partSeconds) {
                 ForEach([2,4,10,20],id:\.self) { n in Text(n == 10 ? "10 seconds · default" : "\(n) seconds") }
             }.tip("How often progress is saved. Shorter loses less if interrupted.",
@@ -941,9 +964,9 @@ struct AdvancedSettings: View {
                 .foregroundStyle(.secondary).font(.callout).fixedSize(horizontal:false,vertical:true)
             HStack {
                 Button("Reset to Defaults") {
-                    let faster = studio.draft.faster, combine = studio.draft.combine
+                    let faster = studio.draft.faster, combine = studio.draft.combine, slow = studio.draft.slow
                     studio.draft = AdvancedOptions()
-                    studio.draft.faster = faster; studio.draft.combine = combine
+                    studio.draft.faster = faster; studio.draft.combine = combine; studio.draft.slow = slow
                 }
                     .tip("Return these settings to normal.")
                 Spacer()
@@ -1150,6 +1173,16 @@ struct Workspace: View {
                     }
                         .tip("Automatic may add in-between frames for smoother motion. Never lowered.",
                              warning:"Fast movement can look smeared.").disabled(studio.evidence)
+                    setting("Speed") {
+                        Picker("Speed",selection:Binding(get:{ studio.evidence ? 1 : studio.advanced.slow ?? 1 },
+                                                         set:{ studio.advanced.slow = $0 > 1 ? $0 : nil })) {
+                            Text("Normal").tag(1)
+                            Text("Half").tag(2)
+                            Text("Quarter").tag(4)
+                        }.labelsHidden().buttonSizing(.flexible)
+                    }
+                        .tip("Slow motion. The sound slows down too.",
+                             warning:"Fast movement can look smeared, least with 60 fps video.").disabled(studio.evidence)
                     setting("Audio") {
                         Picker("Audio",selection:$studio.audio) {
                             Text(studio.evidence ? "Original" : "Automatic").tag("auto")
@@ -1213,7 +1246,7 @@ struct Workspace: View {
                                  warning:"Zooms in a little, which trims the edges.")
                         option("Faster",Binding(get:{ studio.advanced.faster == true },
                                                 set:{ studio.advanced.faster = $0 ? true : nil }))
-                            .tip("Saves time on noise removal, Repair faces and in-between frames. Pictures differ very slightly.",
+                            .tip("Quicker upscaling, noise removal, faces and in-between frames. Pictures differ very slightly.",
                                  warning:"No effect without any of these.")
                     }
                 }.padding(.horizontal,2).padding(.vertical,2)
@@ -1249,7 +1282,7 @@ struct Workspace: View {
                     }.font(.callout).foregroundStyle(.secondary)
                 } else {
                     if studio.status == "Ready" && studio.source != nil {
-                        Label(studio.preview ? "Preview · \(studio.size)p · MP4" : "Full video · \(studio.size)p · MP4",
+                        Label("\(studio.preview ? "Preview" : "Full video") · \(studio.size)p · \(studio.format == "mov" ? "ProRes" : "MP4")",
                               systemImage:"film")
                     } else {
                         Text(studio.status).lineLimit(2).textSelection(.enabled).help(studio.status)
@@ -1317,6 +1350,10 @@ struct QueueSheet: View {
         var parts:[String] = [URL(fileURLWithPath:job.input).lastPathComponent]
         parts.append(job.preview ? "Preview from \(job.start)s for \(job.duration)s" : "Full video")
         parts.append("\(job.size)p")
+        if !job.evidence {
+            if let slow = job.advanced?.slow { parts.append(slow == 2 ? "Half speed" : "Quarter speed") }
+            if job.advanced?.prores == true { parts.append("ProRes") }
+        }
         if job.evidence { parts.append(job.advanced?.hevc10 == true ? "HEVC 10-bit" : "Evidence") }
         return parts.joined(separator:" · ")
     }
@@ -1424,7 +1461,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
         let host = MovieHost(rootView: Workspace(studio:studio))
         host.registerForDraggedTypes([.fileURL])
         window.contentView = host
-        window.setContentSize(NSSize(width:1060,height:720))
+        window.setContentSize(NSSize(width:1060,height:770))
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps:true)

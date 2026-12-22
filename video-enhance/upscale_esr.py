@@ -77,6 +77,8 @@ def main(argv=None, models=None):
                     help="4 for RealESRGAN_x4plus.pth, 2 for RealESRGAN_x2plus.pth")
     ap.add_argument("--full-precision", action="store_true",
                     help="don't use half precision on the graphics chip (slower; for checking)")
+    ap.add_argument("--units", action="store_true",
+                    help="on an M5 or later, run the network on the matrix units: about twice as fast")
     ap.add_argument("--fit", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     ap.add_argument("--mix", type=float, default=1.0)
     ap.add_argument("--free", action="store_true")
@@ -92,7 +94,9 @@ def main(argv=None, models=None):
     except ImportError as e:
         fail(f"A Python package is missing ({e.name}). Run install.sh again.")
 
+    import esr_arch
     from esr_arch import load_x4plus, pack_bgr
+    esr_arch.UNITS = args.units
 
     if not os.path.isfile(args.weights):
         fail(f"Missing model file {args.weights}. Run install.sh again.")

@@ -117,7 +117,11 @@ An open copy keeps running its old version after an update. Quit and reopen the 
 
 Rest the pointer on a control to see what it does and, where it matters, a warning. Tips are one or two short lines.
 
-**Faster** saves time on noise removal, Repair faces and in-between frames (the last from 1280×720 up, with macOS 15.4 or newer). Small videos that are upscaled (up to 1280×720) and 4K video gain the most. Without any of these it has no effect. Estimate says so before you start, and the report says when it was used. Pictures differ very slightly from the standard export. It is off by default, is saved in presets and unfinished jobs, and switches to the standard way if it has a problem.
+**Faster** saves time on upscaling (on an M5 or later), noise removal, Repair faces and in-between frames (the last from 1280×720 up, with macOS 15.4 or newer). Without any of these it has no effect. Estimate says so before you start, and the report says when it was used. Pictures differ very slightly from the standard export. It is off by default, is saved in presets and unfinished jobs, and switches to the standard way if it has a problem.
+
+**Speed** makes slow motion: half or a quarter of the normal speed, sound included. Video with a high frame rate, such as 60 fps from a phone, needs few or no invented pictures.
+
+**Save as ProRes for editing** is in Advanced settings. It makes a `.mov` that Final Cut and other editing apps handle well. Files are often 10 to 30 times larger than the MP4.
 
 Run `bash check-tips.sh` to list every hover tip the window shows.
 

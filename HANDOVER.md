@@ -260,3 +260,23 @@ Fixed: whole pictures that scroll (credits) were taken for interlaced video and 
 Looked at and left alone: colour lands at most 0.4 of a pixel off in a finished export, and exactly right at 1080p in the test. HDR lies between macOS's two conversions (darker for PQ, brighter for HLG), so changing it is a matter of taste.
 
 Tests: tests/apple_motion.py, tests/steady_frames.py, tests/scrolling.py.
+
+## 1.10.0 build 23, 22 December: the upscaler on the matrix units, slow motion, ProRes
+
+Upscaler (`_UNIT_SOURCE` in esr_arch.py, only with Faster, M5 or later): all of Real-ESRGAN on the matrix units. Features lie pixel by pixel in a bordered buffer, and each 3x3 convolution is nine matrix products read straight from it, with sums in full precision.
+- 720p made 2x: 0.89 → 0.48 s per frame; 640x360 made 4x: 0.92 → 0.53 s. Average error against full precision 0.058 → 0.041 of a level. Whole exports without noise removal: 28 → 16 s (1.5 s made 1080p), 69 → 44 s (0.6 s of 1080p made 4K).
+- With noise removal on, up to 720p, the Neural Engine still makes the frames, the matrix units do its last steps, and with the 4x model they make every fourth frame alone: 640x360 0.49 → 0.38 s, 720p 0.55 → 0.52 s per frame. At 720p, sharing frames gained nothing because cleaning keeps the graphics chip busy.
+- The choice of frames follows their numbers, so a part made again after a stop comes out the same. A part's last frame isn't reused for the next part if the matrix units made it.
+- State key `units`. It checks itself against the usual way once and falls back.
+- Tried without gain: tiles of 8, 16 and 64 pixels, three neighbours in one product, working in strips (computing is the limit, not memory). See experiments/speed6.
+
+Noise removal (`_DEEP_SOURCE` in restore_arch.py, only with Faster, M5 or later): the levels at 128 and 256 channels run on the matrix units too, every product read straight from graphics memory. 720p 0.281 → 0.260 s, 1080p 0.595 → 0.551 s per frame, 0.009 of a level apart. State key `deep`.
+- Tried without gain: the 3x3 convolutions (the framework already uses the matrix units), the finest level with wider products, and working in strips (time per pixel is the same at any height, so memory isn't the limit). See experiments/speed7.
+
+Scene cuts (`scene_cuts`, all exports, a bug fix): noise hid cuts between dark scenes from ffmpeg's score, so the jump is now also measured on the tiny averaged pictures. 190 → 198 of 200 known cuts; on clips not used for tuning 134 → 141 of 152. Nothing more is marked in ordinary footage, pans, flashes or shaking. See experiments/scene-cuts.
+
+Slow motion (`--slow 2|4`): the plan's `ratio` and `out_fps` carry it, `base_fps` stays the source's. Automatic picks the lowest smooth rate that still shows every real picture. Sound is stretched with rubberband, or atempo without it (start of a sound up to 0.1 s early at quarter speed). The app's comparison maps between both clocks.
+
+ProRes (`--prores`): 422 HQ in .mov, 4:2:2 10-bit. The parts are .mov as well.
+
+Tests: tests/matrix_units.py, tests/slow_motion.py, tests/prores.py, and new cases in tests/faster_mode.py, tests/quick_clean.py and tests/scene_changes.py.

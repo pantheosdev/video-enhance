@@ -12,10 +12,10 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let args = CommandLine.arguments
 let s = Studio()
-let win = NSWindow(contentRect:NSMakeRect(0,0,1060,720),styleMask:[.titled],backing:.buffered,defer:false)
+let win = NSWindow(contentRect:NSMakeRect(0,0,1060,770),styleMask:[.titled],backing:.buffered,defer:false)
 let host = MovieHost(rootView:Workspace(studio:s))
 win.contentView = host
-win.setContentSize(NSSize(width:1060,height:720))
+win.setContentSize(NSSize(width:1060,height:770))
 app.finishLaunching()
 win.orderBack(nil)
 func shot(_ name:String, dark:Bool = true) {
@@ -30,6 +30,9 @@ shot("empty")
 let movie = URL(fileURLWithPath:args[2]), result = URL(fileURLWithPath:args[3])
 s.load(movie); s.faces = true; s.stabilize = true
 shot("loaded")
+s.advanced.slow = 2; s.advanced.prores = true
+shot("slow-prores")
+s.advanced.slow = nil; s.advanced.prores = nil
 s.start = "1234.567"; s.result = result; s.show(result)
 shot("result", dark:false)
 s.preview = false; s.evidence = true

@@ -21,6 +21,25 @@ precondition(quick.arguments(evidence:true,faces:false,model:"auto").isEmpty)
 quick.combine = true
 precondition(quick.arguments(evidence:false,faces:true,model:"auto") == ["--faster","--combine"] && !quick.customized)
 precondition(quick.arguments(evidence:true,faces:false,model:"auto").isEmpty)
+var tempo = AdvancedOptions()
+tempo.slow = 2; precondition(tempo.arguments(evidence:false,faces:false,model:"auto") == ["--slow","2"] && !tempo.customized)
+tempo.prores = true; precondition(tempo.arguments(evidence:false,faces:false,model:"auto") == ["--slow","2","--prores"] && tempo.customized)
+precondition(tempo.arguments(evidence:true,faces:false,model:"auto").isEmpty)
+precondition(!String(decoding:legacyData,as:UTF8.self).contains("slow") && !String(decoding:legacyData,as:UTF8.self).contains("prores"))
+let e = Studio()
+e.source = URL(fileURLWithPath:"/tmp/v1.2 clip.mp4"); e.preview = false; e.advanced.prores = true
+precondition(e.destination!.lastPathComponent == "v1.2 clip_enhanced.mov")
+e.output = URL(fileURLWithPath:"/tmp/my v1.2.mp4"); precondition(e.destination!.lastPathComponent == "my v1.2.mov")
+let editing = PendingExport(e)!
+precondition(editing.command.contains("--prores") && editing.destination.hasSuffix("my v1.2.mov"))
+e.output = URL(fileURLWithPath:editing.destination); precondition(PendingExport(e)! == editing)
+e.advanced.prores = nil; precondition(e.destination!.lastPathComponent == "my v1.2.mp4")
+e.advanced.prores = true; e.evidence = true; precondition(e.destination!.lastPathComponent == "my v1.2.mp4")
+e.evidence = false; e.advanced.prores = nil; e.advanced.slow = 4; e.preview = true; e.start = "3"; e.duration = "2"; e.output = nil
+e.completed(PendingExport(e)!,at:URL(fileURLWithPath:"/tmp/slow.mp4"))
+precondition(e.resultSlow == 4 && e.resultLength == 8 && e.resultOffset == 3)
+let slowed = ComparisonRequest(source:e.source!,result:e.result!,offset:3,playing:e.source!,time:3.5,length:8,slow:4)
+precondition(slowed.position == 2)
 let s = Studio()
 let input = URL(fileURLWithPath:"/tmp/a folder/clip's sample.mov")
 s.source = input

@@ -305,13 +305,14 @@ class ConvTransBlock(nn.Module):
                 )
 
     def forward(self, x):
-        if (ONE_PASS and self.conv_dim == self.trans_dim and self.trans_dim in ONE_PASS_SIZES and _reuse_temporaries(self, x)
+        deep = DEEP and self.trans_dim in DEEP_SIZES
+        if (ONE_PASS and self.conv_dim == self.trans_dim and (deep or self.trans_dim in ONE_PASS_SIZES) and _reuse_temporaries(self, x)
                 and x.is_contiguous(memory_format=torch.channels_last) and x.storage_offset() % 4 == 0
                 and x.shape[2] % 8 == x.shape[3] % 8 == 0):
-            library = _window_kernels() if WINDOWS else None
+            library = _deep_kernels() if deep else _window_kernels() if WINDOWS else None
             if library is not None:
-                return _by_window(library, self, x)
-            library = _block_kernels()
+                return (_by_layer if deep else _by_window)(library, self, x)
+            library = None if deep else _block_kernels()
             if library is not None:
                 return _one_pass(library, self, x)
         features = self.conv1_1(x)
@@ -448,7 +449,7 @@ def _one_pass(library, block, x):
     return out
 
 
-def _checked_kernels(source, run):
+def _checked_kernels(source, run, sizes=None):
     """The kernels, or None if this Mac or PyTorch can't build them or gives other results than the usual way."""
     if not hasattr(torch.mps, "compile_shader") or _score_kernel() is None:
         return None
@@ -456,7 +457,7 @@ def _checked_kernels(source, run):
         library = torch.mps.compile_shader(source)
         with torch.random.fork_rng(devices=[]), torch.no_grad():
             torch.manual_seed(1)
-            for size in ONE_PASS_SIZES:
+            for size in sizes or ONE_PASS_SIZES:
                 for kind in ("W", "SW"):
                     block = ConvTransBlock(size, size, 32, 8, 0.0, kind, 256).eval()
                     x = torch.randn(1, 2 * size, 24, 40)
@@ -670,6 +671,188 @@ def _by_window(library, block, x):
     return out
 
 
+# The same for the levels at 128 and 256 channels. They don't fit in the chip's local memory, so every
+# product reads its values straight from the graphics memory, 32 pixels at a time.
+DEEP = False
+DEEP_SIZES = (128, 256)
+
+_DEEP_SOURCE = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+// As above: a broken frame has to stay visible.
+#pragma METAL fp math_mode(relaxed)
+#define LOCAL_BARRIER simdgroup_barrier(mem_flags::mem_threadgroup)
+typedef device half *D;
+constant int N = 32;                                    // pixels per tile, one SIMD group
+
+// left (N rows of I) times right, O columns. S is the type the sums are kept in.
+template<int I, int O, bool Turned, typename S, typename L, typename F> inline void multiply(L left, D right, F f) {
+    constexpr auto d = matmul2d_descriptor(N, O, I, false, Turned, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d, execution_simdgroup> op;
+    typedef extents<int, Turned ? I : O, Turned ? O : I> Shape;
+    tensor<remove_pointer_t<L>, extents<int, I, N>, tensor_inline> a(left, extents<int, I, N>());
+    tensor<device half, Shape, tensor_inline> b(right, Shape());
+    auto c = op.template get_destination_cooperative_tensor<decltype(a), decltype(b), S>();
+    op.run(a, b, c);
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < c.get_capacity(); i++)
+        if (c.is_valid_element(i)) {
+            auto at = c.get_multidimensional_index(i);
+            f(uint(at[1]), uint(at[0]), c[i]);
+        }
+}
+inline half gelu(half v) {
+    float x = v, z = abs(x) * 0.70710678f, t = 1.0f / (1.0f + 0.3275911f * z);
+    float e = 1.0f - t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f
+              + t * 1.061405429f)))) * exp(-z * z);
+    return half(0.5f * x * (1.0f + copysign(e, x)));
+}
+inline void layernorm(threadgroup half4 *r, threadgroup half4 *v, device half4 *ln, int groups) {
+    float mean = 0, var = 0;
+    for (int k = 0; k < groups; k++) mean += dot(float4(r[k]), float4(1));
+    mean /= 4 * groups;
+    for (int k = 0; k < groups; k++) { float4 d = float4(r[k]) - mean; var += dot(d, d); }
+    float q = rsqrt(var / (4 * groups) + 1e-5f);
+    for (int k = 0; k < groups; k++) v[k] = half4((float4(r[k]) - mean) * q * float4(ln[k]) + float4(ln[groups + k]));
+}
+// Where pixel i of the picture sits in the list of (shifted) 8x8 windows.
+inline uint place(uint i, uint h, uint w, uint shift) {
+    uint r = (i / w + h - shift) % h, c = (i % w + w - shift) % w;
+    return ((r / 8) * (w / 8) + c / 8) * 64 + (r % 8) * 8 + c % 8;
+}
+enum { SPLIT, QUERIES, GELU, FINISH };
+// One layer of the network, 64 of its results per group: the first half of the 1x1 convolution, the
+// query, key and value (sorted by head and window), the wide layer, or the last 1x1 convolution.
+template<int I, int END> kernel void layer(D in, D weight, D bias, D out, D before, constant uint &h, constant uint &w,
+        constant uint &shift, constant uint &parts, uint g [[threadgroup_position_in_grid]]) {
+    const uint first = g / parts * N, from = g % parts * 64, all = parts * 64;
+    multiply<I, 64, true, float>(in + first * I, weight + from * I, [&](uint p, uint c, float v) {
+        const uint i = first + p;
+        c += from;
+        v += bias[c];
+        if (END == SPLIT) out[i * all + c] = half(v);
+        else if (END == QUERIES) out[(c / 32 * h * w + place(i, h, w, shift)) * 32 + c % 32] = half(v);
+        else if (END == GELU) out[i * all + c] = gelu(half(v));
+        else out[i * all + c] = half(v + before[i * all + c]);
+    });
+}
+// A layer of C values and its layernorm: the second half of the 1x1 convolution (Add: attention's last layer).
+template<int I, int C, bool Add> kernel void normed(D in, D weight, D bias, D ln, D t, D n,
+        uint g [[threadgroup_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {
+    threadgroup half r[N * C];
+    const uint first = g * N, skip = Add ? 0 : C;
+    for (int o = 0; o < C; o += 128)
+        multiply<I, 128, true, float>(in + first * I, weight + (skip + o) * I, [&](uint p, uint c, float v) {
+            const uint i = (first + p) * C + o + c;
+            v += bias[skip + o + c];
+            if (Add) v += t[i];
+            t[i] = r[p * C + o + c] = half(v);
+        });
+    LOCAL_BARRIER;
+    threadgroup half4 *own = (threadgroup half4 *)(r + l * C);
+    layernorm(own, own, (device half4 *)ln, C / 4);
+    device half4 *to = (device half4 *)(n + (first + l) * C);
+    for (int k = 0; k < C / 4; k++) to[k] = own[k];
+}
+// Both halves side by side: a + y, and the narrow layer added to t.
+template<int C> kernel void halves(D in, D weight, D bias, D out, D t, D a, D y,
+        uint g [[threadgroup_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {
+    const uint first = g * N, i = (first + l) * C;
+    for (int o = 0; o < C; o += 128)
+        multiply<4 * C, 128, true, float>(in + first * 4 * C, weight + o * 4 * C, [&](uint p, uint c, float v) {
+            c += o;
+            out[(first + p) * 2 * C + C + c] = half(v + bias[c] + t[(first + p) * C + c]);
+        });
+    device half4 *to = (device half4 *)(out + 2 * i), *one = (device half4 *)(a + i), *two = (device half4 *)(y + i);
+    for (int k = 0; k < C / 4; k++) to[k] = one[k] + two[k];
+}
+// Attention: one head of one window.
+template<int C> kernel void attend(D q, D out, D position, constant uint &h, constant uint &w, constant uint &shift,
+        uint g [[threadgroup_position_in_grid]], uint l [[thread_index_in_threadgroup]]) {
+    constexpr uint heads = C / 32;
+    const uint window = g / heads, e = g % heads, wy = window / (w / 8), wx = window % (w / 8);
+    const bool lastRow = shift && wy == h / 8 - 1, lastColumn = shift && wx == w / 8 - 1;
+    threadgroup half m[N * 64];
+    D k = q + ((heads + e) * h * w + window * 64) * 32, v = q + ((2 * heads + e) * h * w + window * 64) * 32;
+    q += (e * h * w + window * 64) * 32;
+    device half4 *bias = (device half4 *)(position + e * 4096);
+    for (uint s = 0; s < 64; s += N) {
+        multiply<32, 64, true, half>(q + s * 32, k, [&](uint p, uint c, half z) { m[p * 64 + c] = z; });
+        LOCAL_BARRIER;
+        // Softmax, a row per thread. In a shifted window on the edge, pixels from the far side don't count.
+        const uint i = s + l;
+        threadgroup half4 *score = (threadgroup half4 *)(m + l * 64);
+        float4 z[16];
+        float top = -INFINITY, sum = 0;
+        for (uint j = 0; j < 16; j++) {
+            z[j] = float4(score[j]) * 0.1767766952966369f + float4(bias[i * 16 + j]);
+            uint4 different = (i ^ (j * 4)) ^ uint4(0, 1, 2, 3);
+            bool4 far = (lastRow & bool4(different & 32)) | (lastColumn & bool4(different & 4));
+            z[j] = select(z[j], float4(-INFINITY), far);
+            top = max(top, max(max(z[j].x, z[j].y), max(z[j].z, z[j].w)));
+        }
+        for (uint j = 0; j < 16; j++) { z[j] = exp(z[j] - top); sum += dot(z[j], float4(1)); }
+        for (uint j = 0; j < 16; j++) score[j] = half4(z[j] / sum);
+        LOCAL_BARRIER;
+        multiply<64, 32, false, half>(&m[0], v, [&](uint p, uint c, half z) {
+            const uint at = s + p;
+            out[(((wy * 8 + at / 8 + shift) % h) * w + (wx * 8 + at % 8 + shift) % w) * C + e * 32 + c] = z;
+        });
+        LOCAL_BARRIER;
+    }
+}
+#define LAYER(NAME, I, END) template [[host_name(NAME)]] kernel void layer<I, END>(D, D, D, D, D, \\
+    constant uint &, constant uint &, constant uint &, constant uint &, uint);
+#define SIZE(C) \\
+LAYER("split" #C, 2 * C, SPLIT) LAYER("queries" #C, C, QUERIES) LAYER("wide" #C, C, GELU) LAYER("finish" #C, 2 * C, FINISH) \\
+template [[host_name("second" #C)]] kernel void normed<2 * C, C, false>(D, D, D, D, D, D, uint, uint); \\
+template [[host_name("mixed" #C)]] kernel void normed<C, C, true>(D, D, D, D, D, D, uint, uint); \\
+template [[host_name("halves" #C)]] kernel void halves<C>(D, D, D, D, D, D, D, uint, uint); \\
+template [[host_name("attend" #C)]] kernel void attend<C>(D, D, D, constant uint &, constant uint &, constant uint &, uint, uint);
+SIZE(128) SIZE(256)
+"""
+
+
+def _by_layer(library, block, x):
+    channels = block.trans_dim
+    h, w = x.shape[2:]
+    body, attention = block.trans_block, block.trans_block.msa
+    ready = block.__dict__.get("_layer_weights")
+    if ready is None:
+        def layer(part):
+            return part.weight.detach().flatten(1).contiguous(), part.bias.detach()
+
+        def norm(part):
+            return torch.cat((part.weight.detach(), part.bias.detach()))
+        ready = block.__dict__["_layer_weights"] = (
+            layer(block.conv1_1), norm(body.ln1), layer(attention.embedding_layer), attention.relative_embedding().contiguous(),
+            layer(attention.linear), norm(body.ln2), layer(body.mlp[0]), layer(body.mlp[2]), layer(block.conv1_2))
+    first, norm1, qkv, position, last, norm2, wide, narrow, final = ready
+    shift, tiles, parts = 0 if attention.type == "W" else 4, h * w // 32, channels // 64
+
+    def picture(c):
+        return torch.empty((1, c, h, w), device=x.device, dtype=x.dtype, memory_format=torch.channels_last)
+
+    def run(name, *values, groups):
+        getattr(library, f"{name}{channels}")(*values, threads=groups * 32, group_size=32)
+    a, out = picture(channels), picture(2 * channels)
+    t, n, o = (x.new_empty(h * w * channels) for _ in range(3))
+    q, m, both = (x.new_empty(h * w * channels * k) for k in (3, 4, 2))
+    run("split", x, *first, a, a, h, w, shift, parts, groups=tiles * parts)
+    run("second", x, *first, norm1, t, n, groups=tiles)
+    run("queries", n, *qkv, q, q, h, w, shift, 3 * parts, groups=tiles * 3 * parts)
+    run("attend", q, o, position, h, w, shift, groups=h * w // 64 * (channels // 32))
+    run("mixed", o, *last, norm2, t, n, groups=tiles)
+    y = block.conv_block(a).contiguous(memory_format=torch.channels_last)
+    run("wide", n, *wide, m, m, h, w, shift, 4 * parts, groups=tiles * 4 * parts)
+    run("halves", m, *narrow, both, t, a, y, groups=tiles)
+    run("finish", both, *final, out, x, h, w, shift, 2 * parts, groups=tiles * 2 * parts)
+    return out
+
+
 def _matrix_units():
     """Apple M5 or later."""
     try:
@@ -683,6 +866,11 @@ def _matrix_units():
 @lru_cache(maxsize=1)
 def _window_kernels():
     return _checked_kernels(_WINDOW_SOURCE, _by_window) if _matrix_units() else None
+
+
+@lru_cache(maxsize=1)
+def _deep_kernels():
+    return _checked_kernels(_DEEP_SOURCE, _by_layer, DEEP_SIZES) if _matrix_units() else None
 
 
 class SCUNet(nn.Module):
