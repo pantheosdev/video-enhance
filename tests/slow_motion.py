@@ -113,7 +113,10 @@ class SlowMotion(unittest.TestCase):
         self.assertEqual(info[0]["avg_frame_rate"], "30/1")      # half the pictures are real, not a quarter
         self.assertEqual(len(pics), 240)
         at = self.places(pics)
-        self.assertLess(np.abs(at[:236] - at[0] - np.arange(236)).max(), 1.0)
+        # The bar at 1 s counts as a scene change, so the picture just before it is held, one step behind.
+        off = np.abs(at[:236] - at[0] - np.arange(236))
+        self.assertLess(off[119], 1.1)
+        self.assertLess(np.delete(off, 119).max(), 0.25)
 
     def test_normal_speed_job_is_the_same_as_before(self):
         args = enhance.parse_args(["x.mp4"])

@@ -359,3 +359,7 @@ Upscaling has a new choice, Rebuild. Several videos can be dropped at once, and 
 ## 1.17.0 build 32, 22 December
 
 The app is unchanged apart from its version. The tips, controls, queue and recovery checks pass.
+
+## 1.18.0 build 33, 22 December
+
+The progress line names the making of in-between frames. Otherwise only the version changed. The tips, controls, queue and recovery checks pass.

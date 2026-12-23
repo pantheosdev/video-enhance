@@ -681,7 +681,7 @@ final class Studio: ObservableObject {
     // part. Keep stage progress separate from verified whole-part progress.
     func updateStage(_ line:String) {
         let labels = [("combining: frame ","Combining frames"), ("clean-up: frame ","Cleanup"), ("upscaler: frame ","Upscaling"),
-                      ("video upscaler: frame ","Upscaling"),
+                      ("video upscaler: frame ","Upscaling"), ("motion: frame ","Making in-between frames"),
                       ("faces: looking for faces ","Finding faces"), ("faces: frame ","Repairing faces")]
         for (prefix, title) in labels where line.hasPrefix(prefix) {
             let numbers = line.dropFirst(prefix.count).prefix { $0.isNumber || $0 == "/" }.split(separator:"/")

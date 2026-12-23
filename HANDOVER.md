@@ -399,3 +399,15 @@ Tests: tests/rebuild_mode.py, tests/second_review.py (test_chapters_and_timecode
 Tests: tests/black_bars.py, tests/quick_start.py.
 
 Looked at and left: Apple's own phone tags (device, place, local recording date). ffmpeg can write them into an mp4, but AVFoundation doesn't read them back, so Photos would gain nothing. The ordinary recording date (creation_time) is kept, and that is the one that sorts the export.
+
+## 1.18.0 build 33, 22 December: RIFE 4.25 for in-between frames
+
+In-between frames now come from RIFE 4.25 instead of 4.6, in every export that adds frames, except where Faster uses Apple's way. The installed ncnn program is from 2022 and can't load the newer model, so `rife.py` reads the two model files and runs the layers in PyTorch, at half precision, in the worker that keeps the other networks loaded. With the 4.6 files it gives the program's own pictures (63 dB), which is how it was checked.
+- Seven clips with real frames taken out and made again: 4.25 was closer in 13 of 14 comparisons (35.5 against 35.1 dB with every 2nd frame made, 32.0 against 31.6 with 3 of 4). Most on fast motion: 30.3 against 28.0 dB on the hardest clip, with fewer torn edges. Calm video looks the same. A very fast wipe still smears.
+- Whole exports: 35 s against 34 at 720p to 1080p, 17 s against 19 at 4K. The model alone: 0.03 s a frame at 720p, 0.07 at 1080p.
+- A real frame is passed on untouched, and frames need no padding step first.
+- The choice is saved with the job (`state["rife_new"]`): one begun before 1.18 goes on with 4.6. If the model is missing, 4.6 is used. If it fails, 4.6 takes over for the rest of the video, and the export says so.
+- `can_defer_motion_crop` is off while the newer model or Apple's way is in use: a failure in the middle of a part would have mixed frames of two sizes.
+- Files: tools/rife/rife-v4.25 (11 MB, MIT), fetched by install.sh at a fixed version with checksums.
+
+Tests: tests/newer_rife.py.

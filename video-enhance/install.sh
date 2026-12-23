@@ -14,6 +14,10 @@ ESR_URL="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/reale
 ESR_SHA="e0ad05580abfeb25f8d8fb55aaf7bedf552c375b5b4d9bd3c8d59764d2cc333a"
 RIFE_URL="https://github.com/nihui/rife-ncnn-vulkan/releases/download/20221029/rife-ncnn-vulkan-20221029-macos.zip"
 RIFE_SHA="4a63a1f3c9c715773c57d2ee51df1b315ed20cd6c63103e45c483ecc4400b595"
+# The newer RIFE 4.25 model, run by rife.py (11 MB, MIT). Without it the program above makes the frames.
+RIFE_NEW_URL="https://raw.githubusercontent.com/TNTwise/rife-ncnn-vulkan/13338e38debe2e400b3eeecf6792312d01a692f9/models/rife-v4.25"
+RIFE_NEW_PARAM="6ba231fb00e4ae82b120f938d9b2df91db32fbf322bd110f29450efaf61848d6"
+RIFE_NEW_BIN="10de487a095e61cb2971c39e3b5e17005a70fba6201c77fb96e063f4423b583f"
 CF_REPO="https://github.com/sczhou/CodeFormer.git"
 CF_COMMIT="b33cc7d639d6545bfcccc7e0bc6ae51f24e79c2b"
 CF_REL="https://github.com/sczhou/CodeFormer/releases/download/v0.1.0"
@@ -86,7 +90,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
 fi
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py enhance.sh; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py rife.py enhance.sh; do
   [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
 done
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
@@ -180,6 +184,13 @@ if [ ! -x "$TOOLS/rife/rife-ncnn-vulkan" ] || [ ! -f "$TOOLS/rife/rife-v4.6/flow
 fi
 ok "Motion tool unpacked"
 
+mkdir -p "$TOOLS/rife/rife-v4.25"
+if ! download_optional "$RIFE_NEW_URL/flownet.param" "$TOOLS/rife/rife-v4.25/flownet.param" "$RIFE_NEW_PARAM" \
+   || ! download_optional "$RIFE_NEW_URL/flownet.bin" "$TOOLS/rife/rife-v4.25/flownet.bin" "$RIFE_NEW_BIN"; then
+  info "Couldn't download the newer motion model. Everything works, with the older one."
+  info "To try again later, run install.sh again."
+fi
+
 # These come from GitHub, not the App Store. Downloads made by curl normally have no
 # "quarantine" flag, but clear it anyway so macOS doesn't block them.
 chmod +x "$TOOLS/realesrgan/realesrgan-ncnn-vulkan" "$TOOLS/rife/rife-ncnn-vulkan"
@@ -250,7 +261,7 @@ if ! "$VENV/bin/python" -m pip install -q "${TESTED[@]}" 2>/dev/null; then
 fi
 ok "Python packages installed"
 
-FILES="enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py enhance.sh README.md"
+FILES="enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py rife.py enhance.sh README.md"
 if [ "$HERE" != "$INSTALL_DIR" ]; then
   # Copy everything first, so a failed copy never leaves a mix of old and new files
   for f in $FILES; do

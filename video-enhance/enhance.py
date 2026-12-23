@@ -36,6 +36,7 @@ ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
 ESR_MODELS = TOOLS / "realesrgan" / "models"
 RIFE_BIN = TOOLS / "rife" / "rife-ncnn-vulkan"
 RIFE_MODEL = TOOLS / "rife" / "rife-v4.6"
+RIFE_NEW = TOOLS / "rife" / "rife-v4.25"     # run by rife.py; the program above is the backup
 MOTION_BIN = TOOLS / "faster" / "motion"    # Apple's in-between frames, for Faster (macOS 15.4)
 STEADY_BIN = TOOLS / "faster" / "steady"      # Apple's noise filter over time, for Combine frames (macOS 26)
 CODEFORMER = TOOLS / "CodeFormer"
@@ -78,7 +79,7 @@ REBUILD_WEIGHTS = TOOLS / "rebuild"      # Rebuild (rebuild.py): wan.safetensors
 REBUILD_MEMORY = 20e9    # bytes the Mac needs: the networks and their work take 12 to 16 GB
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
-INITIAL_BACKENDS = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "vsr": False,
+INITIAL_BACKENDS = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "rife_new": None, "vsr": False,
             "restore_cpu": False, "esr_torch": os.environ.get("ENHANCE_NO_TORCH_UPSCALE") == "1",
             "esr_cpu": False}
 FALLBACK = INITIAL_BACKENDS.copy()
@@ -1983,6 +1984,9 @@ def image_worker_main():
         elif stage == "rebuild":
             import rebuild
             rebuild.process(argv, models)
+        elif stage == "motion":
+            import rife
+            rife.process(argv, models)
         else:
             helper = {"cleanup": restore, "upscale": upscale_esr}[stage]
             process_image_part(stage, argv, helper, models, boundary)
@@ -2497,6 +2501,22 @@ def link_or_copy(a, b):
         shutil.copyfile(a, b)
 
 
+def newer_rife(indir, numframe, segout):
+    """RIFE 4.25 (rife.py) in the worker that keeps the AI loaded. True if it made every frame."""
+    worker = FALLBACK["rife_new"]
+    if worker is None or FALLBACK["rife"]:
+        return False
+    log(f"\nRIFE 4.25: {indir} -> {numframe} frames")
+    with open(LOG, "a") as lf:
+        if worker.run("motion", [str(indir), str(segout), numframe, str(RIFE_NEW)], lf, segout, numframe):
+            return True
+    say("      motion: the newer AI had a problem, using the older one for the rest of this video…")
+    FALLBACK["rife_new"] = None
+    shutil.rmtree(segout, ignore_errors=True)
+    segout.mkdir()
+    return False
+
+
 def rife_run(indir, numframe, workdir, defer_crop=False):
     """Runs RIFE on a folder of frames numbered from 1 and returns its output frames
     (numframe of them, evenly spaced from the first frame towards the last)."""
@@ -2518,6 +2538,8 @@ def rife_run(indir, numframe, workdir, defer_crop=False):
         say("      motion: the quicker way isn't available for this video, using the standard one.")
         shutil.rmtree(segout, ignore_errors=True)
         segout.mkdir()
+    if newer_rife(indir, numframe, segout):
+        return frame_files(segout)          # already at the real size
     PW, PH = -(-W // RIFE_STEP) * RIFE_STEP, -(-H // RIFE_STEP) * RIFE_STEP
     padded = (PW, PH) != (W, H)
     rife_in = indir
@@ -2584,6 +2606,9 @@ def aligned_motion(files, start, ratio, count, segin, workdir, defer_crop=False)
 def can_defer_motion_crop(chunk, pos, width, height):
     """Crop once at encode when every scene comes from padded RIFE output."""
     if pos is not None or (width % RIFE_STEP == 0 and height % RIFE_STEP == 0):
+        return False
+    # The newer AI and Apple's way give the real size. If one fails partway, the older program must match it.
+    if FALLBACK["rife_new"] is not None or (FALLBACK.get("apple_motion") and width * height >= MOTION_PIXELS):
         return False
     # A one-frame scene is copied directly, so its size would differ from
     # interpolated frames. Only the last scene can use a lookahead frame.
@@ -3923,6 +3948,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "apple_motion" not in state:
         state["apple_motion"] = bool(getattr(args, "faster", False) and not state["done"] and MOTION_BIN.exists())
     FALLBACK["apple_motion"] = state["apple_motion"]
+    # RIFE 4.25 (1.18). Saved once as well.
+    if "rife_new" not in state:
+        state["rife_new"] = not state["done"] and all((RIFE_NEW / f"flownet.{k}").is_file() for k in ("param", "bin"))
+    FALLBACK["rife_new"] = both_networks if state["rife_new"] else None
     if state["apple_motion"] and motion and (ratio != 1 or plan.get("fill_gaps")) and W * H >= MOTION_PIXELS:
         # The first time at each size macOS needs about 20 seconds. Let that pass during the clean-up.
         subprocess.Popen([str(MOTION_BIN), "prepare", str(W), str(H)], stdin=subprocess.DEVNULL,
@@ -4095,6 +4124,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 if defer:
                     filters = f"crop={W}:{H}:0:0,format=rgb24," + filters
                 timer.add("motion", tk)
+                if state["rife_new"] and FALLBACK["rife_new"] is None:
+                    state["rife_new"] = False
+                    save_state()
                 shutil.rmtree(cur, ignore_errors=True)
                 cur = tmp / "interp"
             else:
