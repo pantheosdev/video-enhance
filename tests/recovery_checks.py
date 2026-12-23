@@ -224,11 +224,11 @@ class DamagedSourceTests(Base):
         subs.write_text("1\n00:00:00,500 --> 00:00:01,500\nHello\n")
         ff("-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=3", "-f", "lavfi", "-i", "sine=d=8", "-f", "lavfi", "-i", "sine=f=900:d=3",
            "-i", subs, "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", src)
-        expected = ("has 2 sound tracks", "sound goes on for 5.0s after", "has subtitles")
+        expected = ("sound goes on for 5.0s after",)
         for mode in (PLAIN, ["--evidence", "--res", "720"]):
             self.export(*mode, "--overwrite", src)
             report = (self.root / "clip_enhanced.summary.txt").read_text()
-            self.assertIn("3 item(s) to review", report)
+            self.assertIn("1 item(s) to review", report)
             for text in expected:
                 self.assertIn(text, report)
         plan = self.export(*PLAIN, "--dry-run", src)

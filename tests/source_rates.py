@@ -62,9 +62,10 @@ class SourceRateTests(unittest.TestCase):
                 self.assertEqual(self.audio_hashes("tracks.mp4", marked), self.audio_hashes("out.mp4"))
                 data = json.loads(self.run_tool("ffprobe", "-v", "error", "-select_streams", "a",
                                                 "-show_entries", "stream=start_time,duration", "-of", "json", "out.mp4"))
-                audio, = data["streams"]
-                self.assertAlmostEqual(float(audio["start_time"]), 0)
-                self.assertAlmostEqual(float(audio["duration"]), 2)
+                self.assertEqual(len(data["streams"]), 2)       # the main one first, then the other
+                for audio in data["streams"]:
+                    self.assertAlmostEqual(float(audio["start_time"]), 0)
+                    self.assertAlmostEqual(float(audio["duration"]), 2)
 
 
 if __name__ == "__main__":

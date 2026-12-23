@@ -371,3 +371,7 @@ The app is unchanged apart from its version. The tips, controls, queue and recov
 ## 1.19.1 build 35, 22 December
 
 The app is unchanged apart from its version. The tips, controls, queue and recovery checks pass.
+
+## 1.20.0 build 36, 22 December
+
+The app is unchanged apart from its version. The tips, controls, queue and recovery checks pass.

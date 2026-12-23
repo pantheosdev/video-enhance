@@ -433,3 +433,14 @@ Tests: tests/near_repeats.py.
 Both were found by the "Long video worked on in several parts" step on GitHub, which the local tests didn't have. They do now.
 
 Tests: tests/second_review.py (test_small_things_that_move, test_thin_moving_bar_is_filled, test_busy_picture_at_25, test_shape_on_a_plain_ground_glides), tests/newer_rife.py.
+
+## 1.20.0 build 36, 22 December: other sound tracks and subtitles are kept
+
+Until now an export held one sound track and no subtitles, with a notice. `prepare_tracks` puts every other sound track (as AAC) and every text subtitle in a file of its own, on the clock of the finished video (previews, slow motion, a picture that starts late), and `track_options` joins them in with their language, name and marks. They are not cleaned or levelled.
+- A file with one sound track and no subtitles is put together with the same command as before.
+- A track that fails is left out and reported; if the joining fails, it is done again without them. They never cost the export.
+- Not kept, and reported: subtitles that are pictures (PGS, DVD) and sound that ffmpeg can't read (Apple's spatial sound, APAC). ASS subtitles lose their styling in MP4.
+
+Tests: tests/more_tracks.py. tests/recovery_checks.py expects one notice where there were three, tests/source_rates.py two sound tracks.
+
+RIFE 4.25 was looked at once more: the chip, half precision and the processor give the same places, and even at exactly halfway it is far behind 4.6 on plain grounds once shapes move more than about 24 pixels. Not used.

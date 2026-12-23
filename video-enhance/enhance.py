@@ -2869,6 +2869,16 @@ def encode_evidence(prep, start, count, fps, size, matrix, crf, out, hevc10=Fals
         encode(inputs, count, fps, filters, crf, out, colour)
 
 
+def audio_stretch(slow):
+    """Slow motion: the sound is slowed with the picture, at the same pitch."""
+    return ("" if slow == 1 else f",rubberband=tempo={1 / slow}" if have_filter("rubberband")
+            else ",atempo=0.5" * round(math.log2(slow)))
+
+
+def audio_sync(lead, slow=1):
+    return f"aresample=async=1:first_pts=0,atrim=start={lead:.4f},asetpts=PTS-STARTPTS" + audio_stretch(slow)
+
+
 def process_audio(src, plan, window, workdir):
     aplan = plan["audio"]
     out = workdir / "audio.m4a"
@@ -2884,11 +2894,9 @@ def process_audio(src, plan, window, workdir):
     # Line the sound up with the first picture: fill a late start with silence, drop sound
     # from before the picture starts, and pad the end so it is never shorter than the picture
     # (the final join cuts it to the picture's exact length).
-    sync = f"aresample=async=1:first_pts=0,atrim=start={lead:.4f},asetpts=PTS-STARTPTS"
+    sync = audio_sync(lead)
     slow = plan.get("slow", 1)
-    # Slow motion: the sound is slowed with the picture, at the same pitch
-    stretch = ("" if slow == 1 else f",rubberband=tempo={1 / slow}" if have_filter("rubberband")
-               else ",atempo=0.5" * round(math.log2(slow)))
+    stretch = audio_stretch(slow)
     if not aplan["clean"]:
         sync += stretch
         if lead < 0.001 and aplan["copy"]:
@@ -3344,14 +3352,113 @@ def stream_length(stream):
     return length
 
 
+TEXT_SUBTITLES = {"subrip", "srt", "ass", "ssa", "mov_text", "webvtt", "text"}
+
+
+def more_tracks(info, plan, args):
+    """The other sound tracks and the subtitles that an MP4 or MOV can hold, and how many it can't."""
+    streams = info["streams"]
+    main = (plan["audio"] or {}).get("index")
+    sounds = [] if args.no_audio or main is None else [s for s in streams if s.get("codec_type") == "audio" and s.get("index") != main]
+    titles = [s for s in streams if s.get("codec_type") == "subtitle"]
+    keep = ([s for s in sounds if s.get("codec_name") not in (None, "", "none", "unknown") and s.get("channels")],
+            [s for s in titles if s.get("codec_name") in TEXT_SUBTITLES])
+    return *keep, len(sounds) - len(keep[0]), len(titles) - len(keep[1])
+
+
+def lost_tracks(sounds, titles):
+    """Notices for the ones that can't be kept."""
+    found = []
+    if sounds:
+        found.append(f"{sounds} other sound track{'s' * (sounds > 1)} can't be kept and {'are' if sounds > 1 else 'is'} not in this export.")
+    if titles:
+        found.append(f"{titles} subtitle track{'s' * (titles > 1)} can't be kept and {'are' if titles > 1 else 'is'} not in this export.")
+    return found
+
+
+def shift_titles(text, start, slow, end):
+    """Subtitles (SRT) on the clock of the finished video: a preview starts later, slow motion runs longer."""
+    clock = r"(\d+):(\d\d):(\d\d)[,.](\d{3})"
+    cues = list(re.finditer(rf"^(?:\d+[ \t]*\n)?{clock} --> {clock}.*$", text.replace("\r", ""), re.M))
+    text, out = text.replace("\r", ""), []
+
+    def stamp(s):
+        ms = round(s * 1000)
+        return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+    for i, m in enumerate(cues):
+        n = [int(x) for x in m.groups()]
+        a, b = ((h * 3600 + mi * 60 + s + ms / 1000 - start) * slow for h, mi, s, ms in (n[:4], n[4:]))
+        a, b = max(a, 0.0), min(b, end)
+        words = text[m.end():cues[i + 1].start() if i + 1 < len(cues) else len(text)].strip("\n")
+        if b - a > 0.001 and words.strip():
+            out.append(f"{len(out) + 1}\n{stamp(a)} --> {stamp(b)}\n{words}\n")
+    return "\n".join(out)
+
+
+def prepare_tracks(src, info, plan, window, args, workdir, length):
+    """The other sound tracks and the subtitles, each in a file of its own and on the finished video's clock.
+    They are never cleaned. One that can't be read is left out and reported; it must not cost the export."""
+    sounds, titles, _, _ = more_tracks(info, plan, args)
+    slow, lead = plan.get("slow", 1), float(window.get("v_lead") or 0.0)
+    kept, failed = [], {"audio": 0, "subtitle": 0}
+    for s in sounds + titles:
+        kind = s["codec_type"]
+        made = workdir / f"track_{s['index']}.{'m4a' if kind == 'audio' else 'srt'}"
+        try:
+            if kind == "audio":
+                base = ["ffmpeg", "-hide_banner", "-nostats", "-y", *seek_to(window["start"]), "-i", src]
+                if window["limited"]:
+                    base += ["-t", f"{window['dur'] * slow + lead:.3f}"]
+                channels = int(s["channels"])
+                run(base + ["-map", f"0:{s['index']}", "-vn", "-af", audio_sync(lead, slow) + ",apad=pad_dur=3", "-c:a", "aac",
+                            "-b:a", "128k" if channels == 1 else f"{max(192, 64 * channels)}k", made], "Keeping another sound track")
+                if not any(x.get("codec_type") == "audio" for x in ffprobe(made)["streams"]):
+                    raise Stop("empty")
+            else:
+                run(["ffmpeg", "-hide_banner", "-nostats", "-y", "-i", src, "-map", f"0:{s['index']}", "-c:s", "srt", made], "Keeping the subtitles")
+                text = shift_titles(made.read_text("utf-8", "replace"), window["start"] + lead, slow, length)
+                if not text:
+                    continue            # nothing is said in this part of the video
+                made.write_text(text, "utf-8")
+        except (Stop, OSError, ValueError):
+            failed[kind] += 1
+            continue
+        kept.append((kind, s, made))
+    return kept, failed
+
+
+def sound_end(end):
+    """MP4 uses the last packet duration to trim encoder padding. A plain
+    -t drops later packets but can keep a fraction of an extra block."""
+    return f"setts=duration='if(gt(DURATION,0),max(1,min(DURATION,round({end:.9f}/TB)-PTS)),DURATION)'"
+
+
+def track_options(kept, first_input, sounds_before, length):
+    """FFmpeg's options for joining them in."""
+    at, count, inputs = {"audio": sounds_before, "subtitle": 0}, 0, []
+    cmd = ["-disposition:a:0", "default"] if sounds_before and any(k == "audio" for k, *_ in kept) else []
+    for kind, s, made in kept:
+        letter, n = kind[0], at[kind]
+        inputs += ["-i", made]
+        cmd += ["-map", f"{first_input + count}:0", f"-c:{letter}:{n}", "copy" if kind == "audio" else "mov_text"]
+        if kind == "audio":
+            cmd += [f"-bsf:a:{n}", sound_end(length)]
+        tags, how = s.get("tags") or {}, s.get("disposition") or {}
+        for key, value in (("language", tags.get("language")), ("title", tags.get("title")), ("handler_name", tags.get("title") or tags.get("handler_name"))):
+            if value:
+                cmd += [f"-metadata:s:{letter}:{n}", f"{key}={value}"]
+        marks = [d for d in ("default", "forced", "hearing_impaired", "visual_impaired", "comment") if how.get(d) and not (kind == "audio" and d == "default")]
+        cmd += [f"-disposition:{letter}:{n}", "+".join(marks) or "0"]
+        at[kind] += 1
+        count += 1
+    return inputs, cmd
+
+
 def left_out(info, plan, window, args, picture_end):
     """Parts of the source that the finished video won't have, so nothing disappears unannounced."""
     found = []
-    kinds = [s.get("codec_type") for s in info["streams"]]
-    sounds = kinds.count("audio")
+    sounds = any(s.get("codec_type") == "audio" for s in info["streams"])
     if sounds and not args.no_audio:
-        if sounds > 1:
-            found.append(f"The source has {sounds} sound tracks. Only one is in this export.")
         used = next((s for s in info["streams"] if s.get("index") == (plan["audio"] or {}).get("index")), None)
         length = stream_length(used) if used else None
         if length and picture_end is not None and not window["limited"]:
@@ -3360,9 +3467,7 @@ def left_out(info, plan, window, args, picture_end):
             after = (0.0 if begins is None else begins - zero) + length - picture_end
             if after > 1:
                 found.append(f"The sound goes on for {fmt_time(after)} after the picture ends. That part is left out.")
-    if "subtitle" in kinds:
-        found.append("The source has subtitles. They are not in this export.")
-    return found
+    return found + lost_tracks(*more_tracks(info, plan, args)[2:])
 
 
 def missing_picture(vs, picture_start, window, n_frames, base):
@@ -3725,6 +3830,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     omitted = left_out(info, plan, window, args, None if length is None else picture_start + length)
     for n in omitted:
         step("⚠ " + n)
+    others = more_tracks(info, plan, args)
+    if others[0] or others[1]:
+        step("kept as they are: " + " and ".join(f"{len(x)} {name}{'s' * (len(x) > 1)}" for x, name in
+                                                    ((others[0], "other sound track"), (others[1], "subtitle track")) if x))
     cl = plan.get("cleanup") or {}
     bpp = a.get("bpp")
     squeeze = f", {bpp:.3f} bits per pixel" if bpp else ""
@@ -4287,20 +4396,19 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     marks = chapter_file(info, window["start"], vid_len, plan.get("slow", 1), work / "chapters.txt")
     if marks:
         cmd += ["-f", "ffmetadata", "-i", marks]
+    inputs_end = len(cmd)
     cmd += ["-map_chapters", str(3 if separate_audio else 2) if marks else "-1", "-map", "0:v:0"]
     if audio:
         stream = "1:a:0" if separate_audio else f"1:{plan['audio']['index']}"
         cmd += ["-map", stream, "-c:a", "copy"]
     if audio:
-        # MP4 uses the last packet duration to trim encoder padding. A plain
-        # -t drops later packets but can keep a fraction of an extra block.
         end = vid_len
         if not separate_audio:
             original = next(s for s in info["streams"] if s["index"] == plan["audio"]["index"])
             original_duration = finite(original.get("duration"))
             if original_duration and original_duration > 0:
                 end = min(end, original_duration)
-        cmd += ["-bsf:a", f"setts=duration='if(gt(DURATION,0),max(1,min(DURATION,round({end:.9f}/TB)-PTS)),DURATION)'"]
+        cmd += ["-bsf:a", sound_end(end)]
     # Some FFmpeg builds lose the encoder's primaries and transfer tags.
     # Set the video VUI on the final stream, including resumed older parts.
     sd = args.evidence and a["matrix"] == "bt601"
@@ -4320,7 +4428,21 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     cmd += ["-map_metadata", "2" if separate_audio else "1", "-c:v", "copy", "-t", f"{vid_len:.6f}", "-movflags", "+faststart",
             "-video_track_timescale", str(timescale(out_fps)),
             "-metadata", "comment=Enhanced with enhance.sh (SCUNet, RealBasicVSR, Real-ESRGAN, RIFE, CodeFormer, ffmpeg)", tmp_out]
-    run(cmd, "Putting the video and sound together")
+    kept, failed = prepare_tracks(src, info, plan, window, args, work, vid_len)
+    if kept:
+        more, options = track_options(kept, 2 + separate_audio + bool(marks), 1 if audio else 0, vid_len)
+        try:
+            run(cmd[:inputs_end] + more + cmd[inputs_end:-1] + options + [tmp_out], "Putting the video and sound together")
+            made = [s.get("codec_type") for s in ffprobe(tmp_out)["streams"]]
+            if any(made.count(k) != sum(k == x for x, *_ in kept) + (k == "audio" and bool(audio)) for k in failed):
+                raise Stop("missing tracks")
+        except Stop:
+            for kind, *_ in kept:
+                failed[kind] += 1
+            kept = []
+    if not kept:
+        run(cmd, "Putting the video and sound together")
+    omitted += lost_tracks(failed["audio"], failed["subtitle"])
     expected = math.ceil(n_frames * ratio)
     if total_frames != expected:
         raise Stop("Joined video is incomplete. The destination was left untouched.")
