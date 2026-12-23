@@ -444,3 +444,9 @@ Until now an export held one sound track and no subtitles, with a notice. `prepa
 Tests: tests/more_tracks.py. tests/recovery_checks.py expects one notice where there were three, tests/source_rates.py two sound tracks.
 
 RIFE 4.25 was looked at once more: the chip, half precision and the processor give the same places, and even at exactly halfway it is far behind 4.6 on plain grounds once shapes move more than about 24 pixels. Not used.
+
+## 1.20.1 build 37, 23 December: videos whose light changes stopped with "name 'wts' is not defined"
+
+Since 1.17.0 every video with a lasting lighting change (a lamp, day to night) stopped while it was being measured, in `light_phases`: the brightness weights had moved into an inner function and were still needed outside it. Found by the user. No test had a video with such a change.
+
+Tests: tests/lighting.py. It also checks that no function in any engine file reads a name that nothing defines, which would have caught this one.

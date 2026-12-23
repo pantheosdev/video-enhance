@@ -1085,11 +1085,11 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
     cmd = ["ffmpeg", "-v", "error"] + apple_decoder(vs) + whole["in"] + ["-i", str(src), "-map", f"0:{vs['index']}", "-vf", ",".join(vf),
                                                                          "-f", "rawvideo", "-"]
     lvl = []
+    wts = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
     def levels():
         log("\n$ " + " ".join(cmd))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        wts = np.array([0.2126, 0.7152, 0.0722], np.float32)
         size = w * h * 3
         while len(buf := proc.stdout.read(size)) == size:
             lum = np.frombuffer(buf, np.uint8).reshape(-1, 3).astype(np.float32) @ wts / 255.0
