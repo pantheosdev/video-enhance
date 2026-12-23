@@ -926,6 +926,9 @@ def faces_from_source(plan):
     return a["noise"] < 6
 
 
+EVEN_WHITE, EVEN_MID, EVEN_MOST = 0.09, 0.42, 0.55      # weak but even light: see tone_plan
+
+
 def tone_plan(a, cleaned=False, auto_grain=True):
     """One fixed brightness curve for the whole clip, or None if the clip isn't dark.
     Aims for a natural night look: people and surroundings readable, blacks still
@@ -938,12 +941,18 @@ def tone_plan(a, cleaned=False, auto_grain=True):
     if mid >= 0.35 or p90 >= LIT_P90[1]:
         return None                          # not dark, or a lit scene with dark things in it
     black = min(max(lo * 0.6, 0.0), 0.08)    # soft: the darkest detail isn't cut to pure black
-    white = min(max(hi, black + 0.30), 1.0)
+    # Lamps in a night scene are far brighter than the rest. Where a tenth of the picture is nearly as bright as its
+    # brightest point, the light was only too weak: white things were white, and grey ones made it look flat
+    # Only with the grain that weak light gives, so clean dark drawings and dark pictures made on purpose stay as they were
+    even = min(max((p90 / max(hi, 1e-3) - 0.6) / 0.12, 0.0), 1.0) if cleaned else 0.0
+    even *= min(max((0.35 - mid) / 0.10, 0.0), 1.0) * min(max(a.get("dark_grain", 0.0) / GRAIN_DARK - 0.5, 0.0) * 2, 1.0)
+    white = min(max(hi, black + 0.30 - EVEN_WHITE * even), 1.0)
     span = white - black
     m = (mid - black) / span
     # Night should still look like night: aim lower the darker it was. Between 0.25 and
     # 0.35 the lift fades out, so a slightly darker clip never ends up brighter.
     target = 0.32 if mid < 0.18 else 0.34
+    target += (EVEN_MID - target) * even
     if mid > 0.25:
         target = target + (mid - target) * min((mid - 0.25) / 0.10, 1.0)
     target = max(target, mid)
@@ -953,10 +962,11 @@ def tone_plan(a, cleaned=False, auto_grain=True):
     top = min(top, cap * span)              # a plain stretch mustn't multiply noise more than about 4.5x
     # A dim indoor clip may go a little brighter than a night clip by stretching alone
     allow = target if mid < 0.18 else max(target, 0.42)
+    allow += max(EVEN_MOST - allow, 0.0) * even
     if m * top >= target:                    # stretching alone is enough: no extra curve
         k = 0.0
         if m * top > allow:                  # too bright: lower the top instead of over-brightening
-            top = max(allow / max(m, 1e-3), 0.6)
+            top = min(top, max(allow / max(m, 1e-3), 0.6))
     else:
         k = solve_lift(m, target / top)
     # Cap the gain in the deepest shadows (curve slope x stretch x top) at about 4.5x,
@@ -978,7 +988,7 @@ def tone_plan(a, cleaned=False, auto_grain=True):
          "sat": round(sat, 3), "chroma_blur": 1.5 if gain > 2 else 0.0,
          "mid_before": round(mid, 3), "mid_after": round(mid_after, 3)}
     if cleaned:
-        t["colour"] = 0.75
+        t["colour"] = 0.85
         if a.get("dark_grain", 0.0) >= GRAIN_DARK and mid_after >= 1.8 * mid:
             t["clean_at"] = round(min(2.0, max(1.0, 0.9 / white)), 3)
     # Restrict extra grain cleanup to steep lifts of genuinely dark, noisy footage.
@@ -1068,12 +1078,13 @@ def setting_suggestions(plan, args):
     if args.denoise == "auto":
         # Reuse the planner, including its codec and compression safeguards.
         _, level = automatic_cleanup(a, *plan["src_size"], not args.no_color, plan.get("tone_phases"))
+        advise = not hasattr(args, "combine")        # not to somebody who has already decided
         if level == "off":
             reason = "The sample shows little damage. Skipping AI cleanup saves time and protects texture."
         elif a["noise"] >= 3.5 or a.get("grain", 0.0) >= GRAIN_FULL:
-            reason = ("The sample is noisy. Check hair and fine edges for smoothing." if plan.get("combine") else
+            reason = ("The sample is noisy. Check hair and fine edges for smoothing." if plan.get("combine") or not advise else
                       "The sample is noisy. Combine frames may recover detail. Check hair and fine edges.")
-        elif (a["noise"] >= 2.5 and a["l_mid"] < 0.12 or plan.get("worn")) and not plan.get("combine"):
+        elif (a["noise"] >= 2.5 and a["l_mid"] < 0.12 or plan.get("worn")) and not plan.get("combine") and advise:
             # Brightening makes this noise far more visible than it measures now
             reason = "The picture is very dark and noisy. Combine frames may recover detail."
         elif block_score(a) >= 1.6:
@@ -1649,8 +1660,15 @@ def build_plan(src, info, args, window):
     # Keep older checkpoints on their original detector geometry across parts.
     if plan["faces"]:
         plan["eye_spacing"] = True
-    if getattr(args, "combine", False) and combine_problem(plan) is None:
+    # Cleaned of strong grain, the video's own detail is weak and the limit on the AI's holds back the right detail too.
+    # Against the real picture: half free +0.8 dB (old film) and +0.9 (tape), a third free +0.2 in the dark
+    if plan["worn"] and str(plan["ai_model"]).startswith("realesrgan"):
+        plan["ai_share"] = 0.5 if a.get("grain", 0.0) >= GRAIN_FULL else 0.3
+    # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Not in Faster, which it would slow down
+    if getattr(args, "combine", plan["worn"] and not getattr(args, "faster", False)) and combine_problem(plan) is None:
         plan["combine"] = True
+        if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"]:
+            plan["combine_grain"] = max(a.get("grain", 0.0), a.get("dark_grain", 0.0))
     return plan
 
 
@@ -1840,7 +1858,7 @@ class SteadyStopped(Exception):
     """Apple's noise filter gave up; the frames can still be combined without it."""
 
 
-def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False):
+def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0):
     """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py).
     steady: then through Apple's noise filter, which takes out more of the flicker."""
     import combine
@@ -1880,7 +1898,7 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
                 yield planes
         done = 0
         try:
-            for planes in combine.stream(frames(), repeats):
+            for planes in combine.stream(frames(), repeats, grain):
                 for p in planes:
                     target.stdin.write(np.clip(p * 4 + 0.5, 0, 1023).astype("<u2").tobytes())
                 done += 1
@@ -2242,7 +2260,7 @@ def upscale_torch_esr(indir, outdir, n, weights, scale, device="mps", images=Non
         width, height, mix, free = fit
         cmd += ["--fit", str(width), str(height), "--mix", str(mix)]
         if free:
-            cmd.append("--free")
+            cmd += ["--free", str(float(free))]
     log("\n$ " + " ".join(cmd))
     with open(LOG, "a") as lf:
         if images is not None:
@@ -2416,6 +2434,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             remove_tree(outdir)
             return False
         job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
+        if plan.get("ai_share"):
+            job["free"] = plan["ai_share"]
         if FALLBACK.get("units"):
             clean = bool(c.get("strength"))
             job["units"], job["share"] = True, faster.LIGHT_SHARE["half" if half else clean] if light else faster.SHARE[plan["ai_scale"], clean]
@@ -2475,7 +2495,7 @@ def upscale_video(indir, outdir, head=0, tail=0):
     trim_frames(outdir, head, tail)
 
 
-def keep_faithful(src_dir, ai_dir, out_dir, W, H, args):
+def keep_faithful(src_dir, ai_dir, out_dir, W, H, args, free=0.0):
     """AI frames to the final size, kept faithful to the video: shapes from the video
     itself, AI detail no stronger than the video's own (see faithful.py)."""
     sys.path.insert(0, str(HERE))
@@ -2484,7 +2504,7 @@ def keep_faithful(src_dir, ai_dir, out_dir, W, H, args):
     except ImportError as e:
         raise Stop(f"A Python package is missing ({e.name}). Run install.sh again.")
     try:
-        faithful.frames(str(src_dir), str(ai_dir), str(out_dir), W, H, mix=args.ai_mix, free=args.ai_free,
+        faithful.frames(str(src_dir), str(ai_dir), str(out_dir), W, H, mix=args.ai_mix, free=free,
                         consume_ai=True)
     except (RuntimeError, OSError, cv2_error()) as e:
         raise Stop(f"Fitting the AI frames to the video failed: {e}")
@@ -3373,6 +3393,11 @@ def free_space(path):
     return usage.free if usage.total > 0 else None
 
 
+def free_or_endless(path):
+    free = free_space(path)
+    return math.inf if free is None else free
+
+
 def disk_check(path, need_bytes, hint="Free up space, or use --chunk-seconds 4 to use less temporary space."):
     free = free_space(path)
     if free is not None and free < need_bytes:
@@ -3863,8 +3888,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         key["opts"]["hevc10"] = True
     if getattr(args, "faster", False):
         key["opts"]["faster"] = True
-    if getattr(args, "combine", False):
-        key["opts"]["combine"] = True
+    if hasattr(args, "combine"):
+        key["opts"]["combine"] = args.combine
     if getattr(args, "slow", 1) > 1:
         key["opts"]["slow"] = args.slow
     if getattr(args, "prores", False):
@@ -3972,7 +3997,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         kind = "video AI upscale, uses neighbouring frames" if plan["ai_model"] == "realbasicvsr" else "Rebuild" if plan["ai_model"] == "relayvsr" else "AI upscale"
         step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({LIGHT_WEIGHTS.stem if light_upscale(plan, args) else plan['ai_model']})"
              + ("; new detail over the video's own colours" if plan["ai_model"] == "relayvsr" else
-                "; AI draws freely (--ai-free)" if args.ai_free else "; kept to the video's own shapes and detail"))
+                "; AI draws freely (--ai-free)" if args.ai_free else "; partly kept to the video's own shapes and detail" if plan.get("ai_share") else
+                "; kept to the video's own shapes and detail"))
     elif (W, H) != tuple(plan["src_size"]):
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
@@ -4105,6 +4131,12 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     motion = bool(plan["interp"] or (plan.get("fill_gaps") and gaps))
     state["filled_gaps"] = bool(motion and gaps)
     frames_from = prep
+    if (plan.get("combine") and not hasattr(args, "combine") and not state["done"] and not state.get("combined_sha256")
+            and combined_space(plan, base, window["dur"]) > free_or_endless(out.parent)):
+        # Nobody asked for it, so a full disk doesn't stop the export
+        say("      Not enough free disk space to combine frames, so this grainy video is exported without it.")
+        plan["combine"] = False
+        save_state()
     if plan.get("combine"):
         frames_from = work / "combined.mkv"
         if not (state.get("combined_sha256") and frames_from.is_file() and state["combined_sha256"] == digest(frames_from)):
@@ -4114,13 +4146,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                        "Free up space, or leave out Combine frames.")
             try:
                 if "steady" not in state:            # a job begun before 1.9 keeps its look
-                    state["steady"] = not state["done"] and can_steady(plan["src_size"])
+                    # Not on dark video that is combined by itself: the filter smears dark things that move past each other
+                    dim = plan.get("combine_grain") and not hasattr(args, "combine") and (plan.get("tone") or plan.get("tone_phases"))
+                    state["steady"] = not state["done"] and not dim and can_steady(plan["src_size"])
                 try:
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"])
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"], plan.get("combine_grain", 0.0))
                 except SteadyStopped:
                     say("      The extra step against flicker stopped working, combining without it.")
                     state["steady"] = False
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats)
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, grain=plan.get("combine_grain", 0.0))
             except BaseException:
                 frames_from.unlink(missing_ok=True)
                 raise
@@ -4250,6 +4284,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
         say("      Faster mode: quicker noise removal.")
+    free = 1.0 if args.ai_free else plan.get("ai_share", 0.0)
     # 4K leaves no memory for both networks at once
     quick = (getattr(args, "faster", False) and plan["ai_model"] != "relayvsr" and not (half and pixels >= HALF_CLEAN_PIXELS)
              and not state.get("faster_failed"))
@@ -4356,7 +4391,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             elif plan["ai_model"]:
                 # Fit the network output on the CPU while the GPU starts the
                 # next frame. Other backends still use the file-based path.
-                fit = (W, H, args.ai_mix, args.ai_free) if images and W * H <= 1920 * 1080 else None
+                fit = (W, H, args.ai_mix, free) if images and W * H <= 1920 * 1080 else None
                 fitted = upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"], images=images, fit=fit)
             if plan["ai_model"]:
                 timer.add("upscale", tk)
@@ -4371,7 +4406,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 if fitted:
                     (tmp / "up").rename(tmp / "sized")
                 else:
-                    keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args)
+                    keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args, free)
                     shutil.rmtree(tmp / "up", ignore_errors=True)
                 timer.add("upscale", tk)
                 if plan["faces"]:
@@ -4788,6 +4823,7 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
                     f"AI upscale ({ncnn_model(plan['ai_model']) if (m == 'realbasicvsr' or FALLBACK['esr_torch']) else m})")
     if plan["ai_model"] and plan["ai_model"] != "relayvsr":
         done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
+                     else ", partly kept to the video's own shapes and detail" if plan.get("ai_share")
                      else ", kept to the video's own shapes and detail")
         if state.get("faster_used"):
             done[-1] += (", partly with the Neural Engine" if state.get("faster_failed")
@@ -4933,6 +4969,8 @@ def parse_args(argv):
     p.add_argument("--combine", action="store_true", default=argparse.SUPPRESS,
                    help="before noise removal, average each frame with its neighbours where they show the same "
                         "thing. Recovers real detail in noisy video. Takes a little longer")
+    p.add_argument("--no-combine", dest="combine", action="store_false", default=argparse.SUPPRESS,
+                   help="never do that, also not by itself in video with strong grain")
     p.add_argument("--work-folder", action="store_true", default=argparse.SUPPRESS,
                    help="only print where an unfinished export with these settings keeps its parts")
     p.add_argument("--evidence", action="store_true",

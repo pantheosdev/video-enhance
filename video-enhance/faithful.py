@@ -66,10 +66,14 @@ def faithful(src, ai, r=1.0, cap=1.0, tol=10.0, noise_aware=True):
 
 
 def fit_frame(src, ai, W, H, mix, free):
-    """Apply the same shape and detail limits to in-memory and file-based upscales."""
+    """Apply the same shape and detail limits to in-memory and file-based upscales.
+    free: how much of the AI's own picture shows, 0 to 1 (True: all of it)."""
     interp = cv2.INTER_AREA if ai.shape[1] >= W else cv2.INTER_LANCZOS4
     ai = cv2.resize(ai, (W, H), interpolation=interp)
-    out = ai if free else faithful(src, ai)
+    free = float(free)
+    out = ai if free >= 1 else faithful(src, ai)
+    if 0 < free < 1:
+        out = cv2.addWeighted(ai, free, out, 1.0 - free, 0)
     if mix < 0.999:
         up = cv2.resize(src, (W, H), interpolation=cv2.INTER_LANCZOS4)
         out = cv2.addWeighted(out, mix, up, 1.0 - mix, 0)

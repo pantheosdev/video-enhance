@@ -420,10 +420,10 @@ class LightUpscaler:
         return out
 
 
-def save(cleaned, upscaled, target, size=(1920, 1080)):
+def save(cleaned, upscaled, target, size=(1920, 1080), free=0.0):
     import cv2
     from faithful import fit_frame
-    ok, buf = cv2.imencode(".png", fit_frame(cleaned, upscaled, *size, 1.0, False),
+    ok, buf = cv2.imencode(".png", fit_frame(cleaned, upscaled, *size, 1.0, free),
                            [cv2.IMWRITE_PNG_COMPRESSION, 1])
     if not ok:
         raise RuntimeError(f"Could not write frame {target}")
@@ -437,15 +437,15 @@ class Pipeline:
     starts on the Neural Engine before the previous frame is finished, and saving has its own threads.
     share: the part of the frames that the graphics chip upscales alone, spread evenly."""
 
-    def __init__(self, upscaler, folder, size=(1920, 1080), share=0):
-        self.upscaler, self.folder, self.size, self.share = upscaler, folder, size, share
+    def __init__(self, upscaler, folder, size=(1920, 1080), share=0, free=0.0):
+        self.upscaler, self.folder, self.size, self.share, self.free = upscaler, folder, size, share, free
         self.waiting, self.saving, self.alone = deque(), deque(), False
         self.neural, self.writer = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=WRITERS)
 
     def store(self, cleaned, upscaled, target):
         while len(self.saving) >= WRITERS or self.saving and self.saving[0].done():
             self.saving.popleft().result()
-        self.saving.append(self.writer.submit(save, cleaned, upscaled, target, self.size))
+        self.saving.append(self.writer.submit(save, cleaned, upscaled, target, self.size, self.free))
 
     def drain(self, keep=0):
         """Finish the oldest frames until `keep` are left, and any more that are ready."""
@@ -511,7 +511,7 @@ def process(argv, restore, models):
         for folder, data in zip((dst, up), last[2:]):
             (folder / names[0]).write_bytes(data)
     share = job.get("share", 0) if models["faster"].units else 0
-    pipeline = Pipeline(models["faster"], up, tuple(job["out"]), share)
+    pipeline = Pipeline(models["faster"], up, tuple(job["out"]), share, job.get("free", 0.0))
     try:
         restore.main(argv, models, on_clean=pipeline.submit)
     finally:

@@ -1268,7 +1268,7 @@ struct Workspace: View {
                                  warning:"Strong can look flat and show more noise.")
                         option("Combine frames",Binding(get:{ studio.advanced.combine == true },
                                                         set:{ studio.advanced.combine = $0 ? true : nil }))
-                            .tip("Uses nearby frames to recover real detail in noisy video.",
+                            .tip("Finds real detail in nearby frames. Very grainy video gets it anyway.",
                                  warning:"Takes a little longer. No effect on clean or 4K video.")
                         option("Repair faces",$studio.faces)
                             .tip("Sharpens blurry faces with AI.",

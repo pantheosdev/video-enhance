@@ -387,3 +387,7 @@ The app is unchanged apart from its version. The tips, controls, queue and recov
 ## 1.21.0 build 39, 23 December
 
 The app is unchanged apart from its version. The tips, controls, queue and recovery checks pass.
+
+## 1.22.0 build 40, 23 December
+
+The tip of Combine frames says that very grainy video gets it by itself. The tips, controls, queue and recovery checks pass.

@@ -8,6 +8,8 @@ are followed with optical flow, and where that fails the frame simply stays as i
 Called by enhance.py with --combine. Reads raw planar 10-bit video and writes the same.
 """
 import math
+from concurrent.futures import ThreadPoolExecutor
+from threading import local
 
 import cv2
 import numpy as np
@@ -15,6 +17,9 @@ import numpy as np
 RADIUS = 2          # neighbours on each side
 BLUR = 1.5          # frames are compared slightly blurred, or the noise would hide what matches
 QUIET, NOISY = 1.0, 2.0     # below the first noise level frames stay untouched, above the second they combine fully
+REGION, SURE = 21, (0.3, 0.6)      # a pixel is blended if enough of what surrounds it can be
+EVEN, SMOOTH = 1.5, 3               # even_grain: what counts as grain rather than an edge, and how far it smooths
+AREA = 4.0          # and once more over an area this wide
 WHITE = math.sqrt(2) / (2 * BLUR * math.sqrt(math.pi))     # what that blur leaves of white noise in a difference
 
 
@@ -35,34 +40,41 @@ class Frame:
 
 
 class Combiner:
-    def __init__(self):
-        self.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    """grain: the video's grain in 8-bit levels, as enhance.py measured it between frames. noise_level hardly sees
+    grain that a camera, tape or codec has smeared, and without it such frames looked unrelated and were left alone."""
+
+    def __init__(self, grain=0.0):
+        self.grain = grain
+        self.own = local()          # neighbours are lined up side by side, each thread with its own flow
+        self.pool = ThreadPoolExecutor(2 * RADIUS)
         self.grid = None
 
     def neighbour(self, here, there):
-        """The planes of `there` moved onto `here`, and how far to trust each pixel; None if unrelated."""
+        """The planes of `there` moved onto `here`, how far to trust each pixel, and the differences
+        over an area (for `alike`); None if unrelated."""
         a, b = here.soft, there.soft
         h, w = a.shape
-        if self.grid is None or self.grid[0].shape != a.shape:
-            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            self.grid = xx, yy
+        if not hasattr(self.own, "flow"):
+            self.own.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
         gain = min(255 / max(float(np.percentile(a[::4, ::4], 99.5)), 1.0), 6.0)
-        flow = self.flow.calc(*(np.clip(v * gain, 0, 255).astype(np.uint8) for v in (a, b)), None)
+        flow = self.own.flow.calc(*(np.clip(v * gain, 0, 255).astype(np.uint8) for v in (a, b)), None)
         mx, my = self.grid[0] + flow[..., 0], self.grid[1] + flow[..., 1]
         moved_b = cv2.remap(b, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         # Compression makes noise coarser than white noise, so measure it too, within limits.
         # Another shot, a flash or a lamp switched on is far outside them.
         white = WHITE * here.noise
         seen = 1.4826 * float(np.median(np.abs(moved_b - a)[::2, ::2]))
-        limit = 2 * white + 0.4
+        limit = max(2 * white + 0.4, 1.6 * self.grain)
         if seen > limit:
             return None
         s = max(seen, white, 0.3)
         moved = np.sqrt(cv2.blur((moved_b - a) ** 2, (7, 7)))
         still = np.sqrt(cv2.blur((b - a) ** 2, (7, 7)))
         stay = still <= moved + 0.15 * s         # unmoved pixels are never resampled, so they stay sharp
-        trust = np.exp(-(np.maximum(np.where(stay, still, moved) - 1.2 * s, 0) / (0.5 * s)) ** 2).astype(np.float32)
+        strict = 0.25 if self.grain else 0.5
+        trust = np.exp(-(np.maximum(np.where(stay, still, moved) - 1.2 * s, 0) / (strict * s)) ** 2).astype(np.float32)
         planes = []
+        apart = [np.where(stay, b, moved_b) - a] if self.grain else []
         for p in there.planes:
             ph, pw = p.shape
             if (ph, pw) == (h, w):
@@ -74,30 +86,83 @@ class Combiner:
                 x, y = gx + small[..., 0] / fx, gy + small[..., 1] / fy
                 keep = cv2.resize(stay.astype(np.uint8), (pw, ph), interpolation=cv2.INTER_NEAREST) > 0
             planes.append(np.where(keep, p, cv2.remap(p, x, y, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)))
-        return planes, trust
+            if self.grain and len(planes) > 1:
+                apart.append(planes[-1] - here.planes[len(planes) - 1])
+        # The same over an area, brightness and both colours: how much each point differs, and what is usual there
+        wide = []
+        for d in apart:
+            d = np.abs(cv2.GaussianBlur(d, (0, 0), AREA * d.shape[1] / w))
+            wide.append((d, 1.4826 * float(np.median(d))))
+        return planes, trust, wide
+
+    def alike(self, found, shape):
+        """Grain differs up and down and evens out over an area; another thing there differs one way. In the dark a red
+        sleeve is as bright as the hair behind it, so colour is compared too, or the two are averaged into each other.
+        What grain alone does is read from the neighbour that fits best: one that is lined up badly would excuse itself.
+        A copy of the same picture (film stored at 30 frames a second) fits far too well and doesn't count for that."""
+        most = max(f[2][0][1] for f in found)
+        real = [f for f in found if f[2][0][1] > most / 3]
+        usual = [max(min(f[2][i][1] for f in real), 0.05) for i in range(3)]
+        usual[0] = min(usual[0], 0.8 * self.grain)
+        for planes, trust, wide in found:
+            for (d, _), u in zip(wide, usual):
+                same = np.exp(-(np.maximum(d - 2.5 * u, 0) / u) ** 2).astype(np.float32)
+                trust = trust * (same if d.shape == shape else cv2.resize(same, shape[::-1], interpolation=cv2.INTER_LINEAR))
+            # Whole regions or nothing: single patches blended in something that moves too fast show up later
+            sure = cv2.blur(cv2.erode(trust, np.ones((5, 5), np.uint8)), (REGION, REGION))
+            trust = trust * np.clip((sure - SURE[0]) / (SURE[1] - SURE[0]), 0, 1)
+            yield planes, trust
 
     def combine(self, here, others):
-        amount = min(max((here.noise - QUIET) / (NOISY - QUIET), 0.0), 1.0)
+        amount = 1.0 if self.grain else min(max((here.noise - QUIET) / (NOISY - QUIET), 0.0), 1.0)
         if not amount:
             return here.planes
+        h, w = here.soft.shape
+        if self.grid is None or self.grid[0].shape != (h, w):
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            self.grid = xx, yy
         total = [p.copy() for p in here.planes]
         weights = [np.ones_like(p) for p in here.planes]
-        for there in others:
-            found = self.neighbour(here, there)
-            if found is None:
-                continue
-            trust = found[1] * amount
-            for i, p in enumerate(found[0]):
+        squares = [np.ones_like(p) for p in here.planes]
+        near = [f for f in self.pool.map(lambda there: self.neighbour(here, there), others) if f is not None]
+        if self.grain and len(near) < 2 <= len(others):
+            return here.planes          # the picture moves too fast here: a lone neighbour can't be checked
+        for planes, trust in self.alike(near, (h, w)) if self.grain and near else [f[:2] for f in near]:
+            trust = trust * amount
+            for i, p in enumerate(planes):
                 t = trust if p.shape == trust.shape else cv2.resize(trust, p.shape[::-1], interpolation=cv2.INTER_AREA)
                 total[i] += p * t
                 weights[i] += t
-        return [t / w for t, w in zip(total, weights)]
+                squares[i] += t * t
+        out = [t / w for t, w in zip(total, weights)]
+        if self.grain and near:
+            out = [even_grain(p, o, np.sqrt(s) / w) for p, o, s, w in zip(here.planes, out, squares, weights)]
+        return out
 
 
-def stream(frames, repeats=None):
+def even_grain(own, mixed, left):
+    """left: how much of the grain is left at each point. Where nothing could be blended all of it is, in a picture that
+    is otherwise nearly clean, and the clean-up takes it for texture: it drew cracks on a plain ribbon that swept past.
+    Those places are smoothed, except at edges, until they are as grainy as the rest."""
+    usual = float(np.median(left))
+    if usual > 0.9:
+        return mixed
+    done = left <= usual * 1.05
+    grain = 1.4826 * float(np.median(np.abs(own - mixed)[done])) / math.sqrt(max(1 - usual ** 2, 0.05))
+    r = (2 * SMOOTH + 1,) * 2
+    mean = cv2.boxFilter(mixed, -1, r)
+    spread = np.maximum(cv2.boxFilter(mixed * mixed, -1, r) - mean * mean, 0)
+    own_grain = (left * grain) ** 2
+    keep = np.maximum(spread - EVEN * own_grain, 0) / np.maximum(spread, 1e-3)     # an edge varies more than its grain
+    smooth = cv2.boxFilter(keep, -1, r) * mixed + cv2.boxFilter((1 - keep) * mean, -1, r)
+    share = np.clip(1 - usual / left, 0, 1)
+    return mixed + (smooth - mixed) * cv2.blur(share, (5, 5))
+
+
+def stream(frames, repeats=None, grain=0.0):
     """frames: an iterator of plane lists. repeats: '1' where a frame only repeats the one before it.
     Yields the combined planes in the same order. Repeats get the same result as the frame they repeat."""
-    work = Combiner()
+    work = Combiner(grain)
 
     def distinct():
         last = None

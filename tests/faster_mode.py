@@ -177,8 +177,8 @@ class Upscaler:
 class Order(unittest.TestCase):
     def run_frames(self, upscaler, frames=range(4), share=0):
         saved = []
-        with mock.patch.object(faster, "save", lambda a, b, target, size: saved.append((int(a[0, 0, 0]), int(b[0, 0, 0]), target.name))):
-            p = faster.Pipeline(upscaler, Path("up"), share=share)
+        with mock.patch.object(faster, "save", lambda a, b, target, size, free: (self.assertEqual(free, 0.5), saved.append((int(a[0, 0, 0]), int(b[0, 0, 0]), target.name)))):
+            p = faster.Pipeline(upscaler, Path("up"), share=share, free=0.5)
             try:
                 for n in frames:
                     p.submit(f"clean/{n}.png", np.full((2, 2, 3), n, np.uint8))

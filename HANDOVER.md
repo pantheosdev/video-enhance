@@ -470,3 +470,23 @@ Sharp clips were damaged like old camera, tape and night recordings and restored
 - Limits: below 10 pixels between the eyes the repair draws somebody else. Curls, gaps in teeth and small expressions that the recording lost do not come back, and expressions can change a little.
 - A blind review of 18 pictures chose the new version 18 times. It called dark video "not ready" compared with the originals: still too dim and soft.
 - Tried without gain: brightening with the full curve before the clean-up, cleaning twice, local contrast. Worth doing next: combining neighbouring frames by itself on grainy video (0.3 to 0.45 dB).
+
+## 1.22.0 build 40, 23 December: more real detail in grainy video, fuller light in dark video
+
+Measured as for 1.21.0: sharp clips damaged like old camera, tape and night recordings, against the originals (6 clips, whole picture).
+
+| | 1.21.0 | 1.22.0 |
+|---|---|---|
+| old camera | 25.3 dB | 26.4 dB |
+| tape | 23.8 dB | 24.9 dB |
+| dark, brightness matched | 24.4 dB | 24.7 dB |
+| dark, as shown | 15.9 dB | 21.6 dB |
+
+- Combining neighbouring frames did nothing on smeared grain: its noise measure hardly saw it, so the frames looked unrelated. It now uses the grain measured between frames (`combine_grain`), and very grainy video ("worn") is combined by itself. Not with Faster. `--no-combine` prevents it.
+- What must not be blended is judged by brightness and both colours over an area, against the neighbour that fits best. Before that, a red ribbon as dark as the hair behind it was averaged into the hair; the scores hardly showed it, the pictures did. A lone neighbour is not used, and near copies of the same picture (film stored at 30 frames a second) don't set the limit. Apple's flicker filter smeared the same ribbon, so dark video combined by itself goes without.
+- Where a thing moves too fast to be blended it kept all its grain in a picture that was otherwise nearly clean, and the clean-up drew that as cracks. Such places are now smoothed, except at edges, until they are as grainy as the rest (`even_grain`). Trusting the motion less did not help; smoothing the colour along edges washed colours out.
+- A disk too full for the second temporary copy no longer matters when nobody asked for combining: the export goes on without it.
+- After strong grain is removed, the limit on the upscaler's detail held back the right detail too. Half of the upscaler's own picture now shows in such video, a third in the dark (`ai_share`).
+- Dark video whose brightest tenth is nearly as bright as its brightest point was filmed in weak, even light. It gets a fuller range (`EVEN_*` in `tone_plan`), so white is white. Night scenes with lamps are brightened as before. Colour 0.85 instead of 0.75.
+- Grainy night scenes without any lamp count as weak light too, and come out brighter than before. Clean ones don't.
+- A blind review chose the new version in 16 of 18 pictures. The cracks it rejected one for and a pink patch were fixed afterwards; a mouth half covered by the ribbon and a boy seen from the side are still drawn a little wrong. It calls old camera video ready, tape nearly, dark video not yet: faces in deep shadow come out wrong or missing.

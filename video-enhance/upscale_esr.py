@@ -83,7 +83,7 @@ def main(argv=None, models=None):
     ap.add_argument("--light", action="store_true", help="the weights are the lighter network's (Faster mode)")
     ap.add_argument("--fit", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
     ap.add_argument("--mix", type=float, default=1.0)
-    ap.add_argument("--free", action="store_true")
+    ap.add_argument("--free", type=float, nargs="?", const=1.0, default=0.0)
     args = ap.parse_args(argv)
     if models is None:
         models = {}
