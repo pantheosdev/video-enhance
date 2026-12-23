@@ -211,6 +211,17 @@ class Drive(unittest.TestCase):
         self.assertIn("Picking up", text)
         self.check(out)
 
+    def test_drive_goes_but_its_folder_stays(self):
+        """The first thing to fail can be a missing file; the message must still name the drive."""
+        sys.path.insert(0, str(ENGINE))
+        import enhance
+        before = enhance.drive_of(self.drive)
+        missing = FileNotFoundError(2, "No such file or directory", str(self.drive / ".enhance-x.work"))
+        self.assertFalse(enhance.drive_lost(missing, self.drive, before))
+        self.disconnect()
+        self.assertTrue(self.drive.is_dir())
+        self.assertTrue(enhance.drive_lost(missing, self.drive, before))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4934,10 +4934,19 @@ def use_full_ffmpeg():
             return
 
 
-def drive_lost(exc, folder):
-    """Whether a failure came from an external or network drive that went away."""
+def drive_of(folder):
+    """Which drive a folder is on, or None if it can't be reached."""
+    try:
+        return os.stat(folder).st_dev
+    except OSError:
+        return None
+
+
+def drive_lost(exc, folder, before=None):
+    """Whether a failure came from an external or network drive that went away. An empty folder of the
+    same name can stay behind, but that one is on another drive."""
     gone = (errno.ETIMEDOUT, errno.ENXIO, errno.ENODEV, errno.ESTALE, errno.ENOTCONN, errno.EHOSTDOWN, errno.EHOSTUNREACH)
-    return isinstance(exc, OSError) and exc.errno in gone or not os.path.isdir(folder)
+    return isinstance(exc, OSError) and exc.errno in gone or not os.path.isdir(folder) or before not in (None, drive_of(folder))
 
 
 def main(argv=None):
@@ -4969,6 +4978,7 @@ def main(argv=None):
         FALLBACK.update(INITIAL_BACKENDS)
         if len(jobs) > 1:
             say(f"\nVideo {index}/{len(jobs)} · {src.name}")
+        drive = drive_of(out.parent)
         try:
             enhance_one(src, out, args)
         except KeyboardInterrupt:
@@ -4989,7 +4999,7 @@ def main(argv=None):
                 hint = "Run brew install ffmpeg, then reopen Terminal."
             else:
                 hint = ""
-            if drive_lost(exc, out.parent):
+            if drive_lost(exc, out.parent, drive):
                 exc = "The drive for the finished video stopped responding or was disconnected."
                 hint = "Reconnect it, then retry with the same settings to reuse verified parts."
             say(f"\n❌ {src.name} · {exc}")

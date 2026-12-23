@@ -450,3 +450,11 @@ RIFE 4.25 was looked at once more: the chip, half precision and the processor gi
 Since 1.17.0 every video with a lasting lighting change (a lamp, day to night) stopped while it was being measured, in `light_phases`: the brightness weights had moved into an inner function and were still needed outside it. Found by the user. No test had a video with such a change.
 
 Tests: tests/lighting.py. It also checks that no function in any engine file reads a name that nothing defines, which would have caught this one.
+
+## 1.20.2 build 38, 23 December: a lost drive is always named, and tests for what was never tested
+
+- A drive that went away while its folder stayed behind could give "No such file or directory" instead of the message about the drive. `drive_lost` now also compares the drive the folder is on with the one at the start. Seen once on GitHub, in test_drive_disappears_and_comes_back.
+- Every engine line the tests run was recorded once (Python's own sys.monitoring). enhance.py was at 92%. Not reached: stabilizing, hum removal, grain, the video and anime upscalers, the backups for when the graphics chip can't be used, very high frame rates. All worked when tried; tests/seldom_used.py now measures them.
+- tests/more_tracks.py looked for the engine in the wrong folder in the Git checkout, which failed the GitHub run of 1.20.1.
+- Correction to 1.20.1: the GitHub workflow did have a video whose light changes. Its runs for 1.17.0 to 1.19.0 were cancelled or stopped before that step. Run those steps before a release.
+- Known: 23.976 or 29.97 fps film asked for 25 or 50 fps comes out a hair off (24.996 for 25), because the ratio is kept to small numbers. Picture and sound stay together.

@@ -11,7 +11,8 @@ from unittest import mock
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+HERE = Path(__file__).resolve().parents[1]      # in the Git checkout the engine is a folder next to the tests
+sys.path.insert(0, str(HERE if (HERE / "enhance.py").exists() else HERE / "video-enhance"))
 import enhance
 
 PLAIN = ["--overwrite", "--model", "lanczos", "--cleanup", "off", "--no-color", "--scale", "2", "--fps", "keep"]
