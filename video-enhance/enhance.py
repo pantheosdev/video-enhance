@@ -36,7 +36,7 @@ ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
 ESR_MODELS = TOOLS / "realesrgan" / "models"
 RIFE_BIN = TOOLS / "rife" / "rife-ncnn-vulkan"
 RIFE_MODEL = TOOLS / "rife" / "rife-v4.6"
-RIFE_NEW = TOOLS / "rife" / "rife-v4.25"     # run by rife.py; the program above is the backup
+RIFE_NEW = TOOLS / "rife" / "rife-v4.25"     # run by rife.py; only on trial, see state["rife_new"]
 MOTION_BIN = TOOLS / "faster" / "motion"    # Apple's in-between frames, for Faster (macOS 15.4)
 STEADY_BIN = TOOLS / "faster" / "steady"      # Apple's noise filter over time, for Combine frames (macOS 26)
 CODEFORMER = TOOLS / "CodeFormer"
@@ -1643,9 +1643,40 @@ def held_gaps(np, pictures, repeats):
     another picture is simply there: anything in between would never have existed.
     pictures: small grey frames, one per slot."""
     real = [i for i, r in enumerate(repeats) if i == 0 or r == "0"]
-    change = [np.abs(pictures[b] - pictures[a]) for a, b in zip(real, real[1:])]
+    signed = [pictures[b] - pictures[a] for a, b in zip(real, real[1:])]
+    change = [np.abs(c) for c in signed]
     size = [float(c.mean()) for c in change]
+    spreads = [float((c > 1.5).mean()) for c in change]      # the part of the picture that is different
     held = []
+
+    def wide(c):
+        """The clearly changed places with a rim of one, so a digit counts as one place however it changes."""
+        m = np.pad(c > max(4, 6 * float(np.median(c))), 1)        # the middle value is what noise alone does
+        return (m[:-2, 1:-1] | m[2:, 1:-1] | m[1:-1, 1:-1]) | (m[1:-1, :-2] | m[1:-1, 2:]) | (m[:-2, :-2] | m[2:, 2:] | m[:-2, 2:] | m[2:, :-2])
+
+    def travels(j):
+        """Whether something small moves here: the changes shift steadily across the picture, and as much is
+        uncovered behind it as is covered ahead. A clock changes on the spot, and typed text only adds."""
+        rows, cols = np.indices(change[0].shape)
+        for reach in (3, 6):        # the longer look is for slow movement, which shows only over more pictures
+            near = [n for n in range(max(0, j - reach), min(len(change), j + reach + 1)) if spreads[n] > 0]
+            if j not in near or len(near) < reach:
+                continue
+            weight = [change[n] * (change[n] > 1.5) for n in near]
+            place = np.array([[(w * cols).sum(), (w * rows).sum()] / w.sum() for w in weight])
+            when = np.array([real[n] + real[n + 1] for n in near], float) / 2
+            when -= when.mean()
+            place -= place.mean(0)
+            speed = when @ place / (when @ when)
+            steady = 1 - ((place - np.outer(when, speed)) ** 2).sum() / max((place ** 2).sum(), 1e-9)
+            added = np.median([abs((signed[n] * (change[n] > 1.5)).sum()) / w.sum() for n, w in zip(near, weight)])
+            if np.hypot(*speed) * np.ptp(when) > 0.5 and steady > (0.9 if reach == 3 else 0.8) and added < 0.5:
+                return True
+            # Several things that move each their own way: together they keep reaching new places
+            spots = [wide(change[n]) for n in near]
+            if added < 0.5 and np.any(spots, axis=0).sum() > 1.6 * np.median([s.sum() for s in spots]) > 0:
+                return True
+        return False
     for j, (a, b) in enumerate(zip(real, real[1:])):
         gap = b - a
         if gap < 2:
@@ -1653,8 +1684,7 @@ def held_gaps(np, pictures, repeats):
         # How much the picture changes per frame just before and after the gap
         near = [size[n] / (real[n + 1] - real[n]) for n in (j - 1, j + 1) if 0 <= n < len(size)]
         lone = size[j] > 6 * gap * max(near, default=0) and size[j] > 0.05
-        spread = float((change[j] > 1.5).mean())      # the part of the picture that is different
-        if lone or spread < 0.15:
+        if lone or (spreads[j] < 0.15 and not travels(j)):
             held.append(b)
     return held
 
@@ -3991,9 +4021,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "apple_motion" not in state:
         state["apple_motion"] = bool(getattr(args, "faster", False) and not state["done"] and MOTION_BIN.exists())
     FALLBACK["apple_motion"] = state["apple_motion"]
-    # RIFE 4.25 (1.18). Saved once as well.
+    # RIFE 4.25 made these frames in 1.18 and 1.19, and a job begun then goes on with it. It loses small things that move
+    # over a plain background, where 4.6 doesn't, so now it is only used on trial.
     if "rife_new" not in state:
-        state["rife_new"] = not state["done"] and all((RIFE_NEW / f"flownet.{k}").is_file() for k in ("param", "bin"))
+        state["rife_new"] = os.environ.get("ENHANCE_RIFE_NEW") == "1" and not state["done"] and all((RIFE_NEW / f"flownet.{k}").is_file() for k in ("param", "bin"))
     FALLBACK["rife_new"] = both_networks if state["rife_new"] else None
     if state["apple_motion"] and motion and (ratio != 1 or plan.get("fill_gaps")) and W * H >= MOTION_PIXELS:
         # The first time at each size macOS needs about 20 seconds. Let that pass during the clean-up.

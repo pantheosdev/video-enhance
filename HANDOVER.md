@@ -420,3 +420,16 @@ Film (24 pictures a second) stored at 30 repeats every fourth picture. Exact rep
 - 14 s of film at 1080p with noise removal and faces: 2 min 44 s → 2 min 18 s, at least 43.8 dB from the export before. Steady 30 fps video is unchanged. Normal exports don't use it.
 
 Tests: tests/near_repeats.py.
+
+## 1.19.1 build 35, 22 December: two faults in in-between frames
+
+**RIFE 4.6 makes the in-between frames again.** 1.18.0 and 1.19.0 used RIFE 4.25, because it was closer in 13 of 14 comparisons on seven real clips. None of those had a small shape on a plain ground. There 4.25 lets the shape stand still and then jump, at moments other than halfway: 9 to 20 dB in the area of the shape, 4.6 22 to 54 dB. Not known yet: whether that is the model or the way rife.py runs it (checked only with the 4.6 files, which give the program's own pictures).
+- `rife.py` stays for trials: `ENHANCE_RIFE_NEW=1` with the two files in tools/rife/rife-v4.25. install.sh no longer fetches them. A job begun in 1.18 or 1.19 goes on with 4.25.
+
+**Small things that move are filled again** where a camera skipped frames. Since 1.15.1 `held_gaps` left a gap alone if less than 15% of the picture changed, meant for clocks and slides. A person far away changes less than that too, and stopped and jumped. Now `travels` looks at how it changes: something that moves shifts steadily and uncovers as much as it covers; a clock changes on the spot; typed text only adds. 59 made-up clocks: none of 1121 changes filled. Several things that move their own way are known by reaching new places all the time.
+- Real clips with every second picture taken out: on the calm ones (guitar, piano) the old rule left 41 to 42 of 44 gaps alone, the new one 3 to 10. Very slow movement may still be left alone in places.
+- In very noisy video everything counts as movement and is filled, a clock too, as before 1.15.1.
+
+Both were found by the "Long video worked on in several parts" step on GitHub, which the local tests didn't have. They do now.
+
+Tests: tests/second_review.py (test_small_things_that_move, test_thin_moving_bar_is_filled, test_busy_picture_at_25, test_shape_on_a_plain_ground_glides), tests/newer_rife.py.

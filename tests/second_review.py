@@ -142,6 +142,89 @@ class Text(Case):
         text[6:, 10:15, 30:40] = 200
         self.assertEqual(enhance.held_gaps(np, text, "011011011"), [3, 6])
 
+    def test_small_things_that_move(self):
+        """A person far from a camera that skips frames stopped and jumped: too little of the picture changed."""
+        y, x = np.mgrid[:360, :640]
+        ground = 60 + 20 * np.sin(x / 90) + 15 * np.cos(y / 70)
+
+        def person(i, speed):
+            return np.where((abs(x - 100 - i * speed) < 9) & (abs(y - 200) < 26), 200, ground)
+
+        def clock(i, row):
+            f = ground.copy()
+            f[300:340, 560:584] = np.where(np.random.default_rng(1000 * row + i).integers(0, 2, (5, 3)).repeat(8, 0).repeat(8, 1), 235, 20)
+            return f
+
+        def typing(i, _):
+            f = ground.copy()
+            letters = np.random.default_rng(5)
+            for k in range(i // 3 + 1):
+                f[100:120, 40 + 16 * k:52 + 16 * k] = np.where(letters.integers(0, 2, (5, 3)).repeat(4, 0).repeat(4, 1), 235, 20)
+            return f
+
+        def held(draw, how, repeats):
+            pics, real = [], 0
+            for i, r in enumerate(repeats):
+                real = i if r == "0" else real
+                pics.append(draw(real, how).reshape(36, 10, 64, 10).mean((1, 3)).astype(np.float32) if real == i else pics[-1])
+            return len(enhance.held_gaps(np, np.stack(pics), repeats))
+        for repeats in ("01100" * 9, "01" * 22, "011" * 15):
+            for speed in (3, 5):
+                self.assertEqual(held(person, speed, repeats), 0, (repeats[:5], speed))
+        def three(i, _):
+            f = ground
+            for vx, vy, x0, y0 in ((4, 0, 80, 60), (-3, 1, 500, 150), (1, -3, 330, 300)):
+                f = np.where((abs(x - x0 - i * vx) < 9) & (abs(y - y0 - i * vy) < 14), 200, f)
+            return f
+        for repeats in ("01100" * 9, "01" * 22, "011" * 15):
+            self.assertLessEqual(held(three, 0, repeats), 1, repeats[:5])       # each its own way
+        for row in range(5):
+            self.assertEqual(held(clock, row, "011" * 15), 14, row)
+        noise = np.random.default_rng(1).normal(0, 4, (45, 360, 640))
+        self.assertEqual(held(lambda i, row: clock(i, row) + noise[i], 0, "011" * 15), 14)
+        self.assertEqual(held(typing, 0, "011" * 15), 14)
+
+    def test_shape_on_a_plain_ground_glides(self):
+        """RIFE 4.25 let it stand still and then jump, at moments other than halfway."""
+        frames = []
+        for i in range(16):
+            f = np.full((360, 640, 3), 20, np.uint8)
+            f[120:172, 60 + 24 * i:78 + 24 * i] = (230, 200, 160)
+            frames.append(f)
+        src = self.root / "shape.mkv"
+        write(src, frames, "-c:v", "ffv1", rate="15")
+        out, _ = self.export(src, *PLAIN, "--no-color", "--fps", "60")
+        now = read(out, 640, 360).astype(float)
+        self.assertEqual(len(now), 64)
+        for i in range(2, 58):
+            row = now[i][146].mean(1) > 100
+            self.assertTrue(row.any(), i)
+            self.assertLess(abs(np.flatnonzero(row).mean() - (68.5 + 6 * i)), 3, i)
+
+    def test_busy_picture_at_25(self):
+        """The test pattern at 25 pictures a second with two of five missing: two gaps stood still."""
+        src, whole = self.root / "skip.mp4", "testsrc2=s=640x360:r=25:d=3"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", whole, "-vf", "select='not(eq(mod(n\\,5)\\,1))*not(eq(mod(n\\,5)\\,2))'",
+                        "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)], check=True)
+        out, said = self.export(src, *PLAIN, "--no-color")
+        now = read(out).astype(float)
+        self.assertIn("fill", said)
+        self.assertLessEqual(sum(abs(a - b).mean() < 0.25 for a, b in zip(now[4:-4], now[5:-4])), 2)
+
+    def test_thin_moving_bar_is_filled(self):
+        frames = []
+        for i in range(60):
+            f = np.full((360, 640, 3), 20, np.uint8)
+            k = i - (i % 5 if i % 5 in (1, 2) else 0)
+            f[:, 6 * k:6 * k + 6] = 255
+            frames.append(f)
+        src = self.root / "bar.mkv"
+        write(src, frames, "-c:v", "ffv1")
+        out, _ = self.export(src, *PLAIN, "--no-color")
+        now = read(out).astype(float)
+        still = sum(abs(a - b).mean() < 0.25 for a, b in zip(now[4:-4], now[5:-4]))
+        self.assertLessEqual(still, 2)
+
 
 class Film(Case):
     def test_film_on_interlaced_video(self):
@@ -247,6 +330,9 @@ class Colour(Case):
 
     def test_hdr_white_is_white(self):
         """Normal white (203 nits) came out light grey and everything else dim. Levels follow the standards."""
+        if not any(Path(p).exists() for p in ("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/usr/local/opt/ffmpeg-full/bin/ffmpeg")):
+            self.skipTest("Requires Homebrew ffmpeg-full")
+
         def pq(n):
             x = (n / 10000) ** 0.1593017578125
             return ((0.8359375 + 18.8515625 * x) / (1 + 18.6875 * x)) ** 78.84375

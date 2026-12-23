@@ -13,8 +13,8 @@ downloads tools and model files from their official release pages. Their licence
 | RRDBNet network code (`video-enhance/esr_arch.py`) | AI upscaling on the graphics chip, and the backup upscaler | BasicSR, https://github.com/XPixelGroup/BasicSR (Xintao Wang et al.) | Apache License 2.0 |
 | Real-ESRGAN-ncnn-vulkan (the standard upscaler program) | AI upscaling when the graphics chip can't run the faster one | https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan (Xintao Wang) | MIT |
 | ncnn (inside both ncnn programs) | running the networks in those programs | https://github.com/Tencent/ncnn (Tencent) | BSD 3-Clause (some parts zlib and other permissive licences, listed in its LICENSE.txt) |
-| RIFE v4.25 model (run by `video-enhance/rife.py`) | in-between frames | https://github.com/hzwer/Practical-RIFE (Zhewei Huang et al.), converted files from https://github.com/TNTwise/rife-ncnn-vulkan | MIT |
-| rife-ncnn-vulkan and the RIFE v4.6 model | in-between frames, the backup | https://github.com/nihui/rife-ncnn-vulkan, https://github.com/hzwer/Practical-RIFE | MIT |
+| RIFE v4.25 model (run by `video-enhance/rife.py`; not installed, on trial) | in-between frames, only with ENHANCE_RIFE_NEW=1 | https://github.com/hzwer/Practical-RIFE (Zhewei Huang et al.), converted files from https://github.com/TNTwise/rife-ncnn-vulkan | MIT |
+| rife-ncnn-vulkan and the RIFE v4.6 model | in-between frames | https://github.com/nihui/rife-ncnn-vulkan, https://github.com/hzwer/Practical-RIFE | MIT |
 | CodeFormer (code, face detection and parsing weights) | `--faces` only (nothing else uses its code) | https://github.com/sczhou/CodeFormer (S-Lab, Nanyang Technological University) | S-Lab License 1.0: **non-commercial use only** |
 | ffmpeg | reading, filtering, writing video | installed by Homebrew, not included here | LGPL/GPL |
 

@@ -367,3 +367,7 @@ The progress line names the making of in-between frames. Otherwise only the vers
 ## 1.19.0 build 34, 22 December
 
 The app is unchanged apart from its version. The tips, controls, queue and recovery checks pass.
+
+## 1.19.1 build 35, 22 December
+
+The app is unchanged apart from its version. The tips, controls, queue and recovery checks pass.

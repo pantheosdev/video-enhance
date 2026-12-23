@@ -1,4 +1,5 @@
-"""RIFE 4.25 for in-between frames (rife.py): right moments, real frames untouched, one look per job, and a backup."""
+"""RIFE 4.25 (rife.py), on trial only: right moments, real frames untouched, one look per job, a backup, and never by itself."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -154,7 +155,7 @@ class Export(unittest.TestCase):
                 "--chunk-seconds", "1", "--keep-temp", "--out", str(out), str(self.src)]
 
     def run_it(self, out, **env):
-        r = subprocess.run(self.command(out), capture_output=True, text=True, env={**os.environ, **env})
+        r = subprocess.run(self.command(out), capture_output=True, text=True, env={**os.environ, "ENHANCE_RIFE_NEW": "1", **env})
         self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-500:])
         raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], capture_output=True, check=True).stdout
         return r.stdout, np.frombuffer(raw, np.uint8).reshape(-1, 720, 1280, 3)
@@ -163,7 +164,7 @@ class Export(unittest.TestCase):
         _, whole = self.run_it(self.root / "whole.mp4")
         self.assertEqual(len(whole), 90)
         out = self.root / "stopped.mp4"
-        p = subprocess.Popen(self.command(out), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        p = subprocess.Popen(self.command(out), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, env={**os.environ, "ENHANCE_RIFE_NEW": "1"})
         for line in p.stdout:
             if "part 2/" in line:
                 os.killpg(p.pid, signal.SIGINT)
@@ -173,6 +174,11 @@ class Export(unittest.TestCase):
         said, resumed = self.run_it(out)
         self.assertIn("Reused verified part 1", said)
         self.assertLess(np.abs(whole.astype(int) - resumed).max(), 3)
+
+    def test_only_on_trial(self):
+        self.run_it(self.root / "usual.mp4", ENHANCE_RIFE_NEW="")
+        work, = self.root.glob(".enhance-*.work")
+        self.assertFalse(json.loads((work / "state.json").read_text())["rife_new"])
 
     def test_a_broken_model_still_exports(self):
         tools = self.root / "tools"
