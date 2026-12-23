@@ -411,3 +411,12 @@ In-between frames now come from RIFE 4.25 instead of 4.6, in every export that a
 - Files: tools/rife/rife-v4.25 (11 MB, MIT), fetched by install.sh at a fixed version with checksums.
 
 Tests: tests/newer_rife.py.
+
+## 1.19.0 build 34, 22 December: film pictures shown twice are worked on once, in Faster
+
+Film (24 pictures a second) stored at 30 repeats every fourth picture. Exact repeats were always skipped, but compression changes the copy a little, so most were missed. With Faster, `near_repeats` also finds those. Four of the ten test clips have such stretches.
+- A picture counts as a repeat if no 16x16 patch of it differs by more than 2.5 of 255 (6 where the every-fifth rhythm shows), it changes less than a quarter as much as the pictures beside it, and those clearly move. Repeats change at most about a tenth as much as their neighbours, ordinary pictures at least 0.8 times. Slow pans, still scenes and film with a moving title over it are left alone.
+- They are shown twice again, as in the source. No in-between frame is made there (`state["held"]`).
+- 14 s of film at 1080p with noise removal and faces: 2 min 44 s → 2 min 18 s, at least 43.8 dB from the export before. Steady 30 fps video is unchanged. Normal exports don't use it.
+
+Tests: tests/near_repeats.py.

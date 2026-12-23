@@ -1584,6 +1584,39 @@ def repeated_frames(src, window, plan, n_frames):
     return "".join(flags)
 
 
+def near_repeats(prep, repeats, size):
+    """`repeats` with a '1' as well for pictures that are the same but for traces of compression, as in film
+    stored at 30 fps, which shows every fourth picture twice. Not one 16x16 patch may differ, and the video has to move
+    clearly just before and after, so a slow pan, a fade or a still scene is never thinned out."""
+    np = np_mod()
+    w, h = size
+    k = min(1.0, 640 / max(w, h))
+    w, h = (max(16, round(s * k / 16) * 16) for s in (w, h))
+    mean, patch, prev = [0.0], [0.0], None
+    cmd = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", f"scale={w}:{h}:flags=area,format=yuv444p", "-fps_mode", "passthrough",
+           "-f", "rawvideo", "-"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        while len(raw := proc.stdout.read(w * h * 3)) == w * h * 3:
+            cur = np.frombuffer(raw, np.uint8).reshape(3, h, w).astype(np.float32)
+            if prev is not None:
+                d = np.abs(cur - prev)
+                mean.append(float(d[0].mean()))
+                patch.append(float(d.reshape(3, h // 16, 16, w // 16, 16).mean((2, 4)).max()))
+            prev = cur
+        if proc.wait() or len(mean) != len(repeats):
+            return repeats
+    def same(i, limit):
+        around = i - 1, i + 1
+        return (2 <= i < len(mean) - 1 and all(repeats[j] == "0" for j in (*around, i)) and patch[i] < limit and mean[i] < 0.6
+                and min(mean[j] for j in around) > 4 * mean[i] and min(patch[j] for j in around) > max(8, 4 * patch[i]))
+    flags = list(repeats)
+    for i in range(len(flags)):
+        # Every fifth picture is film stored at 30 fps. Where that rhythm shows, stronger traces of compression may differ too.
+        if same(i, 2.5) or same(i, 6) and (same(i - 5, 6) or same(i + 5, 6)):
+            flags[i] = "1"
+    return "".join(flags)
+
+
 def chapter_file(info, start, length, slow, path):
     """The source's chapters at their times in the result, or None if none is left."""
     lines = [";FFMETADATA1"]
@@ -3796,13 +3829,23 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                        None if missing else window["start"] + window.get("v_lead", 0.0) + n_frames / float(base))
 
     if "repeats" not in state:
+        twice = []
         state["repeats"] = repeated_frames(src, window, plan, n_frames)
         source_unchanged(src, st)
+        if (state["repeats"] and getattr(args, "faster", False) and plan["ai_model"] not in VIDEO_MODELS
+                and (plan["ai_model"] or plan["faces"] or (plan.get("cleanup") or {}).get("strength"))):
+            exact, state["repeats"] = state["repeats"], near_repeats(prep, state["repeats"], plan["out_size"])
+            twice = [i + 1 for i, (a, b) in enumerate(zip(exact, state["repeats"])) if a != b]
         if state["repeats"]:
             r = state["repeats"].count("1")
+            if twice:
+                say(f"      {len(twice)} of {n_frames} frames show the picture before again, as film in a 30 fps file does. Faster works on each picture once.")
             if r and (plan["interp"] or plan.get("fill_gaps")):
                 pictures = small_pictures(prep)
                 state["held"] = held_gaps(np_mod(), pictures, state["repeats"]) if len(pictures) == n_frames else []
+                # Film pictures that the file shows twice are shown twice again: nothing is missing there
+                state["held"] = sorted({*state["held"], *twice})
+            r -= len(twice)
             if r:
                 say(f"      {r} of {n_frames} frames repeat the picture before (the camera skipped them, or nothing moved)"
                     + ("; in-between frames will fill the gaps where things move" if plan["interp"] or plan.get("fill_gaps")

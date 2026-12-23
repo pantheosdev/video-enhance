@@ -183,7 +183,9 @@ class Export(unittest.TestCase):
             self.assertTrue(state["apple_motion"] and state["done"])
             code, text = export("b.mp4")
             self.assertEqual(code, 0, text)
-            self.assertGreater(self.likeness(root / "b.mp4", root / "whole.mp4"), 50)     # rounding differs now and then
+            # When the chip is very busy, Apple's way now and then changes one frame by an invisible amount (72 dB).
+            # Compression spreads that to about 46. Going over to RIFE by mistake would give 32.
+            self.assertGreater(self.likeness(root / "b.mp4", root / "whole.mp4"), 43)
             # An unfinished job from 1.8.5 keeps RIFE
             code, text = export("c.mp4", stop="part 3/4")
             work, = root.glob(".enhance-*.work")
