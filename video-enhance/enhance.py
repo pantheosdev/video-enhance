@@ -30,6 +30,8 @@ from functools import lru_cache
 from pathlib import Path
 
 VERSION = "2.5.5"
+LIGHT_LEVELS = "l_lo", "l_mid", "l_p90", "l_hi"
+GRAIN_LIGHT, GRAIN_FULL, GRAIN_DARK = 1.5, 3.0, 0.6       # see grain_level: where light and full clean-up came closest to the real picture
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
 ESR_BIN = TOOLS / "realesrgan" / "realesrgan-ncnn-vulkan"
@@ -391,6 +393,80 @@ def noise_sigma(gray):
     return float(np.sqrt(np.pi / 2) * np.abs(k).sum() / (6.0 * (ww - 2) * (hh - 2)))
 
 
+def frame_noise(np, cv2, frames):
+    """(grain, fine) in 8-bit levels: what differs between neighbouring frames after lining them up. Texture stays the
+    same, also when the camera moves; grain doesn't. grain: in the calmest quarter of the picture, coarse grain included
+    (a camera, tape or codec smears it over several pixels, and noise_sigma then reads almost nothing). fine: from
+    pixel to pixel, over the whole picture, which still shows in the dark, where most of it is cut off at black."""
+    flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
+    h, w = frames[0].shape
+    yy, xx = np.mgrid[:h, :w].astype(np.float32)
+    s = 12
+    rows, cols = h // s, w // s
+    if rows * cols < 40:
+        return 0.0, 0.0
+    cut = lambda z: z[:rows * s, :cols * s].reshape(rows, s, cols, s)
+    coarse = lambda d: cut(d - cv2.GaussianBlur(d, (0, 0), 2)).std((1, 3))
+    corner = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+    pixel = lambda d: cut(np.abs(cv2.filter2D(d, -1, corner))).mean((1, 3))
+    light = lambda z: cv2.GaussianBlur(z, (0, 0), 8) + 2
+    grain = fine = 0.0
+    steps = 0
+    for a, b in zip(frames[:-1], frames[1:]):
+        if np.abs(b[::3, ::3] - a[::3, ::3]).mean() < 0.05:
+            continue                        # the same picture shown again
+        steps += 1
+        if steps > 3:
+            break
+        gain = min(230 / max(float(np.percentile(a[::4, ::4], 99)), 1.0), 8.0)
+        f = flow.calc(*(np.clip(cv2.GaussianBlur(z, (0, 0), 1.2) * gain, 0, 255).astype(np.uint8) for z in (a, b)), None)
+        moved = cv2.remap(b, xx + f[..., 0], yy + f[..., 1], cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+        here = light(a)                     # a flickering lamp isn't grain
+        d0, d1 = ((z * (here / light(z)) - a) / math.sqrt(2) for z in (b, moved))
+        # Lining up softens grain a little: where nothing moved, compare the frames as they are
+        still = cut(d0 * d0).mean((1, 3)) <= 1.05 * cut(d1 * d1).mean((1, 3))
+        mean = cut(a).mean((1, 3))
+        use = (mean > 8) & (mean < 238)     # grain is cut off near black and white
+        if use.sum() > 20:
+            grain = max(grain, float(np.percentile(np.where(still, coarse(d0), coarse(d1))[use], 25)))
+        fine = max(fine, float(np.where(still, pixel(d0), pixel(d1)).mean()) * math.sqrt(math.pi / 2) / 6)
+    return grain, fine
+
+
+def grain_level(src, times, vf, size, area, window, stream):
+    """The grain and fine noise of the video (frame_noise), each the middle one of a few moments, and the most fine
+    noise at any of the darker moments. On known clips grain was 1.4 at most when clean, 0.8 to 2.1 with
+    light grain, 3.9 and up for old camera and tape recordings."""
+    try:
+        import cv2
+    except ImportError:
+        return {}
+    np = np_mod()
+    w, h = size
+    if area:
+        x, y, w, h = area
+        vf = f"{vf + ',' if vf else ''}crop={w}:{h}:{x}:{y}:exact=1"
+    cw, ch = min(w, 1280), min(h, 720)      # the middle is enough, and quick for 4K
+    vf = f"{vf + ',' if vf else ''}crop={cw}:{ch}:exact=1"
+
+    def moment(t):
+        # 14 frames: a camera that stores 5 pictures a second in a 30 fps file shows each one six times
+        cmd = (["ffmpeg", "-nostdin", "-v", "error", *seek_to(t)] + window["in"] + ["-i", src, "-map", f"0:{stream}", "-frames:v", "14",
+               "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        raw = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+        n = len(raw) // (cw * ch)
+        if n < 2:
+            return None
+        frames = np.frombuffer(raw[:n * cw * ch], np.uint8).reshape(n, ch, cw).astype(np.float32)
+        return (*frame_noise(np, cv2, frames), float(np.median(frames[0])) / 255)
+    with ThreadPoolExecutor(max_workers=1 if window.get("serial_samples") else 3) as pool:
+        found = [m for m in pool.map(moment, times) if m]
+    if not found:
+        return {}
+    middle = lambda i: round(sorted(m[i] for m in found)[len(found) // 2], 2)
+    return {"grain": middle(0), "dark_grain": round(max((m[1] for m in found if m[2] < 0.3), default=0.0), 2)}
+
+
 def parse_idet(text):
     m = re.findall(r"Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)", text)
     if not m:
@@ -680,6 +756,7 @@ def analyse_video(src, info, vs, window, args):
     if grays:
         sig = sorted(noise_sigma(g) for g in grays)
         a["noise"], a["noise_peak"] = sig[len(sig) // 2], sig[-1]
+        a.update(grain_level(src, times[1::2], probe_vf, (fw, fh), area, window, vs["index"]))
     else:
         a["noise"] = 0.0
 
@@ -823,6 +900,18 @@ def dark_zone_share(a, tone=None):
     return a.get("zone_share") or 0.0
 
 
+def lifted_grain(a, phases=None):
+    """Whether a dark video, or a dark part of it, has grain that brightening would turn into plain noise. In the dark
+    it measures small; after the lift it is two to seven times stronger. phases: see light_phases."""
+    if a.get("dark_grain", 0.0) < GRAIN_DARK:
+        return False
+    for part in [dict(a, **{k: ph[k] for k in LIGHT_LEVELS if k in ph}) for ph in phases or []] or [a]:
+        lift = tone_plan(part, auto_grain=False)
+        if lift and lift["mid_after"] >= 1.8 * lift["mid_before"]:
+            return True
+    return False
+
+
 def faces_from_source(plan):
     """Whether face repair should start from the video before AI clean-up.
 
@@ -830,6 +919,8 @@ def faces_from_source(plan):
     with a known face it won below these limits and lost, or left coloured blotches, above them.
     Brightening makes noise and compression damage far more visible."""
     a = plan["analysis"]
+    if plan.get("worn"):
+        return False
     if plan.get("tone") or plan.get("shadow_grain"):
         return a["noise"] < 2 and (a.get("bpp") or 0) >= 0.05
     return a["noise"] < 6
@@ -886,6 +977,10 @@ def tone_plan(a, cleaned=False, auto_grain=True):
     t = {"black": round(black, 4), "white": round(white, 4), "k": round(k, 3), "top": round(top, 3),
          "sat": round(sat, 3), "chroma_blur": 1.5 if gain > 2 else 0.0,
          "mid_before": round(mid, 3), "mid_after": round(mid_after, 3)}
+    if cleaned:
+        t["colour"] = 0.75
+        if a.get("dark_grain", 0.0) >= GRAIN_DARK and mid_after >= 1.8 * mid:
+            t["clean_at"] = round(min(2.0, max(1.0, 0.9 / white)), 3)
     # Restrict extra grain cleanup to steep lifts of genuinely dark, noisy footage.
     # Ramp the strength so adjacent lighting phases do not get radically different treatment.
     noise = a.get("noise", 0.0)
@@ -915,16 +1010,16 @@ def block_score(a):
     return a["block"]
 
 
-def cleanup_plan(a, args, w, h):
+def cleanup_plan(a, args, w, h, phases=None):
     """How much AI clean-up (compression speckles, blocks, noise) the source needs."""
     if args.cleanup == "off":
         return None, "off"
     if args.cleanup in ("light", "full"):
         return (0.6 if args.cleanup == "light" else 1.0), args.cleanup
-    return automatic_cleanup(a, w, h)
+    return automatic_cleanup(a, w, h, not args.no_color, phases)
 
 
-def automatic_cleanup(a, w, h):
+def automatic_cleanup(a, w, h, lifted=True, phases=None):
     """The automatic setting shared by processing and estimate guidance."""
     bpp = a.get("bpp")
     ebpp = bpp * CODEC_CREDIT.get(a.get("codec"), 1.0) if bpp is not None else None   # H.264-equivalent
@@ -934,13 +1029,16 @@ def automatic_cleanup(a, w, h):
     low = ebpp is not None and ebpp < (0.30 if small else 0.15)
     blk = block_score(a)
     damage = blk >= 1.6 or a["noise"] >= 1.2       # damage you can measure in the picture
+    grain = a.get("grain", 0.0)
+    if grain >= GRAIN_FULL or lifted and lifted_grain(a, phases):
+        return 1.0, "full"
     # A low bit rate alone isn't damage: a still, clean scene needs very few bits
     if ((starved and (damage or small or dark)) or blk >= 2.2 or a["noise"] >= 3.5
             or (dark and ebpp is not None and ebpp < 0.12) or (small and ebpp is not None and ebpp < 0.10)):
         return 1.0, "full"
     if not (damage or dark or small):
         return None, "off"          # big, bright and clean: AI clean-up would only wipe texture
-    if low or a["noise"] >= 1.6 or dark:
+    if low or a["noise"] >= 1.6 or dark or small and grain >= GRAIN_LIGHT:
         return 0.6, "light"
     return None, "off"
 
@@ -969,13 +1067,13 @@ def setting_suggestions(plan, args):
         hints.append("Compare Photo detail on this dark footage. The Video model can smear faces in low light.")
     if args.denoise == "auto":
         # Reuse the planner, including its codec and compression safeguards.
-        _, level = automatic_cleanup(a, *plan["src_size"])
+        _, level = automatic_cleanup(a, *plan["src_size"], not args.no_color, plan.get("tone_phases"))
         if level == "off":
             reason = "The sample shows little damage. Skipping AI cleanup saves time and protects texture."
-        elif a["noise"] >= 3.5:
+        elif a["noise"] >= 3.5 or a.get("grain", 0.0) >= GRAIN_FULL:
             reason = ("The sample is noisy. Check hair and fine edges for smoothing." if plan.get("combine") else
                       "The sample is noisy. Combine frames may recover detail. Check hair and fine edges.")
-        elif a["noise"] >= 2.5 and a["l_mid"] < 0.12 and not plan.get("combine"):
+        elif (a["noise"] >= 2.5 and a["l_mid"] < 0.12 or plan.get("worn")) and not plan.get("combine"):
             # Brightening makes this noise far more visible than it measures now
             reason = "The picture is very dark and noisy. Combine frames may recover detail."
         elif block_score(a) >= 1.6:
@@ -1316,7 +1414,8 @@ def build_plan(src, info, args, window):
         notes.append("full-range camera video → levels read correctly")
     if a.get("head_vf"):
         pre.append(a["head_vf"])
-    strength, clean_level = cleanup_plan(a, args, w, h)
+    phases = None if args.no_color else light_phases(src, a, vs, base, bwdif_mode, whole)
+    strength, clean_level = cleanup_plan(a, args, w, h, phases)
     if model == "rebuild" and args.cleanup == "auto":
         strength, clean_level = None, "off"         # Rebuild removes noise and compression damage by itself
     plan["cleanup"] = {"strength": strength, "level": clean_level}
@@ -1324,10 +1423,9 @@ def build_plan(src, info, args, window):
     tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
     if not args.no_color:
-        phases = light_phases(src, a, vs, base, bwdif_mode, whole)
         if phases:
             for ph in phases:
-                ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in ("l_lo", "l_mid", "l_p90", "l_hi") if k in ph}),
+                ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in LIGHT_LEVELS if k in ph}),
                                        **tone_options)
             lit = [ph for ph in phases if ph["tone"]]
             if lit and len(lit) < len(phases) or len({json.dumps(ph["tone"]) for ph in lit}) > 1:
@@ -1336,6 +1434,9 @@ def build_plan(src, info, args, window):
                 tone = min(lit, key=lambda ph: ph["l_mid"])["tone"]
             elif not lit:
                 tone = None
+    # Grain that needed the full clean-up: face repair then works differently (face_repair.py --worn)
+    plan["worn"] = bool(strength == 1.0 and (a.get("grain", 0.0) >= GRAIN_FULL
+                                             or not args.no_color and lifted_grain(a, phases)))
     active_tones = [ph["tone"] for ph in plan["tone_phases"]] if plan["tone_phases"] else [tone]
     plan["shadow_grain"] = any(t and t.get("shadow_grain") for t in active_tones)
     if plan["shadow_grain"]:
@@ -2290,6 +2391,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
                         args.append("--deep")
         if plain is not None:
             args += ["--plain", plain]
+        if "worn" not in plan:
+            args.append("--repeat-edges")       # a job begun before 1.21 ends the way it started
     if tones is not None and len({json.dumps(t) for t in tones}) > 1:
         tl = outdir.parent / "tones.json"
         tl.write_text(json.dumps(tones))
@@ -2464,7 +2567,7 @@ class FaceWorker:
 
 
 def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
-          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False):
+          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False):
     stats = workdir / "faces.json"
     track_state = framedir.parent / "faces_state.npz"
     previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
@@ -2478,6 +2581,8 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
             base += ["--anchor-size", *anchor_size]
         if from_anchor:
             base.append("--from-anchor")
+    if worn and args.face_fidelity <= 0.8:      # a higher fidelity asks for the video's own shapes
+        base.append("--worn")
     if half:
         base.append("--half")
         if neural:
@@ -3159,6 +3264,7 @@ def leave_noise(plan, args):
     if bits is not None and bits * CODEC_CREDIT.get(a.get("codec"), 1.0) < 0.06:
         return False
     return bool(not lifted and a["l_p90"] >= LIT_P90[0] and a["noise"] < 1.8 and a.get("noise_peak", 99) < 3
+                and a.get("grain", 0.0) < GRAIN_FULL
                 and block_score(a) < 2.2)
 
 
@@ -3840,7 +3946,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if plan.get("combine"):
         step("each frame is combined with its neighbours first")
     if cl.get("strength"):
-        step(f"AI clean-up of compression and noise: {cl['level']} (noise {a['noise']:.1f}{squeeze})")
+        step(f"AI clean-up of compression and noise: {cl['level']} (noise {max(a['noise'], a.get('grain', 0.0)):.1f}{squeeze})")
     elif cl.get("left"):
         step(f"light noise ({a['noise']:.1f}{squeeze}) → left to Faster's upscaler, which smooths it by itself")
     else:
@@ -3871,7 +3977,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
         step(f"no upscale needed ({W}×{H})")
-    step("face repair: " + (f"on (fidelity {args.face_fidelity})" if plan["faces"]
+    step("face repair: " + ("on (" + (f"fidelity {min(args.face_fidelity, 0.5)}, stronger for grainy video)" if plan.get("worn") and args.face_fidelity <= 0.8
+                                      else f"fidelity {args.face_fidelity})") if plan["faces"]
                             else "off (add --faces to turn it on)"))
     if plan.get("slow"):
         step(f"slow motion: {SPEEDS[plan['slow']]} speed, " + ("with AI in-between frames" if plan["interp"] else
@@ -4285,7 +4392,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                            src_short=min(whole["src_size"]), worker=worker if len(chunks) > 1 else None,
-                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", half=state["face_half"], neural=state["face_neural"], timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
                     shutil.rmtree(anchor, ignore_errors=True)

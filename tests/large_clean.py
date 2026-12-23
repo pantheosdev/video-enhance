@@ -113,7 +113,8 @@ class Picture(unittest.TestCase):
                 self.assertEqual(len({f.read_bytes() for f in files}), 1)
                 got[name] = psnr(cv2.imread(str(files[0])))
         self.assertGreater(got["half"], psnr(noisy) + 6)
-        self.assertGreater(got["half"], got["full"] - 3)
+        # 39.5 and 36.4 dB; the full way was 39.1 until its edges were mirrored in 1.21, the half way 36.4 as well
+        self.assertGreater(got["half"], got["full"] - 3.4)
 
 
 class WorkFolder(unittest.TestCase):

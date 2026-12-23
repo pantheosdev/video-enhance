@@ -458,3 +458,15 @@ Tests: tests/lighting.py. It also checks that no function in any engine file rea
 - tests/more_tracks.py looked for the engine in the wrong folder in the Git checkout, which failed the GitHub run of 1.20.1.
 - Correction to 1.20.1: the GitHub workflow did have a video whose light changes. Its runs for 1.17.0 to 1.19.0 were cancelled or stopped before that step. Run those steps before a release.
 - Known: 23.976 or 29.97 fps film asked for 25 or 50 fps comes out a hair off (24.996 for 25), because the ratio is kept to small numbers. Picture and sound stay together.
+
+## 1.21.0 build 39, 23 December: old, grainy and dark video
+
+Sharp clips were damaged like old camera, tape and night recordings and restored, and the results compared with the sharp originals.
+
+- The noise measurement read almost nothing on grain that a tape, camera or codec had smeared: six of eight tape-like clips got no clean-up at all, noisy camera clips the light one. `grain_level` compares neighbouring frames after lining them up, so texture and movement don't count. Grain from 3 up gets the full clean-up, from 1.5 the light one on small video.
+- Grain in the dark was judged before brightening, which makes it two to seven times stronger (`lifted_grain`). It now gets the full clean-up, also when only part of the video is dark. The clean-up network sees such video twice as bright ("clean_at") and it is darkened again after. After a full clean-up more colour comes back ("colour" 0.75 instead of 0.5).
+- The clean-up network works in steps of 64 pixels. The rest was filled by repeating the last row, which it took for stripes: streaks along the bottom, and noise left in a wide band above it. Now mirrored. Affects noisy video of nearly every size. Unfinished jobs from before keep their edges.
+- Repair faces, in video with such grain only: starts from the cleaned picture, uses more of the repair, starts at eyes 10 pixels apart and is full at 16 (was 12 and 32), and keeps light and colour from the video instead of its shapes (`--worn`, `keep_tone`). On clean video the old way came closer, so it stays there, and also for a face fidelity above 0.8.
+- Limits: below 10 pixels between the eyes the repair draws somebody else. Curls, gaps in teeth and small expressions that the recording lost do not come back, and expressions can change a little.
+- A blind review of 18 pictures chose the new version 18 times. It called dark video "not ready" compared with the originals: still too dim and soft.
+- Tried without gain: brightening with the full curve before the clean-up, cleaning twice, local contrast. Worth doing next: combining neighbouring frames by itself on grainy video (0.3 to 0.45 dB).

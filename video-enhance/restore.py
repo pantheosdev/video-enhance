@@ -77,7 +77,9 @@ def apply_tone(np, rgb, t):
     # Lift the colour less than the brightness: a dark face lifted 5x with its colour
     # lifted 5x too looks sunburnt. Colour grows by the square root (about 2.2x for a 5x lift),
     # close to how the same scene looks when it was lit properly.
-    cgain = np.where(ratio > 1.0, np.power(np.maximum(ratio, 1e-4), 0.5), ratio)
+    # Without the colour noise ("colour" is set when the clean-up ran in full) more of it can come back: on dark
+    # copies of known scenes the colours were then a third closer to the real ones.
+    cgain = np.where(ratio > 1.0, np.power(np.maximum(ratio, 1e-4), t.get("colour", 0.5)), ratio)
     if t.get("shadow_grain"):
         # Steep lifts can turn residual sensor speckles into visible colour.
         strength = t["shadow_grain"] * np.clip((0.28 - lum) / 0.17, 0, 1)
@@ -314,6 +316,8 @@ def main(argv=None, models=None, on_clean=None):
                          "about 1920x1080 on Macs with 16 GB or more")
     ap.add_argument("--one-pass", action="store_true",
                     help="with --quick: do most of the network's work in one pass through memory")
+    ap.add_argument("--repeat-edges", action="store_true",
+                    help="fill the picture up to the network's size as before 1.21 (for unfinished jobs)")
     ap.add_argument("--windows", action="store_true",
                     help="with --one-pass: use the matrix units of an M5 or later")
     ap.add_argument("--deep", action="store_true",
@@ -396,6 +400,7 @@ def main(argv=None, models=None, on_clean=None):
         restore_arch.ONE_PASS = bool(args.one_pass)
         restore_arch.WINDOWS = bool(args.windows)
         restore_arch.DEEP = bool(args.deep)
+        restore_arch.MIRROR = not args.repeat_edges
         # Faster also keeps the half-precision network's numbers in channels-last order: about 9%
         # quicker on the graphics chip, under a quarter of a level different. Not for 4K's half-size way.
         layout = (torch.channels_last if (args.one_pass or args.quick and not args.half_size) and device.type == "mps"
@@ -478,8 +483,12 @@ def main(argv=None, models=None, on_clean=None):
                         continue
             # Clean first, then brighten: cleaning a dark picture and then lifting it keeps
             # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
+            # Very dark, grainy video is shown to the AI evenly brighter ("clean_at"), and darkened again after:
+            # it was trained on normal light. That came 0.4 dB closer to the real scenes, with more fine detail.
             if net is not None:
-                x = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).unsqueeze(0).to(device)
+                even = t.get("clean_at", 1.0) if t else 1.0
+                seen = np.minimum(rgb * even, 1.0) if even > 1 else rgb
+                x = torch.from_numpy(np.ascontiguousarray(seen.transpose(2, 0, 1))).unsqueeze(0).to(device)
                 y = None
                 with torch.no_grad():
                     if net_half is not None:
@@ -493,6 +502,9 @@ def main(argv=None, models=None, on_clean=None):
                         y = clean(torch, net, x, tile, 32)
                     y = y.clamp_(0, 1)
                 y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
+                if even > 1:            # lamps that were cut off there come from the frame itself
+                    lamp = np.clip((rgb.max(axis=2, keepdims=True) * even - 0.9) / 0.1, 0, 1)
+                    y = y / even * (1 - lamp) + rgb * lamp
                 rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y
             if pending is not None:
                 pending.result()

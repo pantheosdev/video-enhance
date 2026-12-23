@@ -96,6 +96,7 @@ def _score_kernel():
 
 # Faster mode: the graphics chip's own attention routine. It rounds differently, by a few
 # thousandths of a brightness level inside the network, so it is used only when asked for.
+MIRROR = True
 FAST_ATTENTION = False
 
 
@@ -939,7 +940,9 @@ class SCUNet(nn.Module):
         h, w = x0.size()[-2:]
         paddingBottom = int(np.ceil(h/64)*64-h)
         paddingRight = int(np.ceil(w/64)*64-w)
-        x0 = nn.ReplicationPad2d((0, paddingRight, 0, paddingBottom))(x0)
+        # Mirrored, not repeated: in noisy video the network took repeated rows for stripes and kept the noise
+        mirror = MIRROR and paddingRight < w and paddingBottom < h
+        x0 = nn.functional.pad(x0, (0, paddingRight, 0, paddingBottom), mode="reflect" if mirror else "replicate")
 
         x1 = self.m_head(x0)
         x2 = self.m_down1(x1)

@@ -11,8 +11,8 @@ cat > "$app/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>local.videoenhance.studio</string>
 <key>CFBundleName</key><string>Video Enhance</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.20.2</string>
-<key>CFBundleVersion</key><string>38</string>
+<key>CFBundleShortVersionString</key><string>1.21.0</string>
+<key>CFBundleVersion</key><string>39</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

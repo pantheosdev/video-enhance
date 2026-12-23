@@ -148,6 +148,14 @@ def keep_shape(cv2, np, face, out, sigma):
     return np.clip(f_lo + detail * agree, 0, 255).astype(np.uint8)
 
 
+def keep_tone(cv2, np, face, out, sigma):
+    """For grainy video: the repair's face with the video's own light and colour. There the video's shapes are
+    blurred by the clean-up the grain needed, and keep_shape would keep that blur. Against known faces this
+    came closer to the real one than keep_shape, by eye and by numbers; on clean video it's the other way round."""
+    f, o = face.astype(np.float32), out.astype(np.float32)
+    return np.clip(o + cv2.GaussianBlur(f, (0, 0), sigma) - cv2.GaussianBlur(o, (0, 0), sigma), 0, 255).astype(np.uint8)
+
+
 def pick_device(torch, wanted):
     if wanted == "cpu":
         return torch.device("cpu")
@@ -159,6 +167,7 @@ def pick_device(torch, wanted):
 
 
 MAX_MISSED = 4
+WORN_EYES = 10, 16          # eye distance in the video, in pixels, where repair of grainy video starts and is full
 
 
 @dataclass
@@ -533,6 +542,9 @@ def repair(resources, argv, models):
                     help="keep the face's shapes (eyes, brows, mouth, outline) from the video itself and take "
                          "only detail finer than this many ORIGINAL video pixels from the repair. This stops "
                          "the repair from turning a blurry face into a different person. 0 = off (default 1.0)")
+    ap.add_argument("--worn", action="store_true",
+                    help="the video was grainy and went through the full clean-up: use more of the repair, also for "
+                         "smaller faces, and keep only light and colour from the video")
     ap.add_argument("--from-anchor", action="store_true",
                     help="the repair starts from the --anchor frames (the video before AI clean-up and upscaling) "
                          "instead of the AI-upscaled face, which keeps more of the face's real detail")
@@ -629,6 +641,11 @@ def repair(resources, argv, models):
 
     w = min(max(args.fidelity, 0.0), 1.0)
     blend = min(max(args.blend, 0.0), 1.0)
+    if args.worn:
+        # Eyes 16 pixels apart are enough here; under 10 the repair draws somebody else
+        w, blend = min(w, 0.5), 1 - (1 - blend) / 2
+        args.min_eye_px = min(args.min_eye_px, WORN_EYES[0])
+        args.min_src_eye_px, args.full_src_eye_px = min(args.min_src_eye_px, WORN_EYES[0]), min(args.full_src_eye_px, WORN_EYES[1])
     src_scale = max(args.src_scale, 1e-3)
     ramp_n = max(args.min_track, 1)
 
@@ -696,7 +713,7 @@ def repair(resources, argv, models):
         if sz <= 0:
             skipped_small += 1
             continue
-        fid = w + (max(w, 0.92) - w) * (1.0 - sz)
+        fid = w if args.worn else w + (max(w, 0.92) - w) * (1.0 - sz)
         # The 512-pixel crop places its eyes about 126 pixels apart.
         sigma = args.keep_shape * 126.0 / max(size, 1.0) if args.keep_shape > 0 else 0.0
         reaches_end = slots[indices[-1]] >= end_slot - MAX_MISSED - 1 and ti in saved_tracks
@@ -768,7 +785,9 @@ def repair(resources, argv, models):
                     wp = 0.45 * float(np.clip(1.0 - mad / 14.0, 0.0, 1.0))
                     if wp > 0.02:
                         out = cv2.addWeighted(out, 1.0 - wp, p_out, wp, 0)
-            if sigma > 0:
+            if sigma > 0 and args.worn:
+                out = keep_tone(cv2, np, face, out, sigma * 6)
+            elif sigma > 0:
                 out = keep_shape(cv2, np, anchor if anchor is not None else face, out, sigma)
             prev[ti] = (face.copy(), out.copy(), slot)
             if slot < end_slot:
