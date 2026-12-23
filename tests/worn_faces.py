@@ -27,9 +27,10 @@ class WornFaces(unittest.TestCase):
         src, out = Path(folder) / f"{name}.mp4", Path(folder) / f"{name}_out.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", "15", "-i", "-",
                         "-c:v", "libx264", "-crf", "24", "-pix_fmt", "yuv420p", str(src)], input=b"".join(f.tobytes() for f in frames), check=True)
-        run = subprocess.run([sys.executable, "-W", "ignore", str(ROOT / "enhance.py"), "--faces", "--scale", "2", "--fps", "keep",
+        run = subprocess.run([sys.executable, "-W", "ignore", str(ROOT / "enhance.py"), "--faces", "--scale", "2", "--fps", "keep", "--keep-temp",
                               "--out", str(out), str(src)], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout[-3000:] + run.stderr[-2000:])
+        self.log = "".join(p.read_text(errors="replace") for p in Path(folder).glob(".enhance-*/log.txt"))
         return run.stdout, read(out, 640, 360)
 
     def test_a_grainy_face_comes_back_closer_and_sharper(self):
@@ -42,6 +43,8 @@ class WornFaces(unittest.TestCase):
         self.assertGreater(match, 0.74)       # 0.731 and 0.75 before
         self.assertGreater(amount, 0.78)
         self.assertIn("stronger for grainy video", said)
+        # The repair starts from the cleaned picture enlarged plainly, not from the upscaler's
+        self.assertIn("--from-anchor", self.log)
 
     def test_a_clean_face_is_repaired_as_before(self):
         real = read(CLIP, 640, 360, 5)
@@ -56,10 +59,11 @@ class WornFaces(unittest.TestCase):
                 folder = Path(self.dir) / f"{fidelity}" / "frames"
                 folder.mkdir(parents=True)
                 try:
-                    E.faces(folder, Namespace(face_fidelity=fidelity), Path(self.dir), 1.0, worn=True)
+                    E.faces(folder, Namespace(face_fidelity=fidelity), Path(self.dir), 1.0, worn=True, worn_plain=True, anchor=folder)
                 except BaseException:
                     pass
             self.assertEqual("--worn" in log.call_args_list[0].args[0], wanted, fidelity)
+            self.assertEqual("--from-anchor" in log.call_args_list[0].args[0], wanted, fidelity)
 
     def compare(self, got, real):
         y, x = slice(100, 195), slice(258, 342)        # eyes, nose and mouth

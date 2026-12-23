@@ -463,8 +463,9 @@ def grain_level(src, times, vf, size, area, window, stream):
         found = [m for m in pool.map(moment, times) if m]
     if not found:
         return {}
+    # (0 means that no dark moment was seen; a dark one without any grain is 0.01)
     middle = lambda i: round(sorted(m[i] for m in found)[len(found) // 2], 2)
-    return {"grain": middle(0), "dark_grain": round(max((m[1] for m in found if m[2] < 0.3), default=0.0), 2)}
+    return {"grain": middle(0), "dark_grain": round(max((max(m[1], 0.01) for m in found if m[2] < 0.3), default=0.0), 2)}
 
 
 def parse_idet(text):
@@ -773,6 +774,7 @@ def analyse_video(src, info, vs, window, args):
             G = np.stack([g[::2, ::2] for g in grays])
             lo, hi = np.percentile(G, [0.2, 99.8])
             a["y_lo"], a["y_hi"] = 16 + float(lo) * 219 / 255, 16 + float(hi) * 219 / 255
+            a["l_top"] = float(max(np.percentile(g, 99.98) for g in G)) / 255      # even a small far lamp
         a["y_mean"] = float(Y.mean())
         # Colour cast: look at the most neutral-looking midtone pixels (walls, clothes, sky
         # haze). In a clean picture they sit near grey; a cast shifts all of them.
@@ -929,12 +931,13 @@ def faces_from_source(plan):
 EVEN_WHITE, EVEN_MID, EVEN_MOST = 0.09, 0.42, 0.55      # weak but even light: see tone_plan
 
 
-def tone_plan(a, cleaned=False, auto_grain=True):
+def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     """One fixed brightness curve for the whole clip, or None if the clip isn't dark.
     Aims for a natural night look: people and surroundings readable, blacks still
     black, lights not blown out, colours not pushed, noise not blown up.
     When the AI clean-up runs first, most of the noise is gone before the lift,
-    so a very dark clip may be lifted further."""
+    so a very dark clip may be lifted further.
+    washed: at least the light clean-up runs. a["l_top"]: the brightest thing in the whole video, not only in this part."""
     cap = 7.0 if cleaned else 4.5
     lo, mid, hi = a["l_lo"], a["l_mid"], a["l_hi"]
     p90 = a.get("l_p90", 0.0)
@@ -943,9 +946,23 @@ def tone_plan(a, cleaned=False, auto_grain=True):
     black = min(max(lo * 0.6, 0.0), 0.08)    # soft: the darkest detail isn't cut to pure black
     # Lamps in a night scene are far brighter than the rest. Where a tenth of the picture is nearly as bright as its
     # brightest point, the light was only too weak: white things were white, and grey ones made it look flat
-    # Only with the grain that weak light gives, so clean dark drawings and dark pictures made on purpose stay as they were
-    even = min(max((p90 / max(hi, 1e-3) - 0.6) / 0.12, 0.0), 1.0) if cleaned else 0.0
-    even *= min(max((0.35 - mid) / 0.10, 0.0), 1.0) * min(max(a.get("dark_grain", 0.0) / GRAIN_DARK - 0.5, 0.0) * 2, 1.0)
+    even = min(max((p90 / max(hi, 1e-3) - 0.6) / 0.12, 0.0), 1.0) * min(max((0.35 - mid) / 0.10, 0.0), 1.0)
+    # Something bright in another part of the video means that the camera could take it: then the dark part really is dark
+    # (a lamp switched off, a night after a day), and must not come out as bright as the rest.
+    brightest = max(a.get("l_top", hi), hi)
+    dim = min(max((0.42 - brightest) / 0.12, 0.0), 1.0)
+    if a.get("parts"):
+        even *= dim
+    # Only with the grain that weak light gives, so clean dark drawings and dark pictures made on purpose stay as they
+    # were. Many cameras smooth that grain nearly away: a trace of it is enough where nothing at all is bright, which
+    # a picture made dark on purpose hardly ever is.
+    grain = a.get("dark_grain", 0.0)
+    if grain < GRAIN_DARK:
+        even *= max(min(max(grain / GRAIN_DARK - 0.5, 0.0) * 2, 1.0) if cleaned else 0.0,
+                    min(max((grain - 0.05) / 0.10, 0.0), 1.0) * dim if cleaned or washed else 0.0)
+        cap = max(cap, 4.5 + 2.5 * even)     # little noise to show, so as far as after the clean-up
+    elif not cleaned:
+        even = 0.0
     white = min(max(hi, black + 0.30 - EVEN_WHITE * even), 1.0)
     span = white - black
     m = (mid - black) / span
@@ -987,8 +1004,12 @@ def tone_plan(a, cleaned=False, auto_grain=True):
     t = {"black": round(black, 4), "white": round(white, 4), "k": round(k, 3), "top": round(top, 3),
          "sat": round(sat, 3), "chroma_blur": 1.5 if gain > 2 else 0.0,
          "mid_before": round(mid, 3), "mid_after": round(mid_after, 3)}
+    # Colour noise is what holds the colour back (see apply_tone). It's gone after the full clean-up, and a video measured
+    # to have next to no grain never had it: at the usual half such video kept 68% of its skin colour and looked grey.
+    # 0 can mean that no dark moment was measured. At 1 some scenes got too much colour.
+    if cleaned or 0 < a.get("dark_grain", 0.0) < GRAIN_DARK:
+        t["colour"], t["vivid"] = 0.93, 0.85
     if cleaned:
-        t["colour"] = 0.85
         if a.get("dark_grain", 0.0) >= GRAIN_DARK and mid_after >= 1.8 * mid:
             t["clean_at"] = round(min(2.0, max(1.0, 0.9 / white)), 3)
     # Restrict extra grain cleanup to steep lifts of genuinely dark, noisy footage.
@@ -1430,13 +1451,14 @@ def build_plan(src, info, args, window):
     if model == "rebuild" and args.cleanup == "auto":
         strength, clean_level = None, "off"         # Rebuild removes noise and compression damage by itself
     plan["cleanup"] = {"strength": strength, "level": clean_level}
-    tone_options = {"cleaned": bool(strength) and strength >= 1.0, "auto_grain": args.denoise == "auto"}
+    tone_options = {"cleaned": bool(strength) and strength >= 1.0, "auto_grain": args.denoise == "auto", "washed": bool(strength)}
     tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
     if not args.no_color:
         if phases:
+            top = max([a.get("l_top", 0.0), a["l_hi"]] + [ph.get("l_hi", 0.0) for ph in phases])
             for ph in phases:
-                ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in LIGHT_LEVELS if k in ph}),
+                ph["tone"] = tone_plan(dict(a, **{k: ph[k] for k in LIGHT_LEVELS if k in ph}, l_top=top, parts=True),
                                        **tone_options)
             lit = [ph for ph in phases if ph["tone"]]
             if lit and len(lit) < len(phases) or len({json.dumps(ph["tone"]) for ph in lit}) > 1:
@@ -1448,6 +1470,8 @@ def build_plan(src, info, args, window):
     # Grain that needed the full clean-up: face repair then works differently (face_repair.py --worn)
     plan["worn"] = bool(strength == 1.0 and (a.get("grain", 0.0) >= GRAIN_FULL
                                              or not args.no_color and lifted_grain(a, phases)))
+    # and starts from the cleaned picture enlarged plainly: the upscaler sharpens the clean-up's mistakes in eyes and mouths
+    plan["worn_plain"] = plan["worn"]
     active_tones = [ph["tone"] for ph in plan["tone_phases"]] if plan["tone_phases"] else [tone]
     plan["shadow_grain"] = any(t and t.get("shadow_grain") for t in active_tones)
     if plan["shadow_grain"]:
@@ -2587,7 +2611,7 @@ class FaceWorker:
 
 
 def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
-          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False):
+          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False, worn_plain=False):
     stats = workdir / "faces.json"
     track_state = framedir.parent / "faces_state.npz"
     previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
@@ -2603,6 +2627,8 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
             base.append("--from-anchor")
     if worn and args.face_fidelity <= 0.8:      # a higher fidelity asks for the video's own shapes
         base.append("--worn")
+        if worn_plain and anchor is not None and not from_anchor:
+            base.append("--from-anchor")
     if half:
         base.append("--half")
         if neural:
@@ -2956,6 +2982,9 @@ def timescale(fps):
 
 
 def encode_command(inputs, count, fps, filters, crf, out, matrix="bt709"):
+    # Name the colours on the pictures themselves: straight from video to video (plain resizing) they still carry
+    # the source's names, and those win over the options below
+    filters = f"{filters},setparams=range=limited:colorspace={matrix}:color_primaries={matrix}:color_trc={matrix}"
     if Path(out).suffix == ".mov":       # --prores
         return ["ffmpeg", "-hide_banner", "-nostats", "-y", *inputs, "-frames:v", str(count), "-vf", filters,
                 "-c:v", "prores_ks", "-profile:v", "hq", "-vendor", "apl0", "-pix_fmt", "yuv422p10le",
@@ -2982,6 +3011,11 @@ def encode_evidence(prep, start, count, fps, size, matrix, crf, out, hevc10=Fals
     filters = (f"setpts=N/({fps})/TB,scale={w}:{h}:in_range=tv:out_range=tv:"
                f"flags=lanczos+accurate_rnd,format={pix_fmt}")
     colour = "smpte170m" if matrix == "bt601" else "bt709"
+    # Rare kinds of colour are converted. Unnamed ones aren't: FFmpeg would take HD for SD and change its colours.
+    rare = {"smpte240m": "smpte240m", "bt2020nc": "bt2020", "fcc": "fcc"}
+    named = next((s.get("color_space") for s in ffprobe(prep)["streams"] if s.get("codec_type") == "video"), None)
+    if named in rare:
+        filters = filters.replace("flags=", f"in_color_matrix={rare[named]}:out_color_matrix={'bt601' if colour == 'smpte170m' else 'bt709'}:flags=")
     if hevc10:
         filters += (
             f",setparams=range=limited:colorspace={colour}:"
@@ -3894,6 +3928,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         key["opts"]["slow"] = args.slow
     if getattr(args, "prores", False):
         key["opts"]["prores"] = True
+    if args.evidence:
+        if vs0.get("color_space") not in ("bt709", "smpte170m", "bt470bg"):
+            key["opts"]["colours"] = 2       # 1.23.0 reads unnamed HD colours right: don't mix with parts from before
     ending = "mov" if getattr(args, "prores", False) else "mp4"
     state_file = work / "state.json"
     time_before = 0.0
@@ -4427,7 +4464,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                            src_short=min(whole["src_size"]), worker=worker if len(chunks) > 1 else None,
-                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", worn_plain=bool(plan.get("worn_plain")), half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
                     shutil.rmtree(anchor, ignore_errors=True)
@@ -4567,7 +4604,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         codec = "hevc" if hevc10 else "h264"
         cmd += ["-bsf:v", f"{codec}_metadata=colour_primaries={code}:transfer_characteristics={code}:"
                 f"matrix_coefficients={code}:video_full_range_flag=0"]
-    cmd += ["-map_metadata", "2" if separate_audio else "1", "-c:v", "copy", "-t", f"{vid_len:.6f}", "-movflags", "+faststart",
+    cmd += ["-map_metadata", "2" if separate_audio else "1", "-c:v", "copy",
+            # Parts made before 1.23.0 can still carry the source's names, which the final check refuses
+            "-colorspace", colour, "-color_primaries", colour, "-color_trc", colour, "-t", f"{vid_len:.6f}", "-movflags", "+faststart",
             "-video_track_timescale", str(timescale(out_fps)),
             "-metadata", "comment=Enhanced with enhance.sh (SCUNet, RealBasicVSR, Real-ESRGAN, RIFE, CodeFormer, ffmpeg)", tmp_out]
     kept, failed = prepare_tracks(src, info, plan, window, args, work, vid_len)

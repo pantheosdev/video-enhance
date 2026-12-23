@@ -79,7 +79,14 @@ def apply_tone(np, rgb, t):
     # close to how the same scene looks when it was lit properly.
     # Without the colour noise ("colour" is set when the clean-up ran in full) more of it can come back: on dark
     # copies of known scenes the colours were then a third closer to the real ones.
-    cgain = np.where(ratio > 1.0, np.power(np.maximum(ratio, 1e-4), t.get("colour", 0.5)), ratio)
+    power = t.get("colour", 0.5)
+    if "vivid" in t:
+        # Skin in warm lamplight is recorded more colourful than any skin in daylight (0.8 to 0.95 here, against 0.75 at
+        # most). It would come out sunburnt, so what is that vivid already gets a little less.
+        c = rgb - lum[..., None]
+        strong = np.sqrt(np.einsum("ijk,ijk->ij", c, c)) / np.maximum(lum, 1e-3)
+        power = power + (t["vivid"] - power) * np.clip((strong - 0.65) / 0.25, 0, 1)
+    cgain = np.where(ratio > 1.0, np.power(np.maximum(ratio, 1e-4), power), ratio)
     if t.get("shadow_grain"):
         # Steep lifts can turn residual sensor speckles into visible colour.
         strength = t["shadow_grain"] * np.clip((0.28 - lum) / 0.17, 0, 1)

@@ -46,13 +46,85 @@ class Curve(unittest.TestCase):
         self.assertLess(max(after), E.EVEN_MOST)
 
     def test_clean_dark_pictures_stay_dark(self):
-        """A dark drawing or a night made on purpose has no grain from weak light."""
-        self.assertLessEqual(E.tone_plan(light(dark_grain=0.2), cleaned=True)["mid_after"], 0.321)
+        """A dark drawing has no grain from weak light, and a night made on purpose has something bright in it."""
+        for cleaned in (True, False):
+            for k in ({"dark_grain": 0.0}, {"dark_grain": 0.04}, {"dark_grain": 0.2, "l_hi": 0.45, "l_p90": 0.35}, {"dark_grain": 0.2, "l_hi": 0.8, "l_p90": 0.2}):
+                with self.subTest(cleaned=cleaned, **k):
+                    self.assertLessEqual(E.tone_plan(light(**k), cleaned=cleaned, washed=True)["mid_after"], 0.321)
+
+    def test_a_small_far_lamp_counts(self):
+        self.assertLessEqual(E.tone_plan(light(dark_grain=0.3, l_top=0.6), washed=True)["mid_after"], 0.321)
+
+    def test_little_grain_without_any_clean_up(self):
+        self.assertLessEqual(E.tone_plan(light(dark_grain=0.3))["mid_after"], 0.321)
+
+    def test_a_dark_part_of_a_bright_video(self):
+        """A lamp switched off must not make the picture brighter than it was with the lamp on."""
+        for cleaned, grain in ((False, 0.2), (False, 0.5), (True, 1.0)):
+            with self.subTest(cleaned=cleaned, grain=grain):
+                t = E.tone_plan(light(dark_grain=grain, l_top=0.74, parts=True), cleaned=cleaned, washed=True)
+                self.assertLessEqual(t["mid_after"], 0.321)
+                t = E.tone_plan(light(dark_grain=grain, l_top=0.26, parts=True), cleaned=cleaned, washed=True)
+                self.assertGreater(t["mid_after"], 0.36)            # dark all through: every part gets the fuller range
+
+    def test_a_camera_that_smooths_its_grain_away(self):
+        """Such video of weak, even light measures 0.1 to 0.5 and stayed dim, with grey for white."""
+        for cleaned in (True, False):
+            for grain in (0.15, 0.3, 0.5, 0.59):
+                with self.subTest(cleaned=cleaned, grain=grain):
+                    a = light(dark_grain=grain)
+                    t = E.tone_plan(a, cleaned=cleaned, washed=True)
+                    self.assertGreater(float(restore.tone_lum(np, np.float32([a["l_hi"]]), t)[0]), 0.8)
+                    self.assertTrue(0.36 <= t["mid_after"] <= 0.56, t)
+
+    def test_no_jumps_with_little_grain(self):
+        for cleaned in (True, False):
+            for key, values in (("l_mid", np.linspace(0.05, 0.19, 57)), ("l_hi", np.linspace(0.21, 0.6, 79)), ("dark_grain", np.linspace(0.01, 0.59, 80))):
+                after = [E.tone_plan(light(**{"dark_grain": 0.3, key: float(v)}), cleaned=cleaned, washed=True)["mid_after"] for v in values]
+                self.assertLess(max(abs(b - a) for a, b in zip(after, after[1:])), 0.03, (key, cleaned))
 
     def test_without_the_full_clean_up_nothing_changed(self):
         t = E.tone_plan(light(), cleaned=False)
         self.assertLessEqual(t["mid_after"], 0.321)
         self.assertNotIn("colour", t)
+
+
+class Colour(unittest.TestCase):
+    """Brightened dark video looked grey: skin kept 68 to 80% of its colour."""
+    def kept(self, cleaned, skin=(0.80, 0.55, 0.45), **k):
+        a = light(**k)
+        t = E.tone_plan(a, cleaned=cleaned)
+        bright = np.float32([[skin]])
+        dark = bright * (a["l_mid"] / 0.6)                              # the same skin in weak light
+        out = restore.apply_tone(np, dark.copy(), t)[0, 0]
+        share = lambda c: float((c[0] - c[2]) / (c @ np.float32([0.2126, 0.7152, 0.0722])))
+        return share(out) / share(bright[0, 0])
+
+    def test_skin_keeps_its_colour(self):
+        for cleaned, grain in ((True, 1.0), (True, 0.2), (False, 0.3), (False, 0.59)):
+            with self.subTest(cleaned=cleaned, grain=grain):
+                self.assertTrue(0.88 < self.kept(cleaned, dark_grain=grain) <= 1.0)
+
+    def test_skin_in_lamplight_isnt_sunburnt(self):
+        """Recorded more vivid than skin in daylight ever is: no more colour than 1.22.0 gave it."""
+        self.assertLess(self.kept(True, skin=(0.75, 0.38, 0.20)), 0.85)
+
+    def test_more_colourful_stays_more_colourful(self):
+        t = E.tone_plan(light(), cleaned=True)
+        lum = np.float32([0.2126, 0.7152, 0.0722])
+        found = []
+        for much in np.linspace(0, 1, 60):
+            c = np.float32([1 + 1.6 * much, 1 - 0.4 * much, 1 - 0.75 * much])
+            c = 0.09 * c / (c @ lum)
+            out = restore.apply_tone(np, c[None, None].astype(np.float32), t)[0, 0]
+            found.append(float((out[0] - out[2]) / (out @ lum)))
+        self.assertGreater(min(np.diff(found)), 0)
+
+    def test_colour_noise_is_still_held_back(self):
+        """Grain without the full clean-up, or grain that wasn't measured."""
+        for k in ({"dark_grain": 1.0}, {"dark_grain": 0.0}):
+            with self.subTest(k):
+                self.assertLess(self.kept(False, **k), 0.75)
 
 
 class Share(unittest.TestCase):
