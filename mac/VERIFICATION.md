@@ -395,3 +395,7 @@ The tip of Combine frames says that very grainy video gets it by itself. The tip
 ## 1.23.0 build 41, 23 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.24.0 build 42, 23 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.

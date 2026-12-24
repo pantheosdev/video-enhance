@@ -112,6 +112,23 @@ class Finish(unittest.TestCase):
         self.assertGreater(out.std(3).mean().item(), 0.05)                                    # its detail stays
         self.assertLess((rebuild.finish(big + fine, src, 240, 160, mix=0.0) - src.mean((2, 3), keepdim=True)).abs().max().item(), 1e-4)
 
+    def test_blotchy_colour_of_grainy_video_stays_out(self):
+        """The colour of tape and brightened dark video is blotchy. It came back over the AI's clean picture."""
+        g = torch.Generator().manual_seed(3); w = torch.tensor([0.2126, 0.7152, 0.0722]).view(1, 3, 1, 1)
+        spots = torch.nn.functional.interpolate(torch.randn(1, 3, 24, 32, generator=g) * 0.1, size=(96, 128), mode="bicubic")
+        spots = spots - (spots * w).sum(1, keepdim=True)                                # colour only, no light
+        big = torch.zeros(1, 3, 384, 512); left = lambda rough: rebuild.finish(big, spots, 512, 384, rough=rough).std().item()
+        self.assertLess(left(True), 0.55 * left(False))
+        src = torch.full((1, 3, 96, 128), 0.3) + torch.tensor([0.2, 0.0, -0.2]).view(1, 3, 1, 1)
+        self.assertLess((rebuild.finish(big, src, 512, 384, rough=True) - src.mean((2, 3), keepdim=True)).abs().max().item(), 0.005)
+
+    def test_the_edge_is_mirrored(self):
+        """Rows repeated up to a multiple of 8 came out as a comb of streaks along the bottom edge."""
+        x = torch.arange(20.0).view(1, 1, 20, 1).repeat(1, 3, 1, 21); y = rebuild.pad(x)
+        self.assertEqual(tuple(y.shape), (1, 3, 24, 24))
+        self.assertEqual(y[0, 0, 20:, 0].tolist(), [18.0, 17.0, 16.0, 15.0])
+        self.assertEqual(tuple(rebuild.pad(x[..., :16, :16]).shape), (1, 3, 16, 16))
+
     def test_uneven_sizes_on_the_graphics_chip(self):
         """862x454 made 1920x1012 failed: that chip can't average over uneven blocks. All sizes give the video's colours."""
         for chip in ["cpu"] + ["mps"] * torch.backends.mps.is_available():
@@ -162,6 +179,34 @@ class Choice(unittest.TestCase):
         self.assertEqual((plan["ai_model"], plan["faces"], plan["cleanup"]["strength"]), ("relayvsr", False, None))
         self.assertIn("faces and small text can change", said)
         self.assertNotIn("cas=", plan["post_filters"])
+
+    def test_grainy_video_is_cleaned_and_combined_first(self):
+        rng = np.random.default_rng(5)
+        write(self.src, [(scene(i, w=320, h=180) + rng.normal(0, 26, (180, 320, 3))).clip(0, 255).astype(np.uint8) for i in range(24)])
+        with mock.patch.object(enhance, "rebuild_problem", lambda: None):
+            plan, said = self.plan("--model", "rebuild")
+            self.assertEqual((plan["rough"], plan["cleanup"]["strength"], plan["combine"]), (True, 0.6, True))
+            self.assertIn("Automatic noise removal selects Light", said)
+            plan, _ = self.plan("--model", "rebuild", "--faster")                       # Faster changes nothing here
+            self.assertTrue(plan["combine"])
+            plan, _ = self.plan("--model", "rebuild", "--cleanup", "off")               # the user's choice stays
+            self.assertEqual((plan["rough"], plan["cleanup"]["strength"], plan.get("combine")), (True, None, None))
+            plan, said = self.plan()
+            self.assertNotIn("rough", plan)
+            self.assertIn("Rebuild under Upscaling often draws faces", said)
+        with mock.patch.object(enhance, "rebuild_problem", lambda: "no files"):
+            self.assertNotIn("Rebuild under", self.plan()[1])
+
+    def test_brightness_follows_what_is_cleaned(self):
+        """Dark video is lifted as after a full clean-up, but not when the user keeps its grain."""
+        made, real = [], enhance.tone_plan
+        rng = np.random.default_rng(5)
+        write(self.src, [(scene(i, w=320, h=180) * 0.6 + rng.normal(0, 26, (180, 320, 3))).clip(0, 255).astype(np.uint8) for i in range(24)])
+        with mock.patch.object(enhance, "rebuild_problem", lambda: None), \
+             mock.patch.object(enhance, "tone_plan", lambda a, cleaned=False, *b, **k: made.append(cleaned) or real(a, cleaned, *b, **k)):
+            for options, want in ((("--model", "rebuild"), True), (("--model", "rebuild", "--cleanup", "off"), False)):
+                made.clear(); self.plan(*options)
+                self.assertEqual(made[-1], want)
 
     def test_missing_files_and_small_macs(self):
         with mock.patch.object(enhance, "REBUILD_WEIGHTS", self.root / "none"):

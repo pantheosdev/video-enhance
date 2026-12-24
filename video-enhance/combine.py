@@ -8,6 +8,8 @@ are followed with optical flow, and where that fails the frame simply stays as i
 Called by enhance.py with --combine. Reads raw planar 10-bit video and writes the same.
 """
 import math
+import os
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from threading import local
 
@@ -15,12 +17,20 @@ import cv2
 import numpy as np
 
 RADIUS = 2          # neighbours on each side
+TOGETHER = 3        # frames worked on at once, at most: 0.29 s a frame alone at 1080p, 0.16 s by three
 BLUR = 1.5          # frames are compared slightly blurred, or the noise would hide what matches
 QUIET, NOISY = 1.0, 2.0     # below the first noise level frames stay untouched, above the second they combine fully
 REGION, SURE = 21, (0.3, 0.6)      # a pixel is blended if enough of what surrounds it can be
 EVEN, SMOOTH = 1.5, 3               # even_grain: what counts as grain rather than an edge, and how far it smooths
 AREA = 4.0          # and once more over an area this wide
 WHITE = math.sqrt(2) / (2 * BLUR * math.sqrt(math.pi))     # what that blur leaves of white noise in a difference
+
+
+def together(pixels):
+    """How many frames of this size to work on at once. Each takes about 370 bytes a pixel, 1.4 GB at 2560x1440:
+    the extra ones get a twelfth of the memory, and each frame needs four of the cores."""
+    memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    return max(1, min(TOGETHER, (os.cpu_count() or 4) // 4, 1 + int(memory / 12 / (370 * pixels))))
 
 
 def noise_level(y):
@@ -46,7 +56,7 @@ class Combiner:
     def __init__(self, grain=0.0):
         self.grain = grain
         self.own = local()          # neighbours are lined up side by side, each thread with its own flow
-        self.pool = ThreadPoolExecutor(2 * RADIUS)
+        self.pool = ThreadPoolExecutor(2 * RADIUS * TOGETHER)
         self.grid = None
 
     def neighbour(self, here, there):
@@ -120,7 +130,7 @@ class Combiner:
         h, w = here.soft.shape
         if self.grid is None or self.grid[0].shape != (h, w):
             yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-            self.grid = xx, yy
+            self.grid = xx, yy          # the same from every thread
         total = [p.copy() for p in here.planes]
         weights = [np.ones_like(p) for p in here.planes]
         squares = [np.ones_like(p) for p in here.planes]
@@ -176,23 +186,39 @@ def stream(frames, repeats=None, grain=0.0):
         if last is not None:
             yield last
 
-    window, at = [], 0         # distinct frames, and the next one to come out
-    for item in distinct():
-        window.append(item)
-        if len(window) - at > RADIUS:
-            yield from emit(work, window, at)
+    window, at, waiting = [], 0, deque()         # distinct frames, the next one to come out, and those being made
+    side_by_side, most = None, 1
+
+    def start():
+        here, times = window[at]
+        others = [f for i, (f, _) in enumerate(window) if i != at and abs(i - at) <= RADIUS]
+        waiting.append((side_by_side.submit(work.combine, here, others), times))
+
+    def ready(left):
+        while len(waiting) > left:
+            planes, times = waiting.popleft()
+            planes = planes.result()
+            for _ in range(times):
+                yield planes
+
+    try:
+        for item in distinct():
+            if side_by_side is None:
+                most = together(item[0].soft.size)
+                side_by_side = ThreadPoolExecutor(most)
+            window.append(item)
+            if len(window) - at > RADIUS:
+                yield from ready(most - 1)
+                start()
+                at += 1
+                if at > RADIUS:
+                    window.pop(0)
+                    at -= 1
+        while at < len(window):
+            yield from ready(most - 1)
+            start()
             at += 1
-            if at > RADIUS:
-                window.pop(0)
-                at -= 1
-    while at < len(window):
-        yield from emit(work, window, at)
-        at += 1
-
-
-def emit(work, window, at):
-    here, times = window[at]
-    others = [f for i, (f, _) in enumerate(window) if i != at and abs(i - at) <= RADIUS]
-    planes = work.combine(here, others)
-    for _ in range(times):
-        yield planes
+        yield from ready(0)
+    finally:
+        if side_by_side:
+            side_by_side.shutdown(cancel_futures=True)

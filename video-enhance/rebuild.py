@@ -197,7 +197,8 @@ class Large:
 
 
 def pad(lr):
-    h, w = lr.shape[-2:]; return F.pad(lr, (0, -w % 8, 0, -h % 8), mode="replicate")
+    # Mirrored: the AI takes a repeated last row for stripes and draws them, a comb of streaks along the edge
+    h, w = lr.shape[-2:]; return F.pad(lr, (0, -w % 8, 0, -h % 8), mode="reflect" if min(h, w) > 8 else "replicate")
 
 
 EVERY, BEFORE = 15, 3       # frames between key frames; earlier key frames the large network looks at
@@ -241,14 +242,17 @@ def broad(x, r):
     return f(f(x, k, (n, n, 0, 0)), k.transpose(2, 3), (0, 0, n, n))
 
 
-def finish(big, src, W, H, mix=1.0):
+def finish(big, src, W, H, mix=1.0, rough=False):
     """To the final size, with the video's own broad colours and light back under the new detail. mix: how
-    much of the AI's picture; the rest is the video, plainly enlarged."""
+    much of the AI's picture; the rest is the video, plainly enlarged.
+    rough: grainy video, whose colour is blotchy too, so only its broader colours are used."""
     h, w = src.shape[-2:]
     if big.shape[-2:] != (H, W):
         big = F.interpolate(big, size=(H, W), mode="bicubic", antialias=True, align_corners=False)
     small = F.interpolate(big, size=(h, w), mode="bicubic", antialias=True, align_corners=False)     # "area" needs even blocks on this chip
-    big = big + F.interpolate(broad(src - small, 2.0), size=(H, W), mode="bicubic", align_corners=False)
+    off = src - small; light = (off * off.new_tensor([0.2126, 0.7152, 0.0722]).view(1, 3, 1, 1)).sum(1, keepdim=True)
+    off = broad(light, 2.0) + broad(off - light, 6.0) if rough else broad(off, 2.0)
+    big = big + F.interpolate(off, size=(H, W), mode="bicubic", align_corners=False)
     return big if mix == 1 else torch.lerp(F.interpolate(src, size=(H, W), mode="bicubic", align_corners=False), big, mix)
 
 
@@ -296,7 +300,7 @@ def process(argv, models):
             for i, x in zip(range(k0, hi), pictures):
                 f, lr = feed(torch.from_numpy(x)); o, past = small.frame(pad(lr), both, past)
                 if i < lo: continue
-                o = finish(o[..., :fh * 4, :fw * 4], f, W, H, job.get("mix", 1.0)); o = ((o[0].permute(1, 2, 0) + 1) * 127.5).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
+                o = finish(o[..., :fh * 4, :fw * 4], f, W, H, job.get("mix", 1.0), job.get("rough", False)); o = ((o[0].permute(1, 2, 0) + 1) * 127.5).round().clamp(0, 255).to(torch.uint8).cpu().numpy()
                 done += 1; writing.append(pool.submit(write, done, o))
                 if len(writing) > 8: writing.pop(0).result()
                 if done % 5 == 0 or done == total: print(f"      rebuild: frame {done}/{total}", end="\r", flush=True)

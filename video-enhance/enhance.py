@@ -1096,11 +1096,19 @@ def setting_suggestions(plan, args):
                      f"{plan['dark_share']:.0%} of the picture is in shade.")
     if plan.get("ai_model") == "realbasicvsr" and (plan.get("tone") or a["l_mid"] < 0.30):
         hints.append("Compare Photo detail on this dark footage. The Video model can smear faces in low light.")
+    if (plan.get("worn") and str(plan.get("ai_model")).startswith("realesrgan") and math.prod(plan["src_size"]) <= 640 * 480
+            and rebuild_problem() is None):
+        hints.append("Small and grainy or very dark. Rebuild under Upscaling often draws faces and hair clearer here. Compare both in a preview.")
     if args.denoise == "auto":
         # Reuse the planner, including its codec and compression safeguards.
         _, level = automatic_cleanup(a, *plan["src_size"], not args.no_color, plan.get("tone_phases"))
+        rebuilding = plan.get("ai_model") == "relayvsr"
+        if rebuilding:
+            level = "light" if plan.get("rough") else "off"
         advise = not hasattr(args, "combine")        # not to somebody who has already decided
-        if level == "off":
+        if level == "off" and rebuilding:
+            reason = "Rebuild removes noise and compression damage by itself."
+        elif level == "off":
             reason = "The sample shows little damage. Skipping AI cleanup saves time and protects texture."
         elif a["noise"] >= 3.5 or a.get("grain", 0.0) >= GRAIN_FULL:
             reason = ("The sample is noisy. Check hair and fine edges for smoothing." if plan.get("combine") or not advise else
@@ -1448,10 +1456,14 @@ def build_plan(src, info, args, window):
         pre.append(a["head_vf"])
     phases = None if args.no_color else light_phases(src, a, vs, base, bwdif_mode, whole)
     strength, clean_level = cleanup_plan(a, args, w, h, phases)
-    if model == "rebuild" and args.cleanup == "auto":
-        strength, clean_level = None, "off"         # Rebuild removes noise and compression damage by itself
+    if model == "rebuild":
+        # It removes noise and compression damage by itself, but out of strong grain it draws texture and coloured
+        # blotches that were never there. Cleaned lightly first: +0.4 to 0.8 dB on faces in old, tape and dark video
+        plan["rough"] = bool(a.get("grain", 0.0) >= GRAIN_FULL or not args.no_color and lifted_grain(a, phases))
+        if args.cleanup == "auto":
+            strength, clean_level = (0.6, "light") if plan["rough"] else (None, "off")
     plan["cleanup"] = {"strength": strength, "level": clean_level}
-    tone_options = {"cleaned": bool(strength) and strength >= 1.0, "auto_grain": args.denoise == "auto", "washed": bool(strength)}
+    tone_options = {"cleaned": bool(strength) and strength >= 1.0 or model == "rebuild" and (bool(strength) or not plan["rough"]), "auto_grain": args.denoise == "auto", "washed": bool(strength)}
     tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
     if not args.no_color:
@@ -1689,9 +1701,9 @@ def build_plan(src, info, args, window):
     if plan["worn"] and str(plan["ai_model"]).startswith("realesrgan"):
         plan["ai_share"] = 0.5 if a.get("grain", 0.0) >= GRAIN_FULL else 0.3
     # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Not in Faster, which it would slow down
-    if getattr(args, "combine", plan["worn"] and not getattr(args, "faster", False)) and combine_problem(plan) is None:
+    if getattr(args, "combine", plan.get("rough") or plan["worn"] and not getattr(args, "faster", False)) and combine_problem(plan) is None:
         plan["combine"] = True
-        if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"]:
+        if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"] or plan.get("rough"):
             plan["combine_grain"] = max(a.get("grain", 0.0), a.get("dark_grain", 0.0))
     return plan
 
@@ -1972,7 +1984,7 @@ def upscale_rebuild(indir, outdir, plan, first, stretches, images, mix=1.0):
     """Rebuild: key frames by a large AI, every frame by a small one. Makes frames of the final size."""
     n = sum(hi - lo for *_, lo, hi in stretches)
     job = json.dumps({"weights": str(REBUILD_WEIGHTS), "first": first, "stretches": stretches,
-                      "feed": plan["feed"], "size": plan["out_size"], "mix": mix})
+                      "feed": plan["feed"], "size": plan["out_size"], "mix": mix, "rough": bool(plan.get("rough"))})
     for attempt in (1, 2):
         shutil.rmtree(outdir, ignore_errors=True)
         outdir.mkdir(parents=True)
@@ -3183,7 +3195,9 @@ def estimate_seconds(plan, window, W, H, base, out_fps):
     mp_out = W * H / 1e6
     t = 0.0
     if (plan.get("cleanup") or {}).get("strength"):
-        t += EST_CLEANUP * mp_in * n_in
+        # Rebuild also needs the key frames before each part cleaned: about 40 frames for each 10 s
+        ahead = 40 * max(0.0, float(window["dur"]) / 10 - 1) if plan["ai_model"] == "relayvsr" else 0
+        t += EST_CLEANUP * mp_in * (n_in + ahead)
     if plan.get("combine"):
         t += EST_COMBINE * mp_in * n_in
     model = plan["ai_model"]

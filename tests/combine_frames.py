@@ -68,6 +68,31 @@ class Frames(unittest.TestCase):
             for a, b in zip(before, after):
                 self.assertTrue(np.array_equal(a, b))
 
+    def test_several_at_once_change_nothing(self):
+        """Frames are blended side by side since 1.24: the same pictures in the same order as one by one."""
+        frames = [noisy(scene(4, 3 * i)) for i in range(9)]; repeats = "001000110"
+        for grain in (0.0, 6.0):
+            made = []
+            for n in (1, 3):
+                with mock.patch.object(combine, "together", lambda pixels: n):
+                    made.append(list(combine.stream(iter(frames), repeats, grain)))
+            self.assertEqual([len(m) for m in made], [9, 9])
+            for one, many in zip(*made):
+                for p, q in zip(one, many):
+                    self.assertTrue(np.array_equal(p, q))
+
+    def test_small_macs_do_fewer_at_once(self):
+        def on(gb, cores, w, h):
+            with mock.patch.object(combine.os, "sysconf", lambda k: gb * 2 ** 30 // 16384 if k == "SC_PHYS_PAGES" else 16384), \
+                 mock.patch.object(combine.os, "cpu_count", lambda: cores):
+                return combine.together(w * h)
+        self.assertEqual([on(24, 12, 1920, 1080), on(24, 12, 2560, 1440), on(16, 10, 1920, 1080), on(8, 8, 1920, 1080), on(8, 8, 640, 360)],
+                         [3, 2, 2, 1, 2])
+
+    def test_a_broken_frame_stops_it(self):
+        with mock.patch.object(combine.Combiner, "combine", side_effect=ValueError("broken")), self.assertRaisesRegex(ValueError, "broken"):
+            list(combine.stream(iter([noisy(scene(4)) for _ in range(6)])))
+
     def test_count_order_and_repeats(self):
         for n in (1, 2, 3, 5, 6, 9):
             got = list(combine.stream(iter([noisy(np.full((40, 60), 20.0 + 20 * i, np.float32), 0) for i in range(n)])))
