@@ -25,7 +25,22 @@ var tempo = AdvancedOptions()
 tempo.slow = 2; precondition(tempo.arguments(evidence:false,faces:false,model:"auto") == ["--slow","2"] && !tempo.customized)
 tempo.prores = true; precondition(tempo.arguments(evidence:false,faces:false,model:"auto") == ["--slow","2","--prores"] && tempo.customized)
 precondition(tempo.arguments(evidence:true,faces:false,model:"auto").isEmpty)
+var soft = AdvancedOptions(); soft.softer = true
+precondition(soft.arguments(evidence:false,faces:false,model:"auto") == ["--softer-colors"] && soft.customized)
+precondition(soft.arguments(evidence:true,faces:false,model:"auto").isEmpty)
+soft.originalColor = true; precondition(soft.arguments(evidence:false,faces:false,model:"auto") == ["--no-color"])
+precondition(!String(decoding:legacyData,as:UTF8.self).contains("softer"))
 precondition(!String(decoding:legacyData,as:UTF8.self).contains("slow") && !String(decoding:legacyData,as:UTF8.self).contains("prores"))
+// A new window starts with the best value; jobs and presets from before keep Faster off
+precondition(Studio().advanced.faster == true && !Studio().advanced.customized && !Studio().faces && Studio().advanced.softer == nil)
+let fresh = Studio(); fresh.source = URL(fileURLWithPath:"/bin/ls")
+precondition(PendingExport(fresh)!.command.contains("--faster"))
+let before = Studio(); before.source = fresh.source; before.advanced = AdvancedOptions()
+let older = PendingExport(before)!; precondition(older.advanced == nil && !older.command.contains("--faster"))
+fresh.restore(older); precondition(fresh.advanced.faster == nil && PendingExport(fresh)! == older)
+for model in ["auto","real","fast","video","anime","rebuild","lanczos"] {
+    let p = Studio(); p.model = model; precondition(PictureSettings(p).supported,"A preset can't be saved with "+model)
+}
 let e = Studio()
 e.source = URL(fileURLWithPath:"/tmp/v1.2 clip.mp4"); e.preview = false; e.advanced.prores = true
 precondition(e.destination!.lastPathComponent == "v1.2 clip_enhanced.mov")
@@ -87,6 +102,7 @@ for preview in [false,true] {
 let tmpURL = URL(fileURLWithPath:CommandLine.arguments[1]).deletingLastPathComponent()
 let history = tmpURL.appendingPathComponent("history.json")
 let app = Studio(historyURL:history)
+app.advanced = AdvancedOptions()        // as versions before 1.30 started
 app.source = URL(fileURLWithPath:CommandLine.arguments[0])
 app.output = tmpURL.appendingPathComponent("test #1.mp4")
 app.preview = false; app.size = "1440"; app.audio = "mute"; app.cleanup = "full"
@@ -120,7 +136,7 @@ precondition(restored.stageProgress == nil)
 app.editAdvanced()
 app.draft = AdvancedOptions(aiDetail:65, fidelity:90, sharpening:15, filmGrain:2,
     originalColor:true, force4x:true, partSeconds:4, crf:14)
-precondition(app.advanced == AdvancedOptions())
+precondition(app.advanced.originalColor == false && app.draft != app.advanced)
 app.applyAdvanced()
 precondition(!app.showAdvanced && app.advanced == app.draft)
 let custom = PendingExport(app)!

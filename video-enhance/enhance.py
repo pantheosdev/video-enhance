@@ -32,6 +32,7 @@ from pathlib import Path
 
 VERSION = "2.5.5"
 LIGHT_LEVELS = "l_lo", "l_mid", "l_p90", "l_hi"
+SOFTER = 0.7            # --softer-colors: brightened night video had 1.2 to 1.9 times the real colour of skin
 SKIN_MOST = 0.65        # colour as a part of the light: real faces in 28 known pictures had 0.15 to 0.67
 GRAIN_SEEN = 1.0        # from here on large, otherwise clean video is blended with its neighbours: 1 to 3 dB closer, below 0.7 nothing gained
 GRAIN_LIGHT, GRAIN_FULL, GRAIN_DARK = 1.5, 3.0, 0.6       # see grain_level: where light and full clean-up came closest to the real picture
@@ -1643,6 +1644,9 @@ def build_plan(src, info, args, window):
     post = ["scale=out_color_matrix=bt709:out_range=tv:flags=lanczos", "format=yuv444p"] + colfx
     if have_filter("deband") and not args.evidence:
         post.append("deband=1thr=0.015:2thr=0.015:3thr=0.015:range=16:blur=1")
+    if getattr(args, "softer_colors", False):       # in 10 bits, so weak colours don't step
+        post.append("format=yuv444p10le,lutyuv=" + ":".join(f"{c}='(val-512)*{SOFTER}+512'" for c in "uv"))
+        color_desc.append("softer colours")
     if args.sharpen > 0:
         # In 16 bits: cas rounds down, which in 8 bits took half a level of each, so 1 of light and 1.5 of red and blue
         post.append(f"format=yuv444p16le,cas={args.sharpen:.2f}" if have_filter("cas") else f"unsharp=5:5:{args.sharpen * 1.5:.2f}")
@@ -1713,9 +1717,11 @@ def build_plan(src, info, args, window):
         plan["ai_share"] = 0.5 if a.get("grain", 0.0) >= GRAIN_FULL else 0.3
     # Everything else is put right against the video's own frame: 0.5 to 1.3 dB closer to the real picture, less flicker.
     # Kept in the plan, so that an export stopped in an older version goes on looking the same
+    plan["worn_full"] = plan["worn"]         # Faster keeps the full upscaler here: up to 0.2 dB closer for a tenth more time
     plan["put_right"] = not plan["worn"] and str(plan["ai_model"]).startswith("realesrgan")
-    # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Not in Faster, which it would slow down
-    if getattr(args, "combine", plan.get("rough") or (plan["worn"] or plan["blend_only"]) and not getattr(args, "faster", False)) and combine_problem(plan) is None:
+    # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Since 1.30 with Faster too: leaving
+    # it out was what cost Faster its quality there (0.6 to 1.0 dB), and it is still done in half the time
+    if getattr(args, "combine", plan.get("rough") or plan["worn"] or plan["blend_only"]) and combine_problem(plan) is None:
         plan["combine"] = True
         if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"] or plan.get("rough") or plan["blend_only"]:
             plan["combine_grain"] = max(a.get("grain", 0.0), a.get("dark_grain", 0.0))
@@ -3340,7 +3346,7 @@ def quick_upscale(plan, args):
 
 def light_upscale(plan, args):
     """Faster mode: the lighter upscaler (1.13), about three times as fast at 2x and more at 4x."""
-    if not getattr(args, "faster", False) or args.ai_4x or plan.get("ai_model") not in ("realesrgan-x2plus", "realesrgan-x4plus"):
+    if not getattr(args, "faster", False) or args.ai_4x or plan.get("worn_full") or plan.get("ai_model") not in ("realesrgan-x2plus", "realesrgan-x4plus"):
         return False
     try:
         import faster
@@ -4009,6 +4015,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         key["opts"]["slow"] = args.slow
     if getattr(args, "prores", False):
         key["opts"]["prores"] = True
+    if getattr(args, "softer_colors", False):
+        key["opts"]["softer_colors"] = True
     if args.evidence:
         if vs0.get("color_space") not in ("bt709", "smpte170m", "bt470bg"):
             key["opts"]["colours"] = 2       # 1.23.0 reads unnamed HD colours right: don't mix with parts from before
@@ -5083,7 +5091,7 @@ def parse_args(argv):
     p.add_argument("--hevc10", action="store_true", default=argparse.SUPPRESS,
                    help="10-bit HEVC in MP4 for --evidence only. HDR inputs are tone mapped to SDR.")
     p.add_argument("--faster", action="store_true", default=argparse.SUPPRESS,
-                   help="saves time with tiny picture differences: about a quarter of the noise removal time, more on "
+                   help="on in the app. About half the time or less for the same quality, with tiny picture differences: about a quarter of the noise removal time, more on "
                         "4K, about a third of the upscaling time or more for video up to 1080p (on an M5 or later, "
                         "or with noise removal on), more than half of the face repair time and more than half of the "
                         "time for in-between frames")
@@ -5123,6 +5131,8 @@ def parse_args(argv):
                    help="noise clean-up (default auto)")
     p.add_argument("--no-color", action="store_true",
                    help="don't change brightness, contrast or colour (also turns off the night brightness lift)")
+    p.add_argument("--softer-colors", action="store_true", default=argparse.SUPPRESS,
+                   help="all colours a third weaker: for night video whose faces come out too orange")
     p.add_argument("--stabilize", action="store_true",
                    help="steady a shaky hand-held camera (not needed for fixed cameras)")
     p.add_argument("--sharpen", type=float, default=0.3, help="0 to 1, default 0.3")
@@ -5164,6 +5174,8 @@ def parse_args(argv):
         p.error("--slow changes the video and can't be used with --evidence")
     if getattr(args, "combine", False) and args.evidence:
         p.error("--combine changes the picture and can't be used with --evidence")
+    if getattr(args, "softer_colors", False) and (args.evidence or args.no_color):
+        p.error("--softer-colors changes the colours and can't be used with " + ("--evidence" if args.evidence else "--no-color"))
     if getattr(args, "prores", False):
         if args.evidence:
             p.error("--prores can't be used with --evidence")

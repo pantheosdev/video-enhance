@@ -16,6 +16,10 @@ struct AdvancedOptions: Codable, Equatable {
     var combine: Bool?     // the same
     var slow: Int?         // slow motion, 2 or 4 times
     var prores: Bool?
+    var softer: Bool?      // softer colours
+
+    // What a new window starts with: the best quality for the time. Older jobs and presets keep what they were saved with
+    static var best: AdvancedOptions { var a = AdvancedOptions(); a.faster = true; return a }
 
     // Faster, Combine frames and Speed have their own controls in the main window
     var customized: Bool {
@@ -36,7 +40,7 @@ struct AdvancedOptions: Codable, Equatable {
         if faces && model != "rebuild" && fidelity != 80 { flags += ["--face-fidelity",String(fidelity/100)] }
         if sharpening != 30 { flags += ["--sharpen",String(sharpening/100)] }
         if filmGrain != 0 { flags += ["--grain",String(filmGrain)] }
-        if originalColor { flags.append("--no-color") }
+        if originalColor { flags.append("--no-color") } else if softer == true { flags.append("--softer-colors") }
         if faster == true { flags.append("--faster") }
         if combine == true { flags.append("--combine") }
         if let slow, slow > 1 { flags += ["--slow", String(slow)] }
@@ -304,8 +308,8 @@ final class Studio: ObservableObject {
     @Published var evidence = false
     @Published var audio = "auto"
     @Published var model = "auto"
-    @Published var advanced = AdvancedOptions()
-    @Published var draft = AdvancedOptions()
+    @Published var advanced = AdvancedOptions.best
+    @Published var draft = AdvancedOptions.best
     @Published var showAdvanced = false
     @Published var stageProgress: Double?
     @Published var stageTitle = ""
@@ -965,6 +969,11 @@ struct AdvancedSettings: View {
                         tip:"Adds light texture to very smooth pictures.")
                 Toggle("Disable automatic color and brightness changes",isOn:$studio.draft.originalColor)
                     .tip("Keeps the original look.",warning:"Dark areas stay dark.")
+                Toggle("Softer colors",isOn:Binding(
+                    get:{ studio.draft.softer == true && !studio.draft.originalColor },
+                    set:{ studio.draft.softer = $0 ? true : nil }))
+                    .tip("For night video where faces come out too orange.",warning:"Other colors get weaker too.")
+                    .disabled(studio.draft.originalColor)
                 Toggle("Force the 4× AI model for Automatic or Photo detail",isOn:$studio.draft.force4x)
                     .tip("Uses the larger upscaler.",warning:"Much slower, often with little gain.")
                     .disabled(!["auto","real"].contains(studio.model))
@@ -1278,8 +1287,8 @@ struct Workspace: View {
                                  warning:"Zooms in a little, which trims the edges.")
                         option("Faster",Binding(get:{ studio.advanced.faster == true },
                                                 set:{ studio.advanced.faster = $0 ? true : nil }))
-                            .tip("Quicker upscaling, noise removal, faces and in-between frames. Small details can differ.",
-                                 warning:"No effect without any of these.")
+                            .tip("Best value: about the same quality in half the time or less.",
+                                 warning:"Small details can differ.")
                     }
                 }.padding(.horizontal,2).padding(.vertical,2)
             }

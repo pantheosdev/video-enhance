@@ -27,7 +27,7 @@ struct PictureSettings: Codable, Equatable {
             && ["auto","light","full","off"].contains(cleanup)
             && ["auto","gentle","strong","off"].contains(shadows)
             && ["auto","keep","mute"].contains(audio)
-            && ["auto","real","fast","video","anime","lanczos"].contains(model)
+            && ["auto","real","fast","video","anime","rebuild","lanczos"].contains(model)
             && [a.aiDetail,a.fidelity,a.sharpening].allSatisfy { (0...100).contains($0) }
             && (0...10).contains(a.filmGrain) && [2,4,10,20].contains(a.partSeconds)
             && [14,17,20].contains(a.crf)

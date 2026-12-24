@@ -119,6 +119,8 @@ class Suitable(unittest.TestCase):
             self.assertFalse(enhance.light_upscale(job(), args))
         for model in (None, "realbasicvsr", "realesrgan-x4plus-anime"):
             self.assertFalse(enhance.light_upscale(job(ai_model=model), on))
+        self.assertFalse(enhance.light_upscale(job(worn_full=True), on))        # heavy grain: the full one, up to 0.2 dB closer
+        self.assertTrue(enhance.light_upscale(job(worn=True), on))              # a job begun before 1.30 goes on as it was
         for wrong in (Path("/nowhere"), Path(__file__)):        # missing or damaged: the larger upscaler
             with mock.patch.object(enhance, "LIGHT_WEIGHTS", wrong):
                 self.assertFalse(enhance.light_upscale(job(), on))

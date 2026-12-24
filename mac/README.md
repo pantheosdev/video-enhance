@@ -150,3 +150,9 @@ The smallest window is 730 points high.
 ## Version 1.8.2
 
 **Faster** now uses the Neural Engine for smaller videos too, and speeds up Repair faces. Measured on the M6 with 3-second clips made 1080p: 640×360 1m 43s → 52s, 854×480 1m 15s → 45s; with Repair faces, a piano lesson 3m 09s → 1m 35s. Faces scored the same against the original faces. Exports with Faster off are unchanged; with Repair faces they are slightly quicker too.
+
+## Version 1.30.0
+
+**Faster** is on in a new window: measured against known originals the picture is as good, in half the time or less. Saved presets and unfinished exports keep the setting they were made with.
+
+**Softer colors** in Advanced makes all colours weaker, for night video where faces come out too orange. Off by default.

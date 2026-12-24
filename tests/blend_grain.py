@@ -168,7 +168,8 @@ class Choice(unittest.TestCase):
         self.assertTrue(self.plan(11))
         self.assertFalse(self.plan(0))
         self.assertTrue(self.plan(0, "--combine", "--cleanup", "light"))
-        for option in ("--no-combine", "--faster", "--evidence"):
+        self.assertTrue(self.plan(11, "--faster"))          # without it Faster was 0.6 to 1.0 dB worse on such video
+        for option in ("--no-combine", "--evidence"):
             self.assertFalse(self.plan(11, option), option)
 
     def large(self, sigma, *extra, engine=ROOT, size=(1920, 1080)):
@@ -189,9 +190,10 @@ class Choice(unittest.TestCase):
         """Its grain was left in the export: 1 to 3 dB further from the real picture than with blending."""
         self.assertEqual(self.large(5), (True, False))
         self.assertEqual(self.large(5, size=(1280, 720)), (True, False))
+        self.assertEqual(self.large(5, "--faster"), (True, False))
         self.assertEqual(self.large(6, size=(640, 360)), (False, False))       # 0.6 dB further off in one small scene
         self.assertEqual(self.large(0), (False, False))
-        for option in (["--no-combine"], ["--faster"], ["--evidence"], ["--cleanup", "off"]):
+        for option in (["--no-combine"], ["--evidence"], ["--cleanup", "off"]):
             self.assertEqual(self.large(5, *option), (False, False), option)
 
 
