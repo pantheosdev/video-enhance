@@ -41,7 +41,7 @@ several.running = false
 let names = several.exports.waiting.map { $0.job.label }
 precondition(names == ["one_enhanced.mp4","two_enhanced_2.mp4","one_enhanced_2.mp4"],"\(names)")
 let sent = several.exports.waiting[0].job.command
-precondition(sent.contains("rebuild") && !sent.contains("--faces") && sent.last == extra[0].path)
+precondition(sent.contains("rebuild") && sent.contains("--faces") && sent.last == extra[0].path)
 board.clearContents(); board.writeObjects([extra[1] as NSURL]); precondition(several.acceptDrop(board) && several.source?.lastPathComponent == "two.mp4")
 print("PASS Several videos join the queue, also during an export")
 precondition(jobs[0].job.advanced?.hevc10 == nil && jobs[1].job.advanced?.hevc10 == true)

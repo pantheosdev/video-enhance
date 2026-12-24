@@ -13,6 +13,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parents[1]
@@ -23,6 +24,7 @@ import rebuild
 import torch
 
 W, H = 128, 72
+NEWS = Path("/Applications/iMovie.app/Contents/Resources/Newscast.mov")
 READY = enhance.rebuild_problem() is None and torch.backends.mps.is_available()
 
 
@@ -176,7 +178,7 @@ class Choice(unittest.TestCase):
     def test_plan(self):
         with mock.patch.object(enhance, "rebuild_problem", lambda: None):
             plan, said = self.plan("--model", "rebuild", "--faces", "--faster")
-        self.assertEqual((plan["ai_model"], plan["faces"], plan["cleanup"]["strength"]), ("relayvsr", False, None))
+        self.assertEqual((plan["ai_model"], plan["faces"], plan["cleanup"]["strength"]), ("relayvsr", True, None))
         self.assertIn("faces and small text can change", said)
         self.assertNotIn("cas=", plan["post_filters"])
 
@@ -257,6 +259,35 @@ class Export(unittest.TestCase):
             self.assertLess(abs(whole - real).mean((1, 2, 3)).max(), 9)
             self.assertLess(abs(whole.mean((1, 2)) - real.mean((1, 2))).max(), 3)
             self.assertLess(abs(whole - made["stopped"]).max(), 1)
+
+    @unittest.skipUnless(NEWS.is_file() and enhance.CODEFORMER.is_dir(), "needs a video with a face and the face model")
+    def test_faces_get_half_from_the_face_repair(self):
+        """From the right frame, also in later parts, which bring key frames from before them: no further from the real face."""
+        def news(path, start=0):
+            raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(start), "-i", str(path), "-frames:v", "30", "-vf", "fps=15,scale=640:360",
+                                  "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+            return np.frombuffer(raw, np.uint8).reshape(-1, 360, 640, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root, real = Path(tmp), news(NEWS, 12)
+            src, rng = root / "small.mp4", np.random.default_rng(2)
+            damage = lambda f: cv2.resize(cv2.GaussianBlur(f, (0, 0), 1.4), (320, 180), interpolation=cv2.INTER_AREA) + \
+                cv2.GaussianBlur(rng.normal(0, 1, (180, 320)).astype(np.float32), (0, 0), .6)[..., None] * 20
+            write(src, [damage(f).clip(0, 255).astype(np.uint8) for f in real], 15)
+            made = []
+            for more in ([], ["--faces"]):
+                out = root / f"out{len(more)}.mp4"
+                run = subprocess.run([sys.executable, str(ROOT / "enhance.py"), "--model", "rebuild", "--scale", "2", "--fps", "keep", "--no-color",
+                                      "--chunk-seconds", "1", *more, "--out", str(out), str(src)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stdout[-1500:] + run.stderr[-500:])
+                made.append(news(out))
+            self.assertRegex(run.stdout, r"faces repaired in (2[5-9]|30) of 30 frames")
+            find = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+            x, y, w, h = max(find.detectMultiScale(cv2.cvtColor(real[0], cv2.COLOR_RGB2GRAY), 1.1, 5), key=lambda b: b[2])
+            soft = lambda f: cv2.GaussianBlur(f[y:y + h, x:x + w].astype(np.float32), (0, 0), 1)
+            alone, both = ([float(((soft(a) - soft(b)) ** 2).mean()) for a, b in zip(m, real)] for m in made)
+            print("face error, Rebuild alone and with face repair, by part:", *(f"{np.mean(alone[i:i + 15]):.0f} {np.mean(both[i:i + 15]):.0f}" for i in (0, 15)))
+            for i in (0, 15):
+                self.assertLess(np.mean(both[i:i + 15]), 1.05 * np.mean(alone[i:i + 15]))
 
 
 if __name__ == "__main__":

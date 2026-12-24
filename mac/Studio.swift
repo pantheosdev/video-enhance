@@ -74,7 +74,7 @@ struct PendingExport: Codable, Equatable, Identifiable {
         var args = ["--res",size,"--shadows",shadows]      // the engine names evidence jobs by it too
         if evidence { args.append("--evidence") } else {
             args += ["--fps",fps,"--model",model,"--cleanup",cleanup]
-            if faces && model != "rebuild" { args.append("--faces") }
+            if faces { args.append("--faces") }
             if stabilize { args.append("--stabilize") }
         }
         args += ["--out",destination]
@@ -1273,7 +1273,6 @@ struct Workspace: View {
                         option("Repair faces",$studio.faces)
                             .tip("Sharpens blurry faces with AI.",
                                  warning:"Can invent details and slightly change a face.")
-                            .disabled(studio.model == "rebuild")       // it redraws faces itself
                         option("Stabilize",$studio.stabilize)
                             .tip("Steadies shaky hand-held video.",
                                  warning:"Zooms in a little, which trims the edges.")

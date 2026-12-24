@@ -514,3 +514,9 @@ Measured as for 1.21.0: sharp clips damaged like old camera, tape and night reco
 - The hint about noise removal no longer contradicts the plan with Rebuild, and the time estimate counts the frames before each part that are cleaned as well.
 - Known (independent review): Rebuild can change a person's likeness, run teeth into the lip or invent an earring, and leaves a few white specks. `rough` is a hard limit at grain 3.0, so two similar clips can look different. The colour of a very small object that the AI gets wrong stays wrong in grainy video.
 - Tried without gain: full clean-up before Rebuild (faces go soft), an even broader colour (10 points: the same).
+
+## 1.25.0 build 43, 23 December: Repair faces together with Rebuild
+
+- Repair faces was left out with Rebuild. Now half of each face comes from the face repair and half from Rebuild (`--worn --from-anchor --anchor-share 0.5 --blend 0` in `face_repair.py`). The two AIs make different mistakes: smiles that Rebuild closed come back, broken teeth heal, and hair stays Rebuild's.
+- The repair starts from the average of the cleaned video and Rebuild's face. From the cleaned video alone it drew leftover grain as a scratch on a forehead and stubble on a chin; from Rebuild's face alone it kept more of its mistakes.
+- The frames that Rebuild looks at before and after a part are now dropped from its input folder too, or later parts would take faces from the wrong frame.

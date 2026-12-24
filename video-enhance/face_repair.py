@@ -548,6 +548,8 @@ def repair(resources, argv, models):
     ap.add_argument("--from-anchor", action="store_true",
                     help="the repair starts from the --anchor frames (the video before AI clean-up and upscaling) "
                          "instead of the AI-upscaled face, which keeps more of the face's real detail")
+    ap.add_argument("--anchor-share", type=float, default=1.0,
+                    help="with --from-anchor: how much of the start is the --anchor face; the rest is this frame's own")
     ap.add_argument("--half", action="store_true",
                     help="Faster mode: run the face model at half precision on the graphics chip (about twice as fast; "
                          "the faces differ by a fraction of a level)")
@@ -865,7 +867,8 @@ def repair(resources, argv, models):
             predictions = []
             for (ti, _, _, fid, _), face, anchor in zip(todo, helper.cropped_faces, anchors):
                 if args.from_anchor and anchor is not None:
-                    face = anchor
+                    share = args.anchor_share
+                    face = anchor if share == 1 else cv2.addWeighted(anchor, share, face, 1 - share, 0)
                 tt = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
                 normalize(tt, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
                 if neural_pool and (slots[i] + ti) % NEURAL_SHARE == 0:

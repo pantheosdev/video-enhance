@@ -1418,8 +1418,6 @@ def build_plan(src, info, args, window):
         import rebuild
         ai = ("relayvsr", 4)        # also at the same size, to repair damage
         plan["feed"] = rebuild.feed_size(w, h, W, H)
-        if args.faces and not args.no_faces:
-            notes.append("Rebuild already redraws faces, so Repair faces is left out")
         if args.sharpen == 0.3:
             args = argparse.Namespace(**{**vars(args), "sharpen": 0.0})     # its picture is crisp already
     elif s > 1.05 and model != "lanczos":
@@ -1692,7 +1690,7 @@ def build_plan(src, info, args, window):
             if "decoder" in err.lower() and "not found" in err.lower() or "no decoder" in err.lower():
                 raise Stop(f"This video's sound ({ast.get('codec_name') or 'unknown format'}) can't be read. "
                            "Set Audio to Mute (--no-audio) to export the picture.")
-    plan["faces"] = bool(args.faces) and not args.no_faces and model != "rebuild"
+    plan["faces"] = bool(args.faces) and not args.no_faces
     # Keep older checkpoints on their original detector geometry across parts.
     if plan["faces"]:
         plan["eye_spacing"] = True
@@ -2623,7 +2621,7 @@ class FaceWorker:
 
 
 def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
-          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False, worn_plain=False):
+          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False, worn_plain=False, rebuilt=False):
     stats = workdir / "faces.json"
     track_state = framedir.parent / "faces_state.npz"
     previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
@@ -2637,7 +2635,11 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
             base += ["--anchor-size", *anchor_size]
         if from_anchor:
             base.append("--from-anchor")
-    if worn and args.face_fidelity <= 0.8:      # a higher fidelity asks for the video's own shapes
+    if rebuilt:
+        # Two AIs that make different mistakes: half of each face from each. From the video alone the repair draws
+        # leftover grain as scratches and stubble, from Rebuild's face alone it keeps that one's mistakes
+        base += ["--worn", "--from-anchor", "--anchor-share", "0.5", "--blend", "0"]
+    elif worn and args.face_fidelity <= 0.8:      # a higher fidelity asks for the video's own shapes
         base.append("--worn")
         if worn_plain and anchor is not None and not from_anchor:
             base.append("--from-anchor")
@@ -4054,7 +4056,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
         step(f"no upscale needed ({W}×{H})")
-    step("face repair: " + ("on (" + (f"fidelity {min(args.face_fidelity, 0.5)}, stronger for grainy video)" if plan.get("worn") and args.face_fidelity <= 0.8
+    step("face repair: " + ("on (half of each face, the other half is Rebuild's)" if plan["faces"] and plan["ai_model"] == "relayvsr" else "on (" + (f"fidelity {min(args.face_fidelity, 0.5)}, stronger for grainy video)" if plan.get("worn") and args.face_fidelity <= 0.8
                                       else f"fidelity {args.face_fidelity})") if plan["faces"]
                             else "off (add --faces to turn it on)"))
     if plan.get("slow"):
@@ -4436,6 +4438,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     state["vsr_fallback"] = True
             elif plan["ai_model"] == "relayvsr":
                 upscale_rebuild(cur, tmp / "up", plan, first, stretches, both_networks, args.ai_mix)
+                trim_frames(cur, head, tail)            # face repair looks at them too
                 fitted = True       # comes out at the final size
             elif quick:
                 fitted = True       # already done during the clean-up
@@ -4478,7 +4481,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                            src_short=min(whole["src_size"]), worker=worker if len(chunks) > 1 else None,
-                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", worn_plain=bool(plan.get("worn_plain")), half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", worn_plain=bool(plan.get("worn_plain")), rebuilt=plan["ai_model"] == "relayvsr", half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
                     shutil.rmtree(anchor, ignore_errors=True)
