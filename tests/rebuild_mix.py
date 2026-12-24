@@ -45,13 +45,16 @@ class Base(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.dir = Path(t.name)
 
-    def video(self, n=12, grain=20, w=320, h=180, name="old", twice=False, bars=0):
+    def video(self, n=12, grain=20, w=320, h=180, name="old", twice=False, bars=0, light=None):
         real, rng = read(CLIP, 2 * w, 2 * h, 5, n), np.random.default_rng(2)
         if twice:           # the camera moves, so that every picture is clearly another one
             real = np.stack([np.roll(real[0], 14 * i, 1) for i in range(n)])
         small = [cv2.resize(cv2.GaussianBlur(f, (0, 0), 1.4), (w, h), interpolation=cv2.INTER_AREA) for f in real]
         spots = lambda: cv2.GaussianBlur(rng.normal(0, 1, (h, w)).astype(np.float32), (0, 0), .6)[..., None] * grain
         frames = [np.clip(f + spots(), 0, 255).astype(np.uint8) for f in small]
+        if light:           # a camera with too little light, and compression that wipes most of its noise
+            rng2 = np.random.default_rng(4)
+            frames = [(np.clip((f / 255.0) ** 2.2 * light + rng2.normal(0, .0008, f.shape), 0, 1) ** (1 / 2.2) * 255).astype(np.uint8) for f in small]
         if bars:
             for f in frames:
                 f[:bars] = f[-bars:] = 0
@@ -97,6 +100,12 @@ class Choice(Base):
         self.assertIn("cas=", post)
         _, clean = self.video(grain=0, name="clean")
         self.assertIsNone(self.plan(clean)[0])
+        _, night = self.video(name="night", light=.05)      # 1.34: its grain is too dark to count, but brightening shows the smears
+        mix, worn, _ = self.plan(night, "--cleanup", "auto")
+        self.assertEqual((mix, worn), (E.MIX, False))
+        self.assertIsNone(self.plan(night, "--no-color")[0])      # not brightened
+        _, dusk = self.video(name="dusk", light=.4)
+        self.assertIsNone(self.plan(dusk)[0])
         _, large = self.video(n=6, w=1280, h=720, name="large")
         self.assertIsNone(self.plan(large)[0])
 
@@ -111,6 +120,20 @@ class Exports(Base):
         a, b = (db(read(x[0], 640, 360), real) for x in (before, now))
         print(f"\nold film: {a:.2f} -> {b:.2f} dB", end=" ")
         self.assertGreater(b, a + 0.15)
+
+    def test_night_is_closer_too(self):
+        real, src = self.video(name="night", light=.05)
+        def fit(film):          # the same light and contrast as the real pictures, so that only the detail counts
+            out = []
+            for a, b in zip(film, real):
+                x, y = (cv2.resize(p, (160, 90), interpolation=cv2.INTER_AREA).astype(float) for p in (a, b))
+                out.append(np.clip(np.stack([a[..., k] * (q := np.polyfit(x[..., k].ravel(), y[..., k].ravel(), 1))[0] + q[1] for k in range(3)], -1), 0, 255))
+            return out
+        w, h = real.shape[2], real.shape[1]
+        mixed = db(fit(read(self.export(src, name="mixed")[0], w, h)), real)
+        plain = db(fit(read(self.export(src, "--model", "real", name="plain")[0], w, h)), real)
+        print(f"night: {plain:.2f} -> {mixed:.2f} dB", end=" ")
+        self.assertGreater(mixed, plain + 0.15)
 
     def test_stop_and_resume_gives_the_same_frames(self):
         _, src = self.video(n=40)

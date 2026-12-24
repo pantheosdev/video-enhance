@@ -85,7 +85,8 @@ HALF_CLEAN_PIXELS = 6_000_000   # Faster: from about 4K up, noise removal works 
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 REBUILD_WEIGHTS = TOOLS / "rebuild"      # Rebuild (rebuild.py): wan.safetensors 10 GB, flash.safetensors 0.1 GB
-MIX = 0.5               # small, grainy video: how much of the result is Rebuild's picture, see mix_wanted
+MIX = 0.5               # small, grainy or night video: how much of the result is Rebuild's picture, see mix_wanted
+NIGHT = 0.18            # middle grey of a night video, before it is brightened
 MIX_PIXELS = 1024 * 576 # the largest source that gets it
 REBUILD_MEMORY = 20e9    # bytes the Mac needs: the networks and their work take 12 to 16 GB
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
@@ -2032,11 +2033,15 @@ def rebuild_problem():
 
 
 def mix_wanted(plan, args):
-    """Small, grainy video (old film, tape, night) gets half of Rebuild's picture mixed in. The two make different
-    mistakes, so the mix is closer to the real picture than either: 0.4 dB on six old and tape clips at 640x360, 0.5 on
-    faces in small ones, with eyes, teeth and hair back that the clean-up wipes. Rebuild works from a small picture
-    here, which was as good in the mix, so an export takes about twice as long and not ten times."""
-    return bool(args.model == "auto" and plan["worn"] and str(plan["ai_model"]).startswith("realesrgan") and args.cleanup == "auto"
+    """Small, grainy or night video gets half of Rebuild's picture mixed in. The two make different mistakes, so the mix
+    is closer to the real picture than either: 0.5 dB on small old, tape and night clips, with eyes, teeth and hair back
+    that the clean-up wipes. At 640x360 and up the numbers hardly change (0.04 dB against sharp originals), but faces do
+    to the eye. At 1280x720 it is less visible and took over 3 times as long, so it stops before that. Rebuild works
+    from a small picture here, which was as good in the mix: an export takes about 3 times as long and not ten."""
+    tones = [p["tone"] for p in plan.get("tone_phases") or [plan]]
+    # Night: brightening shows what the clean-up smeared, also where compression has wiped the grain. At dusk it gained nothing.
+    dark = (plan.get("cleanup") or {}).get("strength") and any(t and t["mid_before"] < NIGHT for t in tones)
+    return bool(args.model == "auto" and (plan["worn"] or dark) and str(plan["ai_model"]).startswith("realesrgan") and args.cleanup == "auto"
                 and not args.evidence and not args.ai_free and args.ai_mix > 0 and math.prod(plan["src_size"]) <= MIX_PIXELS and rebuild_problem() is None)
 
 
@@ -4202,7 +4207,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 "; AI draws freely (--ai-free)" if args.ai_free else "; partly kept to the video's own shapes and detail" if plan.get("ai_share") else
                 "; kept to the video's own shapes and detail"))
         if plan.get("mix"):
-            step("small, grainy video → half of the picture comes from Rebuild, which brings back eyes, hair and texture (--model real leaves it out)")
+            step(("small, grainy video" if plan["worn"] else "small night video") + " → half of the picture comes from Rebuild, which brings back eyes, hair and texture (--model real leaves it out)")
     elif (W, H) != tuple(plan["src_size"]):
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
@@ -5117,7 +5122,7 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         done.append("gentle local shadow lift" if plan["zones"].get("local") else "dark areas lifted")
     if plan.get("tone"):
         done.append("brightness lift in the dark parts" if plan.get("tone_phases") else
-                    "night brightness lift" if plan["tone"]["mid_before"] < 0.18 else "brightness lift")
+                    "night brightness lift" if plan["tone"]["mid_before"] < NIGHT else "brightness lift")
     done += plan["color"]
     if plan["audio"] and plan["audio"]["clean"]:
         if plan["audio"]["hum"]:

@@ -586,3 +586,9 @@ From an independent review of 1.27 to 1.32. Each fault was shown with a test fir
 - **Upright phone video in a wide frame** (9:16 in 16:9, 32% of the width) was read as a dark scene: full clean-up and "areas in shade" lifted in well-lit video. picture_area now takes pictures down to a quarter of the frame, and the plan is the same as for the video without bars.
 - **The final check looks for black frames** in the whole result (blackdetect) and warns when the original has a picture there. It looked at three moments only.
 - **Rebuild's half:** a second try when it fails; if its own clean-up fails, the export goes on without it (it stopped); the parts after a failure get the normal sharpening back. AI detail below 100% turns the half down instead of leaving it out.
+
+## 1.34.0 (build 53), 24 December 2026
+
+- **Small night video gets half of Rebuild's picture too** (Upscaling on Automatic, up to 1024×576, middle grey under 0.18 before brightening; `mix_wanted`). It only came on when grain could be measured, and compression wipes grain in the dark. Brightening then showed the eyes and mouths that the clean-up had smeared. Against known originals: 0.5 dB closer on 16 small dark clips, 8 of them unseen before, with 10 to 30% more fine detail. An export takes about 3 times as long; Upscaling, Photo detail leaves it out. Dusk (0.23) stays without: 0.4 dB further off on faces.
+- **Correction:** the 1280x720 "originals" in the notes for 1.31 and 1.32 were 360p pictures made larger, which favours soft results. Against sharp ones (four 360p clips side by side, and 4K footage made smaller), Rebuild's half at 640x360 is only 0.04 dB closer, 0.09 on faces, though faces are clearly better to the eye. Keeping texture in evenly grainy 720p video (1.31) holds up: 0.3 to 0.4 dB closer.
+- At 1280x720, Rebuild's half made faces a little clearer and calmer, but took 43 s instead of 13 for 12 frames and was no closer in numbers. It stays off there.
