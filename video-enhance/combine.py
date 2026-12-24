@@ -78,8 +78,9 @@ class Combiner:
         if seen > limit:
             return None
         s = max(seen, white, 0.3)
-        moved = np.sqrt(cv2.blur((moved_b - a) ** 2, (7, 7)))
-        still = np.sqrt(cv2.blur((b - a) ** 2, (7, 7)))
+        # Where nothing changes (black bars) the running sum can end a hair below 0, and its root would blacken the frame
+        moved = np.sqrt(np.maximum(cv2.blur((moved_b - a) ** 2, (7, 7)), 0))
+        still = np.sqrt(np.maximum(cv2.blur((b - a) ** 2, (7, 7)), 0))
         stay = still <= moved + 0.15 * s         # unmoved pixels are never resampled, so they stay sharp
         strict = 0.25 if self.grain else 0.5
         trust = np.exp(-(np.maximum(np.where(stay, still, moved) - 1.2 * s, 0) / (strict * s)) ** 2).astype(np.float32)

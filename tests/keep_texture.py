@@ -60,7 +60,7 @@ class Exports(unittest.TestCase):
         real, src = self.video(20, 18, w=640, h=360)
         db = lambda got: float(np.mean([10 * np.log10(65025 / np.mean((a.astype(np.float32) - b) ** 2)) for a, b in zip(got, real)]))
         for mode in ([], ["--faster"]):
-            before, now = db(self.export(src, "--cleanup", "full", *mode)), db(self.export(src, *mode))    # full: as before
+            before, now = db(self.export(src, "--model", "real", "--cleanup", "full", *mode)), db(self.export(src, "--model", "real", *mode))    # full: as before
             print(f"\n{mode or 'normal'}: {before:.2f} -> {now:.2f} dB", end=" ")
             self.assertGreater(now, before + 0.05)
 

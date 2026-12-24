@@ -427,3 +427,7 @@ Faster is on in a new window (AdvancedOptions.best); jobs and presets saved befo
 ## 1.31.0 build 49, 24 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.32.0 build 50, 24 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.

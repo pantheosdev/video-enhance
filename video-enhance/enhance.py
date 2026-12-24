@@ -84,6 +84,8 @@ HALF_CLEAN_PIXELS = 6_000_000   # Faster: from about 4K up, noise removal works 
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 REBUILD_WEIGHTS = TOOLS / "rebuild"      # Rebuild (rebuild.py): wan.safetensors 10 GB, flash.safetensors 0.1 GB
+MIX = 0.5               # small, grainy video: how much of the result is Rebuild's picture, see mix_wanted
+MIX_PIXELS = 1024 * 576 # the largest source that gets it
 REBUILD_MEMORY = 20e9    # bytes the Mac needs: the networks and their work take 12 to 16 GB
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
@@ -1104,7 +1106,7 @@ def setting_suggestions(plan, args):
                      f"{plan['dark_share']:.0%} of the picture is in shade.")
     if plan.get("ai_model") == "realbasicvsr" and (plan.get("tone") or a["l_mid"] < 0.30):
         hints.append("Compare Photo detail on this dark footage. The Video model can smear faces in low light.")
-    if (plan.get("worn") and str(plan.get("ai_model")).startswith("realesrgan") and math.prod(plan["src_size"]) <= 640 * 480
+    if (plan.get("worn") and str(plan.get("ai_model")).startswith("realesrgan") and math.prod(plan["src_size"]) <= 640 * 480 and not plan.get("mix")
             and rebuild_problem() is None):
         hints.append("Small and grainy or very dark. Rebuild under Upscaling often draws faces and hair clearer here. Compare both in a preview.")
     if args.denoise == "auto":
@@ -1649,6 +1651,10 @@ def build_plan(src, info, args, window):
     if getattr(args, "softer_colors", False):       # in 10 bits, so weak colours don't step
         post.append("format=yuv444p10le,lutyuv=" + ":".join(f"{c}='(val-512)*{SOFTER}+512'" for c in "uv"))
         color_desc.append("softer colours")
+    if mix_wanted(plan, args):
+        plan["mix"] = MIX
+        if args.sharpen == 0.3:
+            args = argparse.Namespace(**{**vars(args), "sharpen": 0.0})    # Rebuild's half is crisp already
     if args.sharpen > 0:
         # In 16 bits: cas rounds down, which in 8 bits took half a level of each, so 1 of light and 1.5 of red and blue
         post.append(f"format=yuv444p16le,cas={args.sharpen:.2f}" if have_filter("cas") else f"unsharp=5:5:{args.sharpen * 1.5:.2f}")
@@ -2008,8 +2014,45 @@ def rebuild_problem():
     return None
 
 
-def upscale_rebuild(indir, outdir, plan, first, stretches, images, mix=1.0):
-    """Rebuild: key frames by a large AI, every frame by a small one. Makes frames of the final size."""
+def mix_wanted(plan, args):
+    """Small, grainy video (old film, tape, night) gets half of Rebuild's picture mixed in. The two make different
+    mistakes, so the mix is closer to the real picture than either: 0.4 dB on six old and tape clips at 640x360, 0.5 on
+    faces in small ones, with eyes, teeth and hair back that the clean-up wipes. Rebuild works from a small picture
+    here, which was as good in the mix, so an export takes about twice as long and not ten times."""
+    return bool(args.model == "auto" and plan["worn"] and str(plan["ai_model"]).startswith("realesrgan") and args.cleanup == "auto"
+                and not args.evidence and not args.ai_free and args.ai_mix == 1 and math.prod(plan["src_size"]) <= MIX_PIXELS and rebuild_problem() is None)
+
+
+def mix_feed(plan):
+    """How large a picture Rebuild gets for the mix: half the width and height is enough."""
+    import rebuild
+    return rebuild.feed_size(*plan["src_size"], *plan["out_size"], most=max(320 * 180, math.prod(plan["src_size"]) / 4))
+
+
+def mix_frames(sized, made, share, pos=None):
+    """Blend Rebuild's frames into the finished ones, in place. pos: the slots kept when repeated frames were left out."""
+    import cv2
+    ours, theirs = frame_files(sized), frame_files(made)
+    if pos is not None:
+        theirs = [theirs[i] for i in pos]
+    if len(ours) != len(theirs):
+        raise Stop(f"The two pictures to mix have {len(ours)} and {len(theirs)} frames. The finished parts are kept.")
+
+    def one(pair):
+        a, b = (cv2.imread(str(f)) for f in pair)
+        if a is None or b is None or a.shape != b.shape:
+            raise Stop(f"Could not read frame {pair[0].name} for mixing. The finished parts are kept.")
+        part = pair[0].with_suffix(".part.png")
+        if not cv2.imwrite(str(part), cv2.addWeighted(a, 1 - share, b, share, 0), [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+            raise Stop(f"Could not write frame {pair[0].name}. The disk may be full. The finished parts are kept.")
+        os.replace(part, pair[0])
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(one, zip(ours, theirs)))
+
+
+def upscale_rebuild(indir, outdir, plan, first, stretches, images, mix=1.0, needed=True):
+    """Rebuild: key frames by a large AI, every frame by a small one. Makes frames of the final size.
+    needed: stop the export if it can't be done. Otherwise returns False."""
     n = sum(hi - lo for *_, lo, hi in stretches)
     job = json.dumps({"weights": str(REBUILD_WEIGHTS), "first": first, "stretches": stretches,
                       "feed": plan["feed"], "size": plan["out_size"], "mix": mix, "rough": bool(plan.get("rough"))})
@@ -2019,7 +2062,9 @@ def upscale_rebuild(indir, outdir, plan, first, stretches, images, mix=1.0):
         log(f"\nrebuild {indir} {outdir} {job}")
         with open(LOG, "a") as lf:
             if images.run("rebuild", [str(indir), str(outdir), job], lf, outdir, n):
-                return
+                return True
+        if not needed:
+            return False
         if attempt == 1:
             say("      Rebuild had a problem. Trying this part once more…")
     raise Stop(f"Rebuild failed. The finished parts are kept, so you can continue later.\n"
@@ -3253,6 +3298,10 @@ def estimate_seconds(plan, window, W, H, base, out_fps):
     elif model:
         rate = {"realesrgan-x2plus": EST_X2, "realesrgan-x4plus": EST_X4}.get(model, 6.0)
         t += rate * mp_in * n_in
+    if plan.get("mix"):
+        # Its own clean-up at half size, about 40 frames more for each 10 s, and loading the AI
+        t += EST_CLEANUP / 4 * mp_in * (n_in + 40 * max(0.0, float(window["dur"]) / 10 - 1))
+        t += (EST_REBUILD * 16 * math.prod(mix_feed(plan)) / 1e6 + 0.05 * mp_out) * n_in + 12
     t += estimate_motion(plan, W, H, n_out)
     setup = 5 if mp_in < 0.5 and not plan.get("faces") else 10
     return t + EST_ENCODE * mp_out * n_out + setup
@@ -4135,6 +4184,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
              + ("; new detail over the video's own colours" if plan["ai_model"] == "relayvsr" else
                 "; AI draws freely (--ai-free)" if args.ai_free else "; partly kept to the video's own shapes and detail" if plan.get("ai_share") else
                 "; kept to the video's own shapes and detail"))
+        if plan.get("mix"):
+            step("small, grainy video → half of the picture comes from Rebuild, which brings back eyes, hair and texture (--model real leaves it out)")
     elif (W, H) != tuple(plan["src_size"]):
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
@@ -4297,7 +4348,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             state["combined_sha256"] = digest(frames_from)
             save_state()
     if "chunks" not in state:
-        rebuilding = plan["ai_model"] == "relayvsr"
+        rebuilding = plan["ai_model"] == "relayvsr" or bool(plan.get("mix"))
         cuts = scene_cuts(prep, base, n_frames) if motion or plan["faces"] or rebuilding else []
         if rebuilding:
             state["cuts"] = cuts
@@ -4432,6 +4483,26 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             log(f"Faster upscaling on the Neural Engine isn't used: {reason}")
             if not brisk and not state["light"] and not (state["apple_motion"] and motion) and not plan["faces"]:
                 say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
+
+    def mix_rebuild(tmp, start, count, pos):
+        """Rebuild's picture of this part, half of it mixed into the frames in tmp/sized. False if it can't be made."""
+        import rebuild
+        first, last, stretches = rebuild.schedule(start, start + count, state["cuts"], n_frames)
+        light = dict(plan, cleanup={"strength": 0.6, "level": "light"}, texture=None, rough=True, feed=mix_feed(plan))
+        slots = range(first, last + 1)
+        extract(frames_from, first, len(slots), base, a["matrix"], a["range"], tmp / "mix_in", window=state["window"] and state["window"][0],
+                deep=a.get("bits", 8) > 8 or frames_from != prep)
+        tones = phase_tones(plan, slots, base, window["start"]) if plan.get("tone_phases") else None
+        restore(tmp / "mix_in", tmp / "mix_clean", light, tones, both_networks, half=True, quick=brisk,
+                one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"])
+        shutil.rmtree(tmp / "mix_in", ignore_errors=True)
+        made = upscale_rebuild(tmp / "mix_clean", tmp / "mix_up", light, first, stretches, both_networks, needed=False)
+        shutil.rmtree(tmp / "mix_clean", ignore_errors=True)
+        if made:
+            mix_frames(tmp / "sized", tmp / "mix_up", plan["mix"], pos)
+        shutil.rmtree(tmp / "mix_up", ignore_errors=True)
+        return made
+
     for ci, ch in enumerate(chunks):
         source_unchanged(src, st)
         cfile = work / f"chunk_{ci:05d}.{ending}"
@@ -4555,6 +4626,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 else:
                     shutil.rmtree(cur, ignore_errors=True)
                 cur = tmp / "sized"
+                if plan.get("mix") and not state.get("mix_failed"):
+                    tk = time.monotonic()
+                    if mix_rebuild(tmp, ch["start"], count, pos):
+                        state["mixed"] = True
+                    else:
+                        state["mix_failed"] = True
+                        save_state()
+                        say("      Rebuild couldn't run (it needs up to 16 GB of memory). Going on without its part of the detail…")
+                    timer.add("upscale", tk)
             elif (W, H) != tuple(plan["src_size"]):
                 resize(cur, tmp / "sized", W, H)
                 shutil.rmtree(cur, ignore_errors=True)
@@ -4967,6 +5047,9 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         if state.get("faster_used"):
             done[-1] += (", partly with the Neural Engine" if state.get("faster_failed")
                          else ", with the Neural Engine")
+        if state.get("mixed"):
+            done.append("half of the picture from Rebuild (RelayVSR), whose finest detail is partly invented"
+                        + ("; it stopped working on the way, so later parts are without" if state.get("mix_failed") else ""))
     if plan["faces"]:
         done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames"
                     + (f" ({fstats['skipped_small']} too small to repair safely, left as they were)"

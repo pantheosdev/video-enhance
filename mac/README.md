@@ -156,3 +156,9 @@ The smallest window is 730 points high.
 **Faster** is on in a new window: measured against known originals the picture is as good, in half the time or less. Saved presets and unfinished exports keep the setting they were made with.
 
 **Softer colors** in Advanced makes all colours weaker, for night video where faces come out too orange. Off by default.
+
+## Version 1.32.0
+
+Small, grainy or dark, noisy video now gets half of its picture from **Rebuild** when Upscaling is on Automatic and the Rebuild files are installed: faces and hair come out closer to the real ones, and the export takes nearly three times as long. Choose **Photo detail** for the quicker way.
+
+Fixed: grainy video with black bars could come out with black frames.
