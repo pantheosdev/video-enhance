@@ -6,6 +6,7 @@ install.sh sets up). Run with --help to see all options.
 """
 from concurrent.futures import ThreadPoolExecutor
 import argparse
+import collections
 import contextlib
 import errno
 import hashlib
@@ -378,7 +379,7 @@ def picture_area(np, grays):
             return None
         lo, hi, n = int(lit[0]), int(lit[-1]) + 1, len(line)
         bar = min(lo, n - hi)
-        if bar < 0.03 * n or abs(lo - (n - hi)) > 0.02 * n or hi - lo < 0.4 * n:
+        if bar < 0.03 * n or abs(lo - (n - hi)) > 0.02 * n or hi - lo < 0.25 * n:       # an upright phone video in a wide frame fills 0.32 of it
             return 0, n
         return lo, hi
     y, x = inside(rows), inside(cols)
@@ -1652,9 +1653,10 @@ def build_plan(src, info, args, window):
         post.append("format=yuv444p10le,lutyuv=" + ":".join(f"{c}='(val-512)*{SOFTER}+512'" for c in "uv"))
         color_desc.append("softer colours")
     if mix_wanted(plan, args):
-        plan["mix"] = MIX
+        plan["mix"] = round(MIX * args.ai_mix, 3)          # AI detail turned down: Rebuild's as well
         if args.sharpen == 0.3:
             args = argparse.Namespace(**{**vars(args), "sharpen": 0.0})    # Rebuild's half is crisp already
+            plan["sharpen_alone"] = f"format=yuv444p16le,cas={0.3:.2f}" if have_filter("cas") else "unsharp=5:5:0.45"
     if args.sharpen > 0:
         # In 16 bits: cas rounds down, which in 8 bits took half a level of each, so 1 of light and 1.5 of red and blue
         post.append(f"format=yuv444p16le,cas={args.sharpen:.2f}" if have_filter("cas") else f"unsharp=5:5:{args.sharpen * 1.5:.2f}")
@@ -1928,15 +1930,23 @@ class SteadyStopped(Exception):
     """Apple's noise filter gave up; the frames can still be combined without it."""
 
 
-def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0):
+def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0, area=None):
     """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py).
-    steady: then through Apple's noise filter, which takes out more of the flicker."""
+    steady: then through Apple's noise filter, which takes out more of the flicker.
+    area: (x, y, w, h) of the picture between black bars. Only that is combined: what is usual in a frame is read from
+    its middle value, and bars pulled that to zero, so with a quarter of bars most of the gain was lost."""
     import combine
     np = np_mod()
     w, h = size
     cw, ch = (w + 1) // 2, (h + 1) // 2
     sizes = [(h, w), (ch, cw), (ch, cw)]
     length = 2 * sum(math.prod(s) for s in sizes)
+    inner = None
+    if area:
+        x0, y0, x1, y1 = (area[0] + 1) // 2 * 2, (area[1] + 1) // 2 * 2, (area[0] + area[2]) // 2 * 2, (area[1] + area[3]) // 2 * 2
+        if x1 - x0 >= 32 and y1 - y0 >= 32:
+            inner = [(slice(y0 // k, y1 // k), slice(x0 // k, x1 // k)) for k in (1, 2, 2)]
+    whole = collections.deque()         # frames as they were, for the bars
     # Only the bit depth changes, so name the same range on both sides
     same = f"scale=in_range={matrix_range}:out_range={matrix_range},format=yuv420p10le"
     read = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", same, "-f", "rawvideo", "-"]
@@ -1965,10 +1975,17 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
                 for s in sizes:
                     planes.append(values[at:at + math.prod(s)].reshape(s).astype(np.float32) / 4)
                     at += math.prod(s)
+                if inner:
+                    whole.append(planes)
+                    planes = [p[i].copy() for p, i in zip(planes, inner)]
                 yield planes
         done = 0
         try:
             for planes in combine.stream(frames(), repeats, grain):
+                if inner:
+                    mixed, planes = planes, whole.popleft()
+                    for p, i, m in zip(planes, inner, mixed):
+                        p[i] = m
                 for p in planes:
                     target.stdin.write(np.clip(p * 4 + 0.5, 0, 1023).astype("<u2").tobytes())
                 done += 1
@@ -2020,7 +2037,7 @@ def mix_wanted(plan, args):
     faces in small ones, with eyes, teeth and hair back that the clean-up wipes. Rebuild works from a small picture
     here, which was as good in the mix, so an export takes about twice as long and not ten times."""
     return bool(args.model == "auto" and plan["worn"] and str(plan["ai_model"]).startswith("realesrgan") and args.cleanup == "auto"
-                and not args.evidence and not args.ai_free and args.ai_mix == 1 and math.prod(plan["src_size"]) <= MIX_PIXELS and rebuild_problem() is None)
+                and not args.evidence and not args.ai_free and args.ai_mix > 0 and math.prod(plan["src_size"]) <= MIX_PIXELS and rebuild_problem() is None)
 
 
 def mix_feed(plan):
@@ -2063,7 +2080,7 @@ def upscale_rebuild(indir, outdir, plan, first, stretches, images, mix=1.0, need
         with open(LOG, "a") as lf:
             if images.run("rebuild", [str(indir), str(outdir), job], lf, outdir, n):
                 return True
-        if not needed:
+        if not needed and attempt == 2:
             return False
         if attempt == 1:
             say("      Rebuild had a problem. Trying this part once more…")
@@ -4332,16 +4349,17 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             disk_check(out.parent, combined_space(plan, base, window["dur"]),
                        "Free up space, or leave out Combine frames.")
             try:
+                area = None if args.stabilize else plan["analysis"].get("area")      # steadying moves the bars
                 if "steady" not in state:            # a job begun before 1.9 keeps its look
                     # Not on dark video that is combined by itself: the filter smears dark things that move past each other
                     dim = plan.get("combine_grain") and not hasattr(args, "combine") and (plan.get("tone") or plan.get("tone_phases"))
                     state["steady"] = not state["done"] and not dim and can_steady(plan["src_size"])
                 try:
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"], plan.get("combine_grain", 0.0))
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"], plan.get("combine_grain", 0.0), area=area)
                 except SteadyStopped:
                     say("      The extra step against flicker stopped working, combining without it.")
                     state["steady"] = False
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, grain=plan.get("combine_grain", 0.0))
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, grain=plan.get("combine_grain", 0.0), area=area)
             except BaseException:
                 frames_from.unlink(missing_ok=True)
                 raise
@@ -4493,8 +4511,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         extract(frames_from, first, len(slots), base, a["matrix"], a["range"], tmp / "mix_in", window=state["window"] and state["window"][0],
                 deep=a.get("bits", 8) > 8 or frames_from != prep)
         tones = phase_tones(plan, slots, base, window["start"]) if plan.get("tone_phases") else None
-        restore(tmp / "mix_in", tmp / "mix_clean", light, tones, both_networks, half=True, quick=brisk,
-                one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"])
+        try:
+            restore(tmp / "mix_in", tmp / "mix_clean", light, tones, both_networks, half=True, quick=brisk,
+                    one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"])
+        except Stop as exc:         # the export doesn't depend on it
+            log(f"The clean-up for Rebuild's half failed: {exc}")
+            for d in ("mix_in", "mix_clean"):
+                shutil.rmtree(tmp / d, ignore_errors=True)
+            return False
         shutil.rmtree(tmp / "mix_in", ignore_errors=True)
         made = upscale_rebuild(tmp / "mix_clean", tmp / "mix_up", light, first, stretches, both_networks, needed=False)
         shutil.rmtree(tmp / "mix_clean", ignore_errors=True)
@@ -4658,6 +4682,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 else:
                     compact_frames(cur, pos)
             filters = plan["post_filters"]
+            if state.get("mix_failed") and plan.get("sharpen_alone"):       # left out for Rebuild's crisp half
+                head, last, tail = filters.rpartition("noise=c0s=" if "noise=c0s=" in filters else "format=yuv4")
+                filters = head + plan["sharpen_alone"] + "," + last + tail
             if motion and (ratio != 1 or pos is not None):
                 tk = time.monotonic()
                 defer = can_defer_motion_crop(ch, pos, W, H)
@@ -4851,6 +4878,8 @@ def verify_export(path, prep, plan, count):
         raise Stop("Export check failed. Video duration does not match its frame count.")
 
     filters = ["scale=160:90:flags=area"]
+    if have_filter("blackdetect"):
+        filters.append("blackdetect=d=0:pic_th=0.98:pix_th=0.10")
     freezes = have_filter("freezedetect")
     if freezes:
         filters.append("freezedetect=n=-55dB:d=2")
@@ -4913,6 +4942,20 @@ def verify_export(path, prep, plan, count):
         checks.append("No still sections of 2 s or more detected.")
     else:
         warnings.append("Still-frame check unavailable in this FFmpeg build.")
+
+    # Frames that came out black although the video has a picture there. The three samples below can miss them.
+    slower = float(plan.get("slow") or 1)
+    black = [(float(x), float(y)) for x, y in re.findall(r"black_start:\s*([\d.]+)\s+black_end:\s*([\d.]+)", details)]
+    lost = []
+    for begin, end in black[:12]:
+        middle = (begin + max(end, begin + 1 / rate)) / 2
+        near = [min(max(0.0, (middle + d / rate) / slower), max(0.0, duration / slower - 1.5 / rate)) for d in (-1, 0, 1)]
+        real = grab_frames(prep, near, f"scale=160:90:flags=area:in_color_matrix={plan['analysis']['matrix']},format=rgb24", "rgb24", 160, 90, {"in": []})
+        if len(real) == 3 and min(float((r.max(axis=2) > 45).mean()) for r in real) > 0.1:
+            lost.append(begin)
+    if lost:
+        warnings.append(f"The result is black at {', '.join(f'{x:.2f}' for x in lost[:4])} s, where the original has a picture. "
+                        "Don't replace the original. Try again with Noise removal off.")
 
     # Compare matched times against the prepared picture, after HDR conversion.
     # RGB channel means are inexpensive and flag large shifts, not local detail.

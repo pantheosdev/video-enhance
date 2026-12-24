@@ -168,6 +168,31 @@ class Failures(Base):
         self.assertEqual(said.count("Going on without its part"), 1)        # once, not for every part
         self.assertNotIn("half of the picture from Rebuild", said.split("Done:")[1])
         self.assertEqual(len(read(out, 640, 360)), 40)
+        plain, _ = self.export(src, "--chunk-seconds", "1", "--model", "real", name="plain")
+        self.assertTrue(np.array_equal(read(out, 640, 360), read(plain, 640, 360)), "not the same as a normal export: less sharp")
+
+    def test_a_failed_clean_up_does_not_stop_the_export(self):
+        """Rebuild's half has a clean-up of its own. When only that failed, the whole export stopped."""
+        _, src = self.video(n=30)
+        out = self.dir / "mended.mp4"
+        run = self.dir / "run.py"
+        run.write_text(f"""import sys
+sys.path.insert(0, {str(ROOT)!r})
+import enhance as E
+real, calls = E.restore, []
+def restore(i, o, *a, **k):
+    if o.name == "mix_clean":
+        calls.append(1)
+        if len(calls) == 2:
+            raise E.Stop("The AI clean-up failed.")
+    return real(i, o, *a, **k)
+E.restore = restore
+sys.exit(E.main(sys.argv[1:]) or 0)
+""")
+        r = subprocess.run([sys.executable, "-W", "ignore", str(run), "--overwrite", "--scale", "2", "--fps", "keep", "--faster",
+                            "--chunk-seconds", "1", "--out", str(out), str(src)], capture_output=True, text=True, env={**os.environ})
+        self.assertEqual(r.returncode, 0, r.stdout[-600:] + r.stderr[-600:])
+        self.assertEqual(len(read(out, 640, 360)), 30)
 
 
 if __name__ == "__main__":

@@ -577,3 +577,12 @@ Correction first: the local copy of GitHub's Mac test steps, used before the rel
 - **Fixed: grainy video with a perfectly still title or black screen stopped with an error** ("min() iterable argument is empty"). Combine frames looks for neighbours that are not copies of the frame itself, and in a still title all are (`alike` in combine.py). Test: test_still_title in tests/combine_bars.py.
 - Checked with 24 odd videos (bars, cuts, fades, flashes, 1 and 3 frames, vertical, 10-bit, repeated film frames, faces, smoother motion, night), each finished frame against its source frame: that was the only fault.
 - Rebuild's half does not help small video without grain: 0.5 dB further off on clean clips, 0.2 closer on lightly damaged ones. It stays with grainy and dark video.
+
+## 1.33.0 (build 52), 24 December 2026
+
+From an independent review of 1.27 to 1.32. Each fault was shown with a test first (tests/wide_bars.py, tests/rebuild_mix.py).
+
+- **Combine frames works between black bars.** What is usual in a frame is read from middle values, and bars pulled those to zero: with a quarter of bars most of the gain was gone, with 40% all of it. Only the picture between the bars is combined now (`area` in combine_frames), and the bars stay exactly as they were. Off with Steady shaky video, which moves the bars.
+- **Upright phone video in a wide frame** (9:16 in 16:9, 32% of the width) was read as a dark scene: full clean-up and "areas in shade" lifted in well-lit video. picture_area now takes pictures down to a quarter of the frame, and the plan is the same as for the video without bars.
+- **The final check looks for black frames** in the whole result (blackdetect) and warns when the original has a picture there. It looked at three moments only.
+- **Rebuild's half:** a second try when it fails; if its own clean-up fails, the export goes on without it (it stopped); the parts after a failure get the normal sharpening back. AI detail below 100% turns the half down instead of leaving it out.

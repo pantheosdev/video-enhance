@@ -435,3 +435,7 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.32.1 build 51, 24 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.33.0 build 52, 24 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.
