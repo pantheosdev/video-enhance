@@ -555,3 +555,10 @@ Correction first: the local copy of GitHub's Mac test steps, used before the rel
 - **Softer colors** in Advanced, off (`--softer-colors`, `SOFTER` = 0.7): all colours a third weaker, light untouched, as the last step. For night video with orange faces, which can't be told from the picture itself (see IMPROVEMENT-PLAN of the same day): skin at 1.49 and 1.86 times its real colour came to 0.99 and 1.31, skin that was right to 0.72. Not with --no-color or --evidence.
 - A preset with Rebuild could not be saved: Save did nothing. "rebuild" was missing from the list of known models in Presets.swift.
 - Tests: tests/softer_colours.py, blend_grain.py, faster_mode.py, mac/check-controls.sh.
+
+## 1.31.0 (build 49), 24 December 2026
+
+- **Evenly grainy, well-lit video keeps more of its real detail.** The full clean-up wipes fine detail along with the grain. Where the cleaned picture has texture, 40% of what was taken away now comes back (`keep_texture` in restore.py, `--texture`); smooth places stay as clean as before. Against known originals: faces 0.2 to 0.4 dB closer (eight clips, four of them never used for tuning), 720p 0.2 and 0.75 dB, normal and Faster alike, flicker a little less.
+- Only where it helps (`plan["texture"]`): automatic clean-up at full strength, at least 1.2 bits per pixel, noise that is as strong frame to frame as within a frame (`TEXTURE_EVEN`), nothing brightened, below 4K. Old film, tape and dark video came out 0.05 to 0.3 dB worse with it and are left as they were (two old-film exports compared to the bit with 1.30.0). Jobs begun before go on as they were. `--cleanup full` cleans everything, as before.
+- Tried and left out: giving back only what is stronger than the noise (less gain, and old film and tape worse), 70% instead of 40% (0.04 dB more, speckle on dark skin), putting the upscaler right on grainy video as well (from 0.7 worse to 1.2 dB better by scene).
+- Tests: tests/keep_texture.py.

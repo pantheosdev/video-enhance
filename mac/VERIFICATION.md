@@ -423,3 +423,7 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.30.0 build 48, 24 December
 
 Faster is on in a new window (AdvancedOptions.best); jobs and presets saved before keep it off. New in Advanced: Softer colors. Presets can be saved with Rebuild; before, Save did nothing. The tips, controls, queue and recovery checks pass.
+
+## 1.31.0 build 49, 24 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.

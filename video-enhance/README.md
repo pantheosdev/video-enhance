@@ -104,7 +104,7 @@ Put options after `enhance-video` and before the video. For example: `enhance-vi
 | `--model rebuild` | For small, blurry or damaged video: a large AI (RelayVSR) redraws one frame in 15 and a small one carries it through the rest. Hair, faces, cloth and text come out far clearer, also in dark and noisy video. It invents that detail, so faces and small text can change; the broad colours stay the video's own. Slow: about 0.3 s a frame from 320×180, 1 s from 640×360. Needs a Mac with 24 GB of memory and a 10 GB download (`./install.sh --rebuild`). With `--faces`, half of each face comes from the face repair: usually closer to the real person, a little softer, about half a second a frame more. Grainy, tape and very dark grainy video is lightly cleaned and combined with its neighbouring frames first. |
 | `--model fast` | Fastest, but smoother and a bit "painted" on real footage. `--model anime` is for cartoons. |
 | `--model lanczos` | No AI upscaler: plain resizing that invents nothing. Softer, but true to the source. |
-| `--cleanup full` | Strongest AI clean-up. Also `light` and `off`. Default is automatic. |
+| `--cleanup full` | Strongest AI clean-up. Also `light` and `off`. Default is automatic: in well-lit video with even grain and a high bitrate it leaves part of the grain where the picture has texture, because fine detail goes with it; `full` cleans everything. |
 | `--stabilize` | Reduces camera shake from hand-held video. Uses two-pass stabilization when available. Basic stabilization crops about 6% to hide moving edges. Not needed for fixed cameras. |
 | `--denoise strong` | Extra classic noise filter on top. Also `light`, `medium`, `off`. Default is automatic. |
 | `--grain 3` | Adds light film grain back, for a natural look. |

@@ -35,6 +35,8 @@ LIGHT_LEVELS = "l_lo", "l_mid", "l_p90", "l_hi"
 SOFTER = 0.7            # --softer-colors: brightened night video had 1.2 to 1.9 times the real colour of skin
 SKIN_MOST = 0.65        # colour as a part of the light: real faces in 28 known pictures had 0.15 to 0.67
 GRAIN_SEEN = 1.0        # from here on large, otherwise clean video is blended with its neighbours: 1 to 3 dB closer, below 0.7 nothing gained
+TEXTURE = 0.4           # how much of what the full clean-up takes away stays where the picture has texture, see keep_texture in restore.py
+TEXTURE_BITS, TEXTURE_EVEN = 1.2, 0.58      # only for grain that compression left whole; old film, tape and dark video came out worse
 GRAIN_LIGHT, GRAIN_FULL, GRAIN_DARK = 1.5, 3.0, 0.6       # see grain_level: where light and full clean-up came closest to the real picture
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
@@ -1719,6 +1721,12 @@ def build_plan(src, info, args, window):
     # Kept in the plan, so that an export stopped in an older version goes on looking the same
     plan["worn_full"] = plan["worn"]         # Faster keeps the full upscaler here: up to 0.2 dB closer for a tenth more time
     plan["put_right"] = not plan["worn"] and str(plan["ai_model"]).startswith("realesrgan")
+    # Even grain in well-lit video with bits to spare: part of it stays in the textured places, with the detail in it.
+    # Faces 0.2 to 0.4 dB closer to the real ones, 720p 0.2 to 0.7, a little less flicker
+    if (args.cleanup == "auto" and strength == 1.0 and model != "rebuild" and math.prod(plan["src_size"]) < HALF_CLEAN_PIXELS
+            and (a.get("bpp") or 0) >= TEXTURE_BITS and a["noise"] >= TEXTURE_EVEN * a.get("grain", 0.0)
+            and not (plan.get("tone") or plan.get("tone_phases") or plan.get("zones") or plan.get("shadow_grain"))):
+        plan["texture"] = TEXTURE
     # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Since 1.30 with Faster too: leaving
     # it out was what cost Faster its quality there (0.6 to 1.0 dB), and it is still done in half the time
     if getattr(args, "combine", plan.get("rough") or plan["worn"] or plan["blend_only"]) and combine_problem(plan) is None:
@@ -2455,6 +2463,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
         args += ["--weights", SCUNET_WEIGHTS, "--strength", f"{c['strength']:.2f}"]
         if half:
             args.append("--half-size")
+        elif plan.get("texture"):
+            args += ["--texture", f"{plan['texture']:.2f}"]
         if quick:
             args.append("--quick")
             if one_pass:
