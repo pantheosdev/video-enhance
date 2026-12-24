@@ -112,7 +112,7 @@ class Combiner:
         What grain alone does is read from the neighbour that fits best: one that is lined up badly would excuse itself.
         A copy of the same picture (film stored at 30 frames a second) fits far too well and doesn't count for that."""
         most = max(f[2][0][1] for f in found)
-        real = [f for f in found if f[2][0][1] > most / 3]
+        real = [f for f in found if f[2][0][1] > most / 3] or found         # (a still title: all are copies)
         usual = [max(min(f[2][i][1] for f in real), 0.05) for i in range(3)]
         usual[0] = min(usual[0], 0.8 * self.grain)
         for planes, trust, wide in found:

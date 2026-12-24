@@ -571,3 +571,9 @@ Correction first: the local copy of GitHub's Mac test steps, used before the rel
 - Time: 9.6 s of grainy 360p took 51 s with Faster, now 2 min 25 s. Rebuild gets half the width and height; full size was no better in the mix, and 240 pixels wide lost the gain (`mix_feed`).
 - Tried: other shares (30% is 0.1 dB closer still, with less detail; 70% worse), the lighter upscaler or plain enlargement as the second picture (a third of the gain or none), Rebuild without its own clean-up (flickers), key frames every 30 (no real saving).
 - Tests: tests/rebuild_mix.py (needs the Rebuild files for the exports), rebuild_mode.py, combine_bars.py. Run them one at a time: each loads 10 GB. The other test files are run without the Rebuild files.
+
+## 1.32.1 (build 51), 24 December 2026
+
+- **Fixed: grainy video with a perfectly still title or black screen stopped with an error** ("min() iterable argument is empty"). Combine frames looks for neighbours that are not copies of the frame itself, and in a still title all are (`alike` in combine.py). Test: test_still_title in tests/combine_bars.py.
+- Checked with 24 odd videos (bars, cuts, fades, flashes, 1 and 3 frames, vertical, 10-bit, repeated film frames, faces, smoother motion, night), each finished frame against its source frame: that was the only fault.
+- Rebuild's half does not help small video without grain: 0.5 dB further off on clean clips, 0.2 closer on lightly damaged ones. It stays with grainy and dark video.

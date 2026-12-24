@@ -36,6 +36,20 @@ class Bars(unittest.TestCase):
                             self.assertTrue(all(np.isfinite(p).all() for p in b), "a frame came out black")
                             self.assertLess(abs(float(a[0].mean() - b[0].mean())), 1.5)
 
+    def test_still_title(self):
+        """A title or black screen that doesn't change at all, next to grainy film: the export stopped with an error."""
+        for grain in (0.0, 9.0):
+            moving = list(self.frames(0, 0, 5))
+            title = [np.full((180, 320), 16, np.float32), *(np.full((90, 160), 128, np.float32) for _ in (0, 1))]
+            title[0][70:110, 80:240] = 235
+            film = [title] * 6 + moving + [title] * 3
+            made = list(combine.stream(iter(film), grain=grain))
+            self.assertEqual(len(made), len(film))
+            for i in (0, 1, 2, 3, len(film) - 1):
+                np.testing.assert_allclose(made[i][0], title[0], atol=0.01)
+            for a, b in zip(film, made):
+                self.assertLess(abs(float(a[0].mean() - b[0].mean())), 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()
