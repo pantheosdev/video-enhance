@@ -80,5 +80,32 @@ class WornFaces(unittest.TestCase):
         self.dir = t.name
 
 
+class OnlySeen(unittest.TestCase):
+    """In brightened night video the repair drew hairs across foreheads that weren't there."""
+
+    def test_drawn_hairs_go_and_the_eyes_stay(self):
+        import face_repair as F
+        video = np.full((512, 512, 3), 120, np.uint8)
+        for x in (193, 319):
+            cv2.circle(video, (x, 242), 14, (60, 60, 60), -1)
+        video = cv2.GaussianBlur(video, (0, 0), 9)
+        drawn = video.copy()
+        for i in range(5):
+            cv2.line(drawn, (150 + 30 * i, 90), (230 + 30 * i, 150), (70, 70, 70), 2, cv2.LINE_AA)     # hairs
+        for x in (193, 319):
+            cv2.circle(drawn, (x, 242), 14, (40, 40, 40), -1)                                          # sharp eyes
+            cv2.circle(drawn, (x + 4, 238), 3, (230, 230, 230), -1)
+        got = F.only_seen(cv2, np, video, drawn)
+        change = lambda im, y0, y1, x0, x1: float(np.abs(im[y0:y1, x0:x1].astype(float) - cv2.GaussianBlur(im, (0, 0), 5)[y0:y1, x0:x1]).mean())
+        self.assertLess(change(got, 90, 150, 170, 340), 0.4 * change(drawn, 90, 150, 170, 340))
+        self.assertGreater(change(got, 228, 256, 179, 207), 0.9 * change(drawn, 228, 256, 179, 207))
+
+    def test_only_when_much_brightened(self):
+        lift = lambda a, b: {"mid_before": a, "mid_after": b}
+        self.assertTrue(E.much_lifted({"tone": lift(0.08, 0.32)}))
+        self.assertTrue(E.much_lifted({"tone": None, "tone_phases": [{"tone": None}, {"tone": lift(0.08, 0.32)}]}))
+        for plan in ({}, {"tone": None}, {"tone": lift(0.24, 0.33)}):
+            self.assertFalse(E.much_lifted(plan))
+
 if __name__ == "__main__":
     unittest.main()

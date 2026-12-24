@@ -156,6 +156,29 @@ def keep_tone(cv2, np, face, out, sigma):
     return np.clip(o + cv2.GaussianBlur(f, (0, 0), sigma) - cv2.GaussianBlur(o, (0, 0), sigma), 0, 255).astype(np.uint8)
 
 
+# Where the lined-up 512-pixel face has its eyes, nose and mouth: centre and half size
+FEATURES = (193, 242, 44, 22), (319, 242, 44, 22), (256, 312, 36, 24), (257, 372, 72, 34)
+
+
+def only_seen(cv2, np, face, out):
+    """Brightened night video: fine lines the repair drew where the video shows next to nothing are toned down. It
+    turned faint streaks left by the clean-up into hairs across the forehead. Not on the eyes, nose and mouth, which
+    are always too blurred in such video and are what the repair is for."""
+    blur = lambda x, s: cv2.GaussianBlur(x, (0, 0), s)
+    o, k = out.astype(np.float32), face.shape[0] / 512
+    video, drawn = [cv2.cvtColor(x, cv2.COLOR_BGR2GRAY).astype(np.float32) for x in (face, out)]
+    seen = np.sqrt(blur((blur(video, 1.5) - blur(video, 8)) ** 2, 8))
+    fine = np.sqrt(blur((drawn - blur(drawn, 5)) ** 2, 5))
+    features = np.zeros(face.shape[:2], np.float32)
+    for x, y, a, b in FEATURES:
+        cv2.ellipse(features, (int(x * k), int(y * k)), (int(a * k), int(b * k)), 0, 0, 360, 1.0, -1)
+    features = blur(features, 10 * k)
+    keep = np.minimum(1.0, (0.3 * seen + 0.5) / np.maximum(fine, 1e-3))
+    keep = (keep + (1 - keep) * features)[..., None]
+    base = blur(o, 5)
+    return np.clip(base + (o - base) * keep + 0.5, 0, 255).astype(np.uint8)
+
+
 def pick_device(torch, wanted):
     if wanted == "cpu":
         return torch.device("cpu")
@@ -552,6 +575,8 @@ def repair(resources, argv, models):
                     help="with --from-anchor: how much of the start is the --anchor face; the rest is this frame's own")
     ap.add_argument("--crisp", type=float, default=0.0,
                     help="sharpen the finished face by this much: a mix of two different faces is a little soft")
+    ap.add_argument("--only-seen", action="store_true",
+                    help="brightened night video: no fine lines on skin and hair where the video shows next to nothing")
     ap.add_argument("--half", action="store_true",
                     help="Faster mode: run the face model at half precision on the graphics chip (about twice as fast; "
                          "the faces differ by a fraction of a level)")
@@ -789,6 +814,8 @@ def repair(resources, argv, models):
                     wp = 0.45 * float(np.clip(1.0 - mad / 14.0, 0.0, 1.0))
                     if wp > 0.02:
                         out = cv2.addWeighted(out, 1.0 - wp, p_out, wp, 0)
+            if args.only_seen:
+                out = only_seen(cv2, np, face, out)
             if sigma > 0 and args.worn:
                 out = keep_tone(cv2, np, face, out, sigma * 6)
             elif sigma > 0:

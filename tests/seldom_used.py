@@ -53,7 +53,16 @@ class Seldom(unittest.TestCase):
         self.assertTrue((level(self.root / "hum.mp4") - level(out) > 6).all())
 
     def test_shake_is_steadied(self):
-        src = self.make("shake.mp4", "testsrc2=s=320x180:r=30:d=3", "-vf", "crop=300:170:x='10+8*sin(n)':y='5+4*cos(n*1.3)'")
+        # A still scene. The moving shapes of FFmpeg's test pattern mislead its simple steadying, which Macs without vidstab use
+        rng = np.random.default_rng(4)
+        scene = np.full((360, 640), 120, np.uint8)
+        for _ in range(60):
+            x, y, w, h = rng.integers((-40, -40, 30, 30), (620, 340, 160, 140))
+            cv2.rectangle(scene, (int(x), int(y)), (int(x + w), int(y + h)), int(rng.integers(20, 235)), -1)
+        cv2.imwrite(str(self.root / "scene.png"), scene)
+        src = "shake.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-loop", "1", "-framerate", "30", "-t", "2", "-i", str(self.root / "scene.png"), "-vf",
+                        "crop=600:340:x='20+16*sin(n)':y='10+8*cos(n*1.3)'", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(self.root / src)], check=True)
         said, out = self.export(src, "--model", "lanczos", "--stabilize", "--fps", "keep")
         self.assertIn("steadied", said)
 

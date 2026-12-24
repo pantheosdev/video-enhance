@@ -31,6 +31,7 @@ from pathlib import Path
 
 VERSION = "2.5.5"
 LIGHT_LEVELS = "l_lo", "l_mid", "l_p90", "l_hi"
+GRAIN_SEEN = 1.0        # from here on large, otherwise clean video is blended with its neighbours: 1 to 3 dB closer, below 0.7 nothing gained
 GRAIN_LIGHT, GRAIN_FULL, GRAIN_DARK = 1.5, 3.0, 0.6       # see grain_level: where light and full clean-up came closest to the real picture
 HERE = Path(__file__).resolve().parent
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", HERE / "tools"))
@@ -1007,6 +1008,8 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     # Colour noise is what holds the colour back (see apply_tone). It's gone after the full clean-up, and a video measured
     # to have next to no grain never had it: at the usual half such video kept 68% of its skin colour and looked grey.
     # 0 can mean that no dark moment was measured. At 1 some scenes got too much colour.
+    # Cameras that also darken the shadows make colours stronger: their skin comes out too warm (x1.17 on average, x1.5 at
+    # worst). 0.80 cured that and turned the other kind grey (x0.91 to x0.71); nothing in the picture tells them apart.
     if cleaned or 0 < a.get("dark_grain", 0.0) < GRAIN_DARK:
         t["colour"], t["vivid"] = 0.93, 0.85
     if cleaned:
@@ -1108,6 +1111,8 @@ def setting_suggestions(plan, args):
         advise = not hasattr(args, "combine")        # not to somebody who has already decided
         if level == "off" and rebuilding:
             reason = "Rebuild removes noise and compression damage by itself."
+        elif level == "off" and plan.get("combine"):
+            reason = "The sample has light grain. Blending nearby frames takes it out and keeps the texture."
         elif level == "off":
             reason = "The sample shows little damage. Skipping AI cleanup saves time and protects texture."
         elif a["noise"] >= 3.5 or a.get("grain", 0.0) >= GRAIN_FULL:
@@ -1461,6 +1466,9 @@ def build_plan(src, info, args, window):
         if args.cleanup == "auto":
             strength, clean_level = (0.6, "light") if plan["rough"] else (None, "off")
     plan["cleanup"] = {"strength": strength, "level": clean_level}
+    # Large video that is clean but for its grain kept it: the AI would cost 2 s a frame at 1080p and wipe texture.
+    # Blending alone comes as close to the real picture (0.1 to 0.3 dB) in a tenth of the time
+    plan["blend_only"] = bool(args.cleanup == "auto" and not strength and model != "rebuild" and a.get("grain", 0.0) >= GRAIN_SEEN)
     tone_options = {"cleaned": bool(strength) and strength >= 1.0 or model == "rebuild" and (bool(strength) or not plan["rough"]), "auto_grain": args.denoise == "auto", "washed": bool(strength)}
     tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
@@ -1548,7 +1556,8 @@ def build_plan(src, info, args, window):
             # Homebrew's ffmpeg has no vidstab: use ffmpeg's own steadying, then zoom in a
             # little so the moving edges don't show
             w0, h0 = a["size"]
-            pre.append(f"deshake=rx=32:ry=32:edge=mirror,crop={even(w0 * 0.94)}:{even(h0 * 0.94)},"
+            # With its own small blocks and high contrast limit it loses soft pictures and leaves the shake in
+            pre.append(f"deshake=rx=32:ry=32:blocksize=32:contrast=40:edge=mirror,crop={even(w0 * 0.94)}:{even(h0 * 0.94)},"
                        f"scale={w0}:{h0}:flags=lanczos")
             notes.append("shaky camera → steadied (basic)")
         else:
@@ -1700,9 +1709,9 @@ def build_plan(src, info, args, window):
     if plan["worn"] and str(plan["ai_model"]).startswith("realesrgan"):
         plan["ai_share"] = 0.5 if a.get("grain", 0.0) >= GRAIN_FULL else 0.3
     # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Not in Faster, which it would slow down
-    if getattr(args, "combine", plan.get("rough") or plan["worn"] and not getattr(args, "faster", False)) and combine_problem(plan) is None:
+    if getattr(args, "combine", plan.get("rough") or (plan["worn"] or plan["blend_only"]) and not getattr(args, "faster", False)) and combine_problem(plan) is None:
         plan["combine"] = True
-        if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"] or plan.get("rough"):
+        if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"] or plan.get("rough") or plan["blend_only"]:
             plan["combine_grain"] = max(a.get("grain", 0.0), a.get("dark_grain", 0.0))
     return plan
 
@@ -2621,8 +2630,14 @@ class FaceWorker:
             p.stdout.close()
 
 
+def much_lifted(plan):
+    """Is a dark part of this video brightened to almost twice its light or more?"""
+    tones = [ph["tone"] for ph in plan["tone_phases"]] if plan.get("tone_phases") else [plan.get("tone")]
+    return any(t and t["mid_after"] >= 1.8 * t["mid_before"] for t in tones)
+
+
 def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
-          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False, worn_plain=False, rebuilt=False):
+          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False, worn_plain=False, rebuilt=False, lifted=False):
     stats = workdir / "faces.json"
     track_state = framedir.parent / "faces_state.npz"
     previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
@@ -2642,6 +2657,8 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
         base += ["--worn", "--from-anchor", "--anchor-share", "0.5", "--blend", "0", "--crisp", "0.4"]
     elif worn and args.face_fidelity <= 0.8:      # a higher fidelity asks for the video's own shapes
         base.append("--worn")
+        if lifted:
+            base.append("--only-seen")
         if worn_plain and anchor is not None and not from_anchor:
             base.append("--from-anchor")
     if half:
@@ -3354,7 +3371,7 @@ def quick_clean(plan, args):
 
 def combine_problem(plan):
     """Why Combine frames can't be used for this video, or None if it can."""
-    if not (plan.get("cleanup") or {}).get("strength"):
+    if not (plan.get("cleanup") or {}).get("strength") and not plan.get("blend_only"):
         return "it needs noise removal on"
     if math.prod(plan["src_size"]) > COMBINE_PIXELS:
         return "it only does video up to 2560×1440"
@@ -4482,7 +4499,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                            src_short=min(whole["src_size"]), worker=worker if len(chunks) > 1 else None,
-                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", worn_plain=bool(plan.get("worn_plain")), rebuilt=plan["ai_model"] == "relayvsr", half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", worn_plain=bool(plan.get("worn_plain")), lifted=much_lifted(plan), rebuilt=plan["ai_model"] == "relayvsr", half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
                     shutil.rmtree(anchor, ignore_errors=True)

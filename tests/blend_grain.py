@@ -171,6 +171,27 @@ class Choice(unittest.TestCase):
         for option in ("--no-combine", "--faster", "--evidence"):
             self.assertFalse(self.plan(11, option), option)
 
+    def large(self, sigma, *extra, engine=ROOT):
+        """A bright 1080p video, clean but for its grain: too good for the AI clean-up."""
+        rng = np.random.default_rng(6)
+        with tempfile.TemporaryDirectory() as d:
+            still = cv2.resize(scene(0), (1920, 1080), interpolation=cv2.INTER_CUBIC) + 25
+            data = b"".join(np.clip(still + cv2.GaussianBlur(rng.normal(0, 1, still.shape).astype(np.float32), (0, 0), .7) * sigma, 0, 255)
+                            .astype(np.uint8).tobytes() for _ in range(12))
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "1920x1080", "-r", "15", "-i", "-",
+                            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", f"{d}/a.mp4"], input=data, check=True)
+            out = subprocess.run([sys.executable, "-W", "ignore", str(engine / "enhance.py"), "--dry-run", "--fps", "keep", *extra,
+                                  "--out", f"{d}/b.mp4", f"{d}/a.mp4"], capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+            return "combined with its neighbours" in out.stdout, "AI clean-up of" in out.stdout
+
+    def test_large_video_with_light_grain_is_blended_only(self):
+        """Its grain was left in the export: 1 to 3 dB further from the real picture than with blending."""
+        self.assertEqual(self.large(5), (True, False))
+        self.assertEqual(self.large(0), (False, False))
+        for option in (["--no-combine"], ["--faster"], ["--evidence"], ["--cleanup", "off"]):
+            self.assertEqual(self.large(5, *option), (False, False), option)
+
 
 if __name__ == "__main__":
     unittest.main()

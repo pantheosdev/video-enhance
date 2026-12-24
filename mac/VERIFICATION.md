@@ -407,3 +407,7 @@ Repair faces can now be used with Rebuild too; it was greyed out before. The tip
 ## 1.26.0 build 44, 23 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.27.0 build 45, 23 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.
