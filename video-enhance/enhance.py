@@ -20,6 +20,7 @@ import shlex
 import shutil
 import select
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from pathlib import Path
 
 VERSION = "2.5.5"
 LIGHT_LEVELS = "l_lo", "l_mid", "l_p90", "l_hi"
+SKIN_MOST = 0.65        # colour as a part of the light: real faces in 28 known pictures had 0.15 to 0.67
 GRAIN_SEEN = 1.0        # from here on large, otherwise clean video is blended with its neighbours: 1 to 3 dB closer, below 0.7 nothing gained
 GRAIN_LIGHT, GRAIN_FULL, GRAIN_DARK = 1.5, 3.0, 0.6       # see grain_level: where light and full clean-up came closest to the real picture
 HERE = Path(__file__).resolve().parent
@@ -3356,9 +3358,45 @@ def leave_noise(plan, args):
                 and block_score(a) < 2.2)
 
 
+def ease_colours(plan, src, args, window):
+    """Dark video whose faces would come out more colourful than skin ever is: ease all colours by the same amount.
+    How much colour is right can't be told from the light alone, and a fixed lower setting turned other video grey."""
+    tones = [ph for ph in plan["tone_phases"] if ph["tone"]] if plan.get("tone_phases") else [{"tone": plan["tone"], "t0": -1e9, "t1": 1e9}]
+    a, script, repo = plan["analysis"], HERE / "face_colour.py", Path(CODEFORMER)
+    if not script.is_file() or not (repo / "weights/facelib/detection_Resnet50_Final.pth").is_file():
+        return
+    try:
+        first, last = window["start"], window["start"] + window["dur"]
+        w, h = plan["src_size"]
+        small = min(1.0, 720 / min(w, h))
+        w, h = even(w * small), even(h * small)
+        vf = ",".join([f for f in (a.get("head_vf"),) if f] + [f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area,format=rgb24"])
+        used, data = [], []
+        for ph in tones:
+            t0, t1 = max(ph["t0"], first), min(ph["t1"], last)
+            n = max(2, 6 // len(tones))
+            for frame in grab_frames(src, [t0 + (t1 - t0) * (k + 0.5) / n for k in range(n)], vf, "rgb24", w, h, window, a["video_index"]):
+                used.append(ph["tone"])
+                data.append(frame.tobytes())
+        told = json.dumps({"width": w, "height": h, "tones": used}).encode() + b"\n"
+        p = subprocess.run([sys.executable, "-W", "ignore", str(script), str(repo)], input=told + b"".join(data), capture_output=True, timeout=180)
+        found = json.loads(re.search(r"^faces (\[.*\])$", p.stdout.decode(errors="replace"), re.M).group(1))
+    except Exception as e:                      # only a finer choice of colour: the export goes on without it
+        log(f"\nThe colour of faces wasn't measured: {e!r}")
+        return
+    log(f"\nColour of the faces after brightening: {found}")
+    much = statistics.median(found) if len(found) >= 2 else 0.0
+    if much > SKIN_MOST * 1.03:
+        for ph in tones:
+            ph["tone"]["sat"] = round(max(SKIN_MOST / much, 0.6), 3)
+        plan["notes"].append("faces would come out too colourful → colours eased")
+
+
 def new_plan(src, info, args, window):
     """The plan of a new job. It is saved with the job, so one that was begun before keeps its own."""
     plan = build_plan(src, info, args, window)
+    if much_lifted(plan) and not args.dry_run:
+        ease_colours(plan, src, args, window)
     if leave_noise(plan, args):
         plan["cleanup"] = {"strength": None, "level": plan["cleanup"]["level"], "left": True}
     return plan
