@@ -1469,8 +1469,9 @@ def build_plan(src, info, args, window):
             strength, clean_level = (0.6, "light") if plan["rough"] else (None, "off")
     plan["cleanup"] = {"strength": strength, "level": clean_level}
     # Large video that is clean but for its grain kept it: the AI would cost 2 s a frame at 1080p and wipe texture.
-    # Blending alone comes as close to the real picture (0.1 to 0.3 dB) in a tenth of the time
-    plan["blend_only"] = bool(args.cleanup == "auto" and not strength and model != "rebuild" and a.get("grain", 0.0) >= GRAIN_SEEN)
+    # Blending alone comes as close to the real picture (0.1 to 0.3 dB) in a tenth of the time. 720p gains 1 to 2 dB,
+    # smaller video nothing certain: it was 0.3 dB closer in one scene and 0.6 further off in another
+    plan["blend_only"] = bool(args.cleanup == "auto" and not strength and model != "rebuild" and max(plan["src_size"]) > 1000 and a.get("grain", 0.0) >= GRAIN_SEEN)
     tone_options = {"cleaned": bool(strength) and strength >= 1.0 or model == "rebuild" and (bool(strength) or not plan["rough"]), "auto_grain": args.denoise == "auto", "washed": bool(strength)}
     tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
@@ -1710,6 +1711,9 @@ def build_plan(src, info, args, window):
     # Against the real picture: half free +0.8 dB (old film) and +0.9 (tape), a third free +0.2 in the dark
     if plan["worn"] and str(plan["ai_model"]).startswith("realesrgan"):
         plan["ai_share"] = 0.5 if a.get("grain", 0.0) >= GRAIN_FULL else 0.3
+    # Everything else is put right against the video's own frame: 0.5 to 1.3 dB closer to the real picture, less flicker.
+    # Kept in the plan, so that an export stopped in an older version goes on looking the same
+    plan["put_right"] = not plan["worn"] and str(plan["ai_model"]).startswith("realesrgan")
     # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Not in Faster, which it would slow down
     if getattr(args, "combine", plan.get("rough") or (plan["worn"] or plan["blend_only"]) and not getattr(args, "faster", False)) and combine_problem(plan) is None:
         plan["combine"] = True
@@ -2480,8 +2484,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             remove_tree(outdir)
             return False
         job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
-        if plan.get("ai_share"):
-            job["free"] = plan["ai_share"]
+        if ai_freedom(plan):
+            job["free"] = ai_freedom(plan)
         if FALLBACK.get("units"):
             clean = bool(c.get("strength"))
             job["units"], job["share"] = True, faster.LIGHT_SHARE["half" if half else clean] if light else faster.SHARE[plan["ai_scale"], clean]
@@ -2539,6 +2543,11 @@ def upscale_video(indir, outdir, head=0, tail=0):
         outdir.mkdir(parents=True, exist_ok=True)
     upscale(indir, outdir, "realesrgan-x4plus", 4)
     trim_frames(outdir, head, tail)
+
+
+def ai_freedom(plan):
+    """How much of the AI's own picture shows (see faithful.fit_frame): below 0, none and the result is put right."""
+    return plan.get("ai_share", 0.0) or (-1.0 if plan.get("put_right") else 0.0)
 
 
 def keep_faithful(src_dir, ai_dir, out_dir, W, H, args, free=0.0):
@@ -4393,7 +4402,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
         say("      Faster mode: quicker noise removal.")
-    free = 1.0 if args.ai_free else plan.get("ai_share", 0.0)
+    free = 1.0 if args.ai_free else ai_freedom(plan)
     # 4K leaves no memory for both networks at once
     quick = (getattr(args, "faster", False) and plan["ai_model"] != "relayvsr" and not (half and pixels >= HALF_CLEAN_PIXELS)
              and not state.get("faster_failed"))
