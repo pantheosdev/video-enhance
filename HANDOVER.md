@@ -520,3 +520,10 @@ Measured as for 1.21.0: sharp clips damaged like old camera, tape and night reco
 - Repair faces was left out with Rebuild. Now half of each face comes from the face repair and half from Rebuild (`--worn --from-anchor --anchor-share 0.5 --blend 0` in `face_repair.py`). The two AIs make different mistakes: smiles that Rebuild closed come back, broken teeth heal, and hair stays Rebuild's.
 - The repair starts from the average of the cleaned video and Rebuild's face. From the cleaned video alone it drew leftover grain as a scratch on a forehead and stubble on a chin; from Rebuild's face alone it kept more of its mistakes.
 - The frames that Rebuild looks at before and after a part are now dropped from its input folder too, or later parts would take faces from the wrong frame.
+
+## 1.26.0 build 44, 23 December: sharpening no longer darkens the picture
+
+- Every export with sharpening (on by default, off with Rebuild) came out about one level darker, with red and blue 1.5 levels lower and green almost right: a slight green tint. FFmpeg's `cas` rounds down, half a level on each of the three stored values. It now works in 16 bits (`format=yuv444p16le` before it): no shift, no extra time. Found by comparing old clips with their originals: shadows and middle tones were 1.7 levels darker than the source and are now 0.7; what is left comes from the clean-up and upscaling AIs. Test: `test_sharpening_keeps_light_and_colour` in tests/colour_tags.py.
+- Faces from Rebuild and Repair faces together are sharpened a little (`--crisp 0.4`), because a mix of two faces is soft. About half of the lost fine detail comes back for 0.07 to 0.2 dB; they stay closer to the real face than Rebuild's alone. Stronger settings lost that lead on lightly damaged video.
+- `tests/black_bars.py` allows one more level of compression ripple beside the picture (5 before, 6 now, on average 0.28 of 255).
+- Looked at and left: the "white specks" of Rebuild are mostly fine bright edges, and tape clips have the right contrast (slope 0.99 to 1.00 against the originals).

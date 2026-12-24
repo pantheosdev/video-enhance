@@ -550,6 +550,8 @@ def repair(resources, argv, models):
                          "instead of the AI-upscaled face, which keeps more of the face's real detail")
     ap.add_argument("--anchor-share", type=float, default=1.0,
                     help="with --from-anchor: how much of the start is the --anchor face; the rest is this frame's own")
+    ap.add_argument("--crisp", type=float, default=0.0,
+                    help="sharpen the finished face by this much: a mix of two different faces is a little soft")
     ap.add_argument("--half", action="store_true",
                     help="Faster mode: run the face model at half precision on the graphics chip (about twice as fast; "
                          "the faces differ by a fraction of a level)")
@@ -795,6 +797,9 @@ def repair(resources, argv, models):
             if slot < end_slot:
                 committed_repairs[ti] = prev[ti]
             restored = cv2.addWeighted(out, fb, face, 1.0 - fb, 0) if fb < 1.0 else out
+            if args.crisp:
+                r = restored.astype(np.float32)
+                restored = np.clip(r + args.crisp * (r - cv2.GaussianBlur(r, (0, 0), 3)) + 0.5, 0, 255).astype(np.uint8)
             snapshot.add_restored_face(restored, face)
         if paster is None:
             paste(snapshot, path, h, w)

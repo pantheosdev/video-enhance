@@ -111,6 +111,29 @@ class ColourTags(unittest.TestCase):
             self.assertRegex(again, "(?i)reus|resum|continu")
             self.assertEqual(labels(out), {"bt709"})
 
+    def test_sharpening_keeps_light_and_colour(self):
+        """The filter rounds down. In 8 bits every sharpened export lost a level of light and turned slightly green."""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "grainy.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=0.4", "-vf",
+                            "eq=saturation=0.5,noise=alls=12:allf=t,format=yuv420p,setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+                            "-c:v", "libx264", "-crf", "8", str(src)], check=True, stdin=subprocess.DEVNULL)
+
+            def means(path):
+                raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-vf", "scale=640:360:flags=area", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"])
+                n, size = 640 * 360, 640 * 360 * 3 // 2
+                planes = [b"".join(raw[i + a:i + b] for i in range(0, len(raw), size)) for a, b in ((0, n), (n, n * 5 // 4), (n * 5 // 4, size))]
+                return [sum(q) / len(q) for q in planes]
+            for options in ((), ("--grain", "3"), ("--prores",)):
+                got = []
+                for sharpen in ("0", "0.3"):
+                    out = Path(tmp) / f"out{len(options)}{sharpen}{''.join(options[:1])}.{'mov' if '--prores' in options else 'mp4'}"
+                    subprocess.run([sys.executable, str(ENGINE), *PLAIN, *options, "--sharpen", sharpen, "--fps", "keep", "--scale", "2", "--out", str(out), str(src)],
+                                   check=True, capture_output=True)
+                    got.append(means(out))
+                for soft, sharp in zip(*got):
+                    self.assertAlmostEqual(soft, sharp, delta=0.2, msg=str(options))
+
     def test_hd_is_unchanged(self):
         self.export("1280x720", "bt709", "bt709", "bt709", *PLAIN)
 

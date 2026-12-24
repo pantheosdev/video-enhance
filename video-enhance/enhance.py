@@ -1632,7 +1632,8 @@ def build_plan(src, info, args, window):
     if have_filter("deband") and not args.evidence:
         post.append("deband=1thr=0.015:2thr=0.015:3thr=0.015:range=16:blur=1")
     if args.sharpen > 0:
-        post.append(f"cas={args.sharpen:.2f}" if have_filter("cas") else f"unsharp=5:5:{args.sharpen * 1.5:.2f}")
+        # In 16 bits: cas rounds down, which in 8 bits took half a level of each, so 1 of light and 1.5 of red and blue
+        post.append(f"format=yuv444p16le,cas={args.sharpen:.2f}" if have_filter("cas") else f"unsharp=5:5:{args.sharpen * 1.5:.2f}")
     if args.grain > 0:
         post.append(f"noise=c0s={args.grain:.0f}:c0f=t")
     post.append("format=yuv422p10le" if getattr(args, "prores", False) else "format=yuv420p")
@@ -2638,7 +2639,7 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
     if rebuilt:
         # Two AIs that make different mistakes: half of each face from each. From the video alone the repair draws
         # leftover grain as scratches and stubble, from Rebuild's face alone it keeps that one's mistakes
-        base += ["--worn", "--from-anchor", "--anchor-share", "0.5", "--blend", "0"]
+        base += ["--worn", "--from-anchor", "--anchor-share", "0.5", "--blend", "0", "--crisp", "0.4"]
     elif worn and args.face_fidelity <= 0.8:      # a higher fidelity asks for the video's own shapes
         base.append("--worn")
         if worn_plain and anchor is not None and not from_anchor:
