@@ -88,6 +88,8 @@ VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 REBUILD_WEIGHTS = TOOLS / "rebuild"      # Rebuild (rebuild.py): wan.safetensors 10 GB, flash.safetensors 0.1 GB
 MIX = (0.5, 320 * 180), (0.35, 640 * 360)      # small, grainy or night video: how much of the result is Rebuild's picture, see mix_share
 NIGHT = 0.18            # middle grey of a night video, before it is brightened
+PLAIN_STEP, PLAIN_SIDE = 0.75, 0.12
+SHARP, CRISP, SOFT = 0.55, 0.55, 0.75     # edge_blur: what sharp video reads; up to here nothing needs sharpening; from here a video is soft
 MIX_PIXELS = 1024 * 576 # the largest source that gets it
 REBUILD_MEMORY = 20e9    # bytes the Mac needs: the networks and their work take 12 to 16 GB
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
@@ -402,6 +404,42 @@ def noise_sigma(gray):
          + g[2:, :-2] - 2 * g[2:, 1:-1] + g[2:, 2:])
     hh, ww = g.shape
     return float(np.sqrt(np.pi / 2) * np.abs(k).sum() / (6.0 * (ww - 2) * (hh - 2)))
+
+
+def edge_blur(np, cv2, gray):
+    """How soft the picture is, as a round blur in pixels, from its own sharpest edges: the light on both sides of an
+    edge against its steepest slope. Sharp video reads 0.25 to 0.5; blurs of 0.8 to 1.6 read within 0.12 of the truth,
+    also under grain or strong compression. None with too few clear edges: only a step from one even area to another
+    counts, because grass, gravel or waves have gentle slopes however sharp they are."""
+    y = cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 0.5)
+    gx, gy = cv2.Sobel(y, 5, 1, 0, scale=1 / 8), cv2.Sobel(y, 5, 0, 1, scale=1 / 8)
+    slope = np.hypot(gx, gy)
+    near = np.ones((13, 13), np.uint8)
+    step = cv2.dilate(y, near) - cv2.erode(y, near)
+    v, u = np.nonzero((slope >= cv2.dilate(slope, np.ones((5, 5), np.uint8))) & (step > 40) & (slope > 4))
+    if len(v) < 200:
+        return None
+    s, high = slope[v, u], step[v, u]
+    at = lambda d: cv2.remap(y, (u + d * gx[v, u] / s).astype(np.float32)[None], (v + d * gy[v, u] / s).astype(np.float32)[None],
+                             cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
+    lo, hi = at(-4), at(4)
+    even = (hi - lo > PLAIN_STEP * high) & (abs(at(-7) - lo) < PLAIN_SIDE * high) & (abs(at(7) - hi) < PLAIN_SIDE * high)
+    if even.sum() < 60:
+        return None
+    width = np.percentile(high[even] / (s[even] * math.sqrt(2 * math.pi)), 10)
+    return math.sqrt(max(float(width) ** 2 - 0.65, 0.0))        # less what the measuring itself blurs
+
+def unblur_filter(blur):
+    """ffmpeg filters that undo a round blur of so many pixels in the brightness, held back where little is left to
+    bring back (0.08). Against known originals, 22 of 22 soft clips came closer: up to 0.9 dB."""
+    np = np_mod()
+    f = np.fft.rfftfreq(1024)
+    g = np.exp(-2 * (np.pi * blur * f) ** 2)
+    r = np.fft.irfft(g * 1.08 / (g * g + 0.08))
+    n = min(24, math.ceil(6 * blur) + 2)
+    taps = np.round(np.concatenate([r[-n:], r[:n + 1]]) * 4096).astype(int)
+    one = ",".join(f"convolution=0m='{' '.join(map(str, taps))}':0mode={way}:0rdiv={1 / taps.sum():.10f}" for way in ("row", "column"))
+    return "format=yuv444p16le," + one
 
 
 def frame_noise(np, cv2, frames):
@@ -768,6 +806,9 @@ def analyse_video(src, info, vs, window, args):
     if grays:
         sig = sorted(noise_sigma(g) for g in grays)
         a["noise"], a["noise_peak"] = sig[len(sig) // 2], sig[-1]
+        import cv2
+        soft = [b for b in (edge_blur(np, cv2, g) for g in grays) if b is not None]
+        a["soft"] = min(soft) if soft else None         # the sharpest scene decides
         a.update(grain_level(src, times[1::2], probe_vf, (fw, fh), area, window, vs["index"]))
     else:
         a["noise"] = 0.0
@@ -1022,6 +1063,11 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     # worst). 0.80 cured that and turned the other kind grey (x0.91 to x0.71); nothing in the picture tells them apart.
     if cleaned or 0 < a.get("dark_grain", 0.0) < GRAIN_DARK:
         t["colour"], t["vivid"] = 0.93, 0.85
+    elif washed and gain < 2.6:
+        # The light clean-up leaves some of it, but a lift to twice the light doesn't bring it out: at the usual half, dim
+        # phone video at 1080p came out grey (colour 7.4 off, 4.8 with this). Fades out, so scenes don't jump
+        t["colour"] = round(0.5 + 0.43 * min((2.6 - gain) / 0.6, 1.0), 3)
+        t["vivid"] = min(t["colour"], 0.85)
     if cleaned:
         if a.get("dark_grain", 0.0) >= GRAIN_DARK and mid_after >= 1.8 * mid:
             t["clean_at"] = round(min(2.0, max(1.0, 0.9 / white)), 3)
@@ -1488,6 +1534,17 @@ def build_plan(src, info, args, window):
         plan["rough"] = bool(a.get("grain", 0.0) >= GRAIN_FULL or not args.no_color and lifted_grain(a, phases))
         if args.cleanup == "auto":
             strength, clean_level = (0.6, "light") if plan["rough"] else (None, "off")
+    # Soft video: undo its blur first, by as much as it measures, then the full clean-up, which also takes away the
+    # compression marks this brings out. Grainy video is left alone: its clean-up sharpens by itself
+    soft = a.get("soft")
+    plan["unblur"] = None
+    if (soft and soft >= SOFT and args.cleanup == "auto" and args.sharpen == 0.3 and args.model in ("auto", "real", "video") and model != "rebuild"
+            and a.get("grain", 0.0) < GRAIN_LIGHT and (args.no_color or a["l_mid"] >= NIGHT) and have_filter("convolution")):
+        plan["unblur"] = round(math.sqrt(min(soft, 2.0) ** 2 - SHARP ** 2), 2)
+        strength, clean_level = 1.0, "full"
+    # The fixed sharpening helps where the clean-up leaves grainy video soft. Sharp video came up to 1.1 dB closer without it
+    elif soft is not None and soft < CRISP and a.get("grain", 0.0) < GRAIN_FULL and args.sharpen == 0.3:
+        args = argparse.Namespace(**{**vars(args), "sharpen": 0.0})
     plan["cleanup"] = {"strength": strength, "level": clean_level}
     # Large video that is clean but for its grain kept it: the AI would cost 2 s a frame at 1080p and wipe texture.
     # Blending alone comes as close to the real picture (0.1 to 0.3 dB) in a tenth of the time. 720p gains 1 to 2 dB,
@@ -1658,6 +1715,13 @@ def build_plan(src, info, args, window):
             pre.append("format=yuv420p10le" if a.get("bits", 8) > 8 else "format=yuv420p")
         pre += colfx
         colfx = []
+    if plan["unblur"]:
+        fix = unblur_filter(plan["unblur"])
+        if a.get("area") and not args.stabilize:        # not across the border with black bars: it would glow in them
+            x, y, cw, ch = a["area"]
+            fix = (f"format=yuv444p10le,split[whole][part];[part]crop={cw}:{ch}:{x}:{y},{fix},format=yuv444p10le[clear];"
+                   f"[whole][clear]overlay={x}:{y}:format=yuv444p10")
+        pre.append(fix)
     pre.append("format=yuv420p10le" if a.get("bits", 8) > 8 else "format=yuv420p")
     plan["pre_filters"] = ",".join(pre)
 
@@ -3432,7 +3496,7 @@ def half_small(plan, args):
     video lost up to 0.7 dB, and part of a guitar string once brightened, so it keeps the whole size. So do
     1080p sources (0.8 dB less on small text), Combine frames and a full setting made by hand."""
     if (math.prod(plan["src_size"]) >= 1920 * 1080 or not light_upscale(plan, args) or args.cleanup == "full"
-            or plan.get("combine")):
+            or plan.get("combine") or plan.get("unblur")):
         return False
     lifted = plan.get("tone") or plan.get("tone_phases") or plan.get("zones") or plan.get("shadow_grain")
     return bool(not lifted and plan["analysis"]["l_p90"] >= LIT_P90[0])
@@ -3522,7 +3586,7 @@ def new_plan(src, info, args, window):
     plan = build_plan(src, info, args, window)
     if much_lifted(plan) and not args.dry_run:
         ease_colours(plan, src, args, window)
-    if leave_noise(plan, args):
+    if not plan.get("unblur") and leave_noise(plan, args):
         plan["cleanup"] = {"strength": None, "level": plan["cleanup"]["level"], "left": True}
     return plan
 
@@ -4206,6 +4270,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     squeeze = f", {bpp:.3f} bits per pixel" if bpp else ""
     if plan.get("combine"):
         step("each frame is combined with its neighbours first")
+    if plan.get("unblur"):
+        step(f"soft picture (blurred by about {plan['unblur']:.1f} pixels) → the blur is undone first")
     if cl.get("strength"):
         step(f"AI clean-up of compression and noise: {cl['level']} (noise {max(a['noise'], a.get('grain', 0.0)):.1f}{squeeze})")
     elif cl.get("left"):
@@ -5107,6 +5173,8 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
     if a["hdr"]:
         done.append("HDR converted to SDR (BT.709)")
     cl = plan.get("cleanup") or {}
+    if plan.get("unblur"):
+        done.append("blur undone")
     if plan.get("combine"):
         done.append("frames combined with their neighbours")
     if cl.get("left"):

@@ -109,7 +109,7 @@ Put options after `enhance-video` and before the video. For example: `enhance-vi
 | `--stabilize` | Reduces camera shake from hand-held video. Uses two-pass stabilization when available. Basic stabilization crops about 6% to hide moving edges. Not needed for fixed cameras. |
 | `--denoise strong` | Extra classic noise filter on top. Also `light`, `medium`, `off`. Default is automatic. |
 | `--grain 3` | Adds light film grain back, for a natural look. |
-| `--sharpen 0` | No final sharpening. Default `0.3`, up to `1`. |
+| `--sharpen 0` | No final sharpening, and soft video isn't corrected. Default `0.3`, up to `1`. At the default the tool measures how soft the video is: already sharp video gets no sharpening, and soft video has its blur undone before the clean-up. |
 | `--no-color` | Leaves brightness and colours as they are (turns off the night lift too). |
 | `--softer-colors` | Makes all colours a third weaker and leaves the light alone. For night video whose faces come out too orange. |
 | `--keep-audio` | Skips cleaning and levelling. As with `--evidence`, aligned compatible audio is copied for full exports. Previews and tracks with offset or unknown start times are encoded to AAC for sync. `--no-audio` leaves the sound out. |

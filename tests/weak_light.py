@@ -105,6 +105,17 @@ class Colour(unittest.TestCase):
             with self.subTest(cleaned=cleaned, grain=grain):
                 self.assertTrue(0.88 < self.kept(cleaned, dark_grain=grain) <= 1.0)
 
+    def test_a_small_lift_after_the_light_clean_up_keeps_colour(self):
+        """Dim phone video at 1080p, with a little grain, came out grey."""
+        got = []
+        for mid in np.linspace(0.06, 0.24, 61):
+            t = E.tone_plan(light(l_mid=float(mid), dark_grain=1.0), cleaned=False, washed=True)
+            got.append((t["mid_after"] / mid, t.get("colour", 0.5)))
+        self.assertTrue(all(c == 0.93 for g, c in got if g < 1.95), got)
+        self.assertTrue(all(c < 0.52 for g, c in got if g > 2.65), got)
+        self.assertTrue(any(g < 1.95 for g, c in got) and any(g > 2.65 for g, c in got), got)
+        got.sort(); self.assertLess(max(abs(b[1] - a[1]) for a, b in zip(got, got[1:])), 0.1)
+
     def test_skin_in_lamplight_isnt_sunburnt(self):
         """Recorded more vivid than skin in daylight ever is: no more colour than 1.22.0 gave it."""
         self.assertLess(self.kept(True, skin=(0.75, 0.38, 0.20)), 0.85)

@@ -964,7 +964,7 @@ struct AdvancedSettings: View {
                 Text(studio.faces ? "Higher fidelity keeps repaired faces closer to the original." :
                     "Turn on Repair faces to adjust fidelity.").font(.callout).foregroundStyle(.secondary)
                 control("Sharpening", $studio.draft.sharpening,
-                        tip:"Makes edges crisper.",warning:"Too much adds halos and noise.")
+                        tip:"Makes edges crisper. At 30, video that is already sharp is left alone.",warning:"Too much adds halos and noise.")
                 control("Film grain", $studio.draft.filmGrain, max:10, step:1,
                         tip:"Adds light texture to very smooth pictures.")
                 Toggle("Disable automatic color and brightness changes",isOn:$studio.draft.originalColor)
