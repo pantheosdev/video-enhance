@@ -85,7 +85,7 @@ HALF_CLEAN_PIXELS = 6_000_000   # Faster: from about 4K up, noise removal works 
 SCUNET_WEIGHTS = TOOLS / "restore" / "scunet_color_real_psnr.pth"
 VSR_WEIGHTS = TOOLS / "restore" / "RealBasicVSR_x4.pth"
 REBUILD_WEIGHTS = TOOLS / "rebuild"      # Rebuild (rebuild.py): wan.safetensors 10 GB, flash.safetensors 0.1 GB
-MIX = 0.5               # small, grainy or night video: how much of the result is Rebuild's picture, see mix_wanted
+MIX = (0.5, 320 * 180), (0.35, 640 * 360)      # small, grainy or night video: how much of the result is Rebuild's picture, see mix_share
 NIGHT = 0.18            # middle grey of a night video, before it is brightened
 MIX_PIXELS = 1024 * 576 # the largest source that gets it
 REBUILD_MEMORY = 20e9    # bytes the Mac needs: the networks and their work take 12 to 16 GB
@@ -1063,11 +1063,14 @@ def cleanup_plan(a, args, w, h, phases=None):
 
 
 def clean_night(a, w, h):
-    """Large dark video without heavy blocks or noise. Night takes few bits by itself, which isn't damage: the full
+    """Dark video without heavy blocks or noise. Night takes few bits by itself, which isn't damage: the full
     clean-up wiped grass, hair and hands that were really there. The light one kept them, and came up to 0.3 dB closer
     to the original in 10 of 11 clips at 720p and 1080p. Alone it left more flicker in still shadows (4.6 times the
-    original's movement, was 3.6), so its frames are combined first (`calm` in combine.py): below 3.1, and closer too."""
-    return max(w, h) > 1000 and a["l_mid"] < 0.30 and block_score(a) < 2.2 and a["noise"] < 1.2
+    original's movement, was 3.6), so its frames are combined first (`calm` in combine.py): below 3.1, and closer too.
+    Small video: 0.1 dB closer. There the cheapest security cameras keep the full one."""
+    if max(w, h) <= 1000 and a.get("bpp") is not None and a["bpp"] * CODEC_CREDIT.get(a.get("codec"), 1.0) < 0.06:
+        return False
+    return a["l_mid"] < 0.30 and block_score(a) < 2.2 and a["noise"] < 1.2
 
 
 def automatic_cleanup(a, w, h, lifted=True, phases=None):
@@ -1665,7 +1668,7 @@ def build_plan(src, info, args, window):
         post.append("format=yuv444p10le,lutyuv=" + ":".join(f"{c}='(val-512)*{SOFTER}+512'" for c in "uv"))
         color_desc.append("softer colours")
     if mix_wanted(plan, args):
-        plan["mix"] = round(MIX * args.ai_mix, 3)          # AI detail turned down: Rebuild's as well
+        plan["mix"] = round(mix_share(plan) * args.ai_mix, 3)          # AI detail turned down: Rebuild's as well
         if args.sharpen == 0.3:
             args = argparse.Namespace(**{**vars(args), "sharpen": 0.0})    # Rebuild's half is crisp already
             plan["sharpen_alone"] = f"format=yuv444p16le,cas={0.3:.2f}" if have_filter("cas") else "unsharp=5:5:0.45"
@@ -2044,7 +2047,7 @@ def rebuild_problem():
 
 
 def mix_wanted(plan, args):
-    """Small, grainy or night video gets half of Rebuild's picture mixed in. The two make different mistakes, so the mix
+    """Small, grainy or night video gets a share of Rebuild's picture mixed in. The two make different mistakes, so the mix
     is closer to the real picture than either: 0.5 dB on small old, tape and night clips, with eyes, teeth and hair back
     that the clean-up wipes. At 640x360 and up the numbers hardly change (0.04 dB against sharp originals), but faces do
     to the eye. At 1280x720 it is less visible and took over 3 times as long, so it stops before that. Rebuild works
@@ -2054,6 +2057,14 @@ def mix_wanted(plan, args):
     dark = (plan.get("cleanup") or {}).get("strength") and any(t and t["mid_before"] < NIGHT for t in tones)
     return bool(args.model == "auto" and (plan["worn"] or dark) and str(plan["ai_model"]).startswith("realesrgan") and args.cleanup == "auto"
                 and not args.evidence and not args.ai_free and args.ai_mix > 0 and math.prod(plan["src_size"]) <= MIX_PIXELS and rebuild_problem() is None)
+
+
+def mix_share(plan):
+    """Half at 320x180, a third from 640x360 up, and in between by the number of pixels. The larger the video, the more
+    of its own detail is real: there a third came 0.15 dB closer than half on 13 of 13 old, tape and night clips, and
+    0.1 to 0.25 dB on faces, with fewer lines made up (eyes on sunglasses). On tiny video half stays 0.05 dB closer."""
+    (most, small), (least, large) = MIX
+    return most + (least - most) * min(max((math.prod(plan["src_size"]) - small) / (large - small), 0.0), 1.0)
 
 
 def mix_feed(plan):
@@ -4218,7 +4229,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 "; AI draws freely (--ai-free)" if args.ai_free else "; partly kept to the video's own shapes and detail" if plan.get("ai_share") else
                 "; kept to the video's own shapes and detail"))
         if plan.get("mix"):
-            step(("small, grainy video" if plan["worn"] else "small night video") + " → half of the picture comes from Rebuild, which brings back eyes, hair and texture (--model real leaves it out)")
+            step(("small, grainy video" if plan["worn"] else "small night video") + f" → {plan['mix']:.0%} of the picture comes from Rebuild, which brings back eyes, hair and texture (--model real leaves it out)")
     elif (W, H) != tuple(plan["src_size"]):
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
@@ -4519,7 +4530,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 say(f"      Faster mode isn't used for this video: {reason}. The result is the standard one.")
 
     def mix_rebuild(tmp, start, count, pos):
-        """Rebuild's picture of this part, half of it mixed into the frames in tmp/sized. False if it can't be made."""
+        """Rebuild's picture of this part, a share of it mixed into the frames in tmp/sized. False if it can't be made."""
         import rebuild
         first, last, stretches = rebuild.schedule(start, start + count, state["cuts"], n_frames)
         light = dict(plan, cleanup={"strength": 0.6, "level": "light"}, texture=None, rough=True, feed=mix_feed(plan))
@@ -5107,7 +5118,7 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
             done[-1] += (", partly with the Neural Engine" if state.get("faster_failed")
                          else ", with the Neural Engine")
         if state.get("mixed"):
-            done.append("half of the picture from Rebuild (RelayVSR), whose finest detail is partly invented"
+            done.append(f"{plan['mix']:.0%} of the picture from Rebuild (RelayVSR), whose finest detail is partly invented"
                         + ("; it stopped working on the way, so later parts are without" if state.get("mix_failed") else ""))
     if plan["faces"]:
         done.append(f"faces repaired in {fstats.get('frames_with_faces', 0)} of {fstats.get('frames', 0)} frames"

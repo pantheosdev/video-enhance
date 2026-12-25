@@ -1,4 +1,4 @@
-"""Small, grainy video (old film, tape, night): half of the picture comes from Rebuild (1.32), which brings back eyes,
+"""Small, grainy video (old film, tape, night): a share of the picture comes from Rebuild (1.32), which brings back eyes,
 hair and texture that the clean-up wipes. Checked against the same pictures before they were damaged."""
 import json, os, signal, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
@@ -85,13 +85,13 @@ class Choice(Base):
         run = subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(ROOT), "--dry-run", "--scale", "2", *options, str(src)], capture_output=True, text=True)
         line = [l for l in run.stdout.splitlines() if l.startswith("PLAN")]
         self.assertTrue(line, run.stdout[-1500:] + run.stderr[-1500:])
-        self.assertEqual("half of the picture comes from Rebuild" in run.stdout, json.loads(line[-1][5:])[0] is not None)
+        self.assertEqual("% of the picture comes from Rebuild" in run.stdout, json.loads(line[-1][5:])[0] is not None)
         return json.loads(line[-1][5:])
 
     def test_when_it_is_used(self):
         _, old = self.video()
         mix, worn, post = self.plan(old)
-        self.assertEqual((mix, worn), (E.MIX, True))
+        self.assertEqual((mix, worn), (0.5, True))
         self.assertNotIn("cas=", post)                      # Rebuild's half is crisp already
         for options in (["--model", "real"], ["--model", "fast"], ["--cleanup", "light"], ["--cleanup", "off"], ["--ai-free"], ["--evidence"]):
             self.assertIsNone(self.plan(old, *options)[0], options)
@@ -102,10 +102,13 @@ class Choice(Base):
         self.assertIsNone(self.plan(clean)[0])
         _, night = self.video(name="night", light=.05)      # 1.34: its grain is too dark to count, but brightening shows the smears
         mix, worn, _ = self.plan(night, "--cleanup", "auto")
-        self.assertEqual((mix, worn), (E.MIX, False))
+        self.assertEqual((mix, worn), (0.5, False))
         self.assertIsNone(self.plan(night, "--no-color")[0])      # not brightened
         _, dusk = self.video(name="dusk", light=.4)
         self.assertIsNone(self.plan(dusk)[0])
+        for grain, light in ((20, None), (0, .05)):         # 1.36: more of a larger video's own detail is real, so a third
+            _, wide = self.video(n=6, w=640, h=360, grain=grain, light=light, name="wide")
+            self.assertEqual(self.plan(wide)[0], 0.35, light)
         _, large = self.video(n=6, w=1280, h=720, name="large")
         self.assertIsNone(self.plan(large)[0])
 
@@ -115,7 +118,7 @@ class Exports(Base):
     def test_closer_to_the_real_picture(self):
         real, src = self.video()
         before, now = self.export(src, "--model", "real", name="before"), self.export(src, name="now")
-        self.assertIn("half of the picture from Rebuild", now[1])
+        self.assertIn("50% of the picture from Rebuild", now[1])
         self.assertNotIn("from Rebuild", before[1])
         a, b = (db(read(x[0], 640, 360), real) for x in (before, now))
         print(f"\nold film: {a:.2f} -> {b:.2f} dB", end=" ")
@@ -134,6 +137,34 @@ class Exports(Base):
         plain = db(fit(read(self.export(src, "--model", "real", name="plain")[0], w, h)), real)
         print(f"night: {plain:.2f} -> {mixed:.2f} dB", end=" ")
         self.assertGreater(mixed, plain + 0.15)
+
+    def test_a_third_is_closer_than_half_at_640(self):
+        """1.35 took the full clean-up and half of Rebuild's picture here: further from the real picture than 1.20 was."""
+        parts = [read(CLIP.parent / f"{n}.mov", 640, 360, t, 6, 30) for n, t in (("Newscast", 5), ("News", 6), ("PhotoAlbum", 4), ("Travel", 5))]
+        real = np.concatenate([np.concatenate(parts[:2], 2), np.concatenate(parts[2:], 2)], 1)       # sharp to the pixel at 1280x720
+        rng, dark = np.random.default_rng(5), []
+        for f in real:
+            x = (cv2.resize(f, (640, 360), interpolation=cv2.INTER_AREA) / 255.0) ** 2.2 * .05
+            x = cv2.GaussianBlur((rng.poisson(x * 5000) / 5000 + rng.normal(0, .0016, x.shape)).astype(np.float32), (0, 0), .6)
+            dark.append((np.clip(x, 0, 1) ** (1 / 2.2) * 255 + .5).astype(np.uint8))
+        src, old, new = (self.dir / f"{n}.mp4" for n in ("small_night", "old", "new"))
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "640x360", "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "23",
+                        "-pix_fmt", "yuv420p", str(src)], input=b"".join(f.tobytes() for f in dark), check=True)
+        before = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import enhance as E\n"
+                  "E.mix_share = lambda plan: 0.5; E.clean_night = lambda *a: False; E.main()")
+        run = subprocess.run([sys.executable, "-W", "ignore", "-c", before, str(ROOT), *self.command(src, old)[4:]], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout[-1500:] + run.stderr[-1500:])
+        self.export(src, name="new")
+        got, blur = [], lambda p: cv2.GaussianBlur(p, (0, 0), 24)
+        for film in (old, new):
+            close = []
+            for x, y in zip(read(film, 1280, 720, rate=30).astype(np.float32), real.astype(np.float32)):
+                x, y = x[..., 1], y[..., 1]
+                m, n = blur(x), blur(y)             # light and contrast matched, so that only the detail counts
+                close.append(10 * np.log10(65025 / (((x - m) * np.clip(blur((x - m) * (y - n)) / (blur((x - m) ** 2) + 4), .3, 3) + n - y) ** 2).mean()))
+            got.append(float(np.mean(close)))
+        print("small night at 640x360: %.2f -> %.2f dB" % tuple(got), end=" ")
+        self.assertGreater(got[1], got[0] + .1)
 
     def test_stop_and_resume_gives_the_same_frames(self):
         _, src = self.video(n=40)
@@ -159,7 +190,7 @@ class Exports(Base):
     def test_repeated_frames_and_black_bars(self):
         real, src = self.video(n=10, twice=True, name="twice")
         out, said = self.export(src)
-        self.assertIn("half of the picture from Rebuild", said)
+        self.assertIn("50% of the picture from Rebuild", said)
         got = read(out, 640, 360, rate=30)
         self.assertEqual(len(got), 20)
         match = [int(np.argmax([db([f], [r]) for r in real])) for f in got]
@@ -167,7 +198,7 @@ class Exports(Base):
         real, src = self.video(n=10, bars=24, name="bars")
         out, said = self.export(src, name="bars_out")
         got = read(out, 640, 360)
-        self.assertIn("half of the picture from Rebuild", said)
+        self.assertIn("50% of the picture from Rebuild", said)
         self.assertLess(got[:, :40].mean(), 3)
         self.assertGreater(db(got[:, 60:300], real[:, 60:300]), 22)
 
@@ -189,7 +220,7 @@ class Failures(Base):
             self.skipTest("Rebuild is never used on this Mac")
         out, said = self.export(src, "--chunk-seconds", "1", env={"ENHANCE_TOOLS": str(tools)})
         self.assertEqual(said.count("Going on without its part"), 1)        # once, not for every part
-        self.assertNotIn("half of the picture from Rebuild", said.split("Done:")[1])
+        self.assertNotIn("% of the picture from Rebuild", said.split("Done:")[1])
         self.assertEqual(len(read(out, 640, 360)), 40)
         plain, _ = self.export(src, "--chunk-seconds", "1", "--model", "real", name="plain")
         self.assertTrue(np.array_equal(read(out, 640, 360), read(plain, 640, 360)), "not the same as a normal export: less sharp")

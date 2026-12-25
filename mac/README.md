@@ -159,6 +159,6 @@ The smallest window is 730 points high.
 
 ## Version 1.32.0
 
-Small, grainy or night video now gets half of its picture from **Rebuild** when Upscaling is on Automatic and the Rebuild files are installed: faces and hair come out closer to the real ones, and the export takes nearly three times as long. Choose **Photo detail** for the quicker way.
+Small, grainy or night video now gets a third to half of its picture from **Rebuild** when Upscaling is on Automatic and the Rebuild files are installed: faces and hair come out closer to the real ones, and the export takes nearly three times as long. Choose **Photo detail** for the quicker way.
 
 Fixed: grainy video with black bars could come out with black frames.

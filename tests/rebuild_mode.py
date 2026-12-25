@@ -195,7 +195,7 @@ class Choice(unittest.TestCase):
             self.assertEqual((plan["rough"], plan["cleanup"]["strength"], plan.get("combine")), (True, None, None))
             plan, said = self.plan()
             self.assertNotIn("rough", plan)
-            self.assertEqual(plan["mix"], enhance.MIX)                                  # since 1.32 half of it comes by itself
+            self.assertEqual(plan["mix"], enhance.mix_share(plan))                            # since 1.32 half of it comes by itself
             self.assertNotIn("Rebuild under", said)
             self.assertIn("Rebuild under Upscaling often draws faces", self.plan("--model", "real")[1])
         with mock.patch.object(enhance, "rebuild_problem", lambda: "no files"):
