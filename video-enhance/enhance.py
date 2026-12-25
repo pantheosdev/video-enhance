@@ -1062,6 +1062,14 @@ def cleanup_plan(a, args, w, h, phases=None):
     return automatic_cleanup(a, w, h, not args.no_color, phases)
 
 
+def clean_night(a, w, h):
+    """Large dark video without heavy blocks or noise. Night takes few bits by itself, which isn't damage: the full
+    clean-up wiped grass, hair and hands that were really there. The light one kept them, and came up to 0.3 dB closer
+    to the original in 10 of 11 clips at 720p and 1080p. Alone it left more flicker in still shadows (4.6 times the
+    original's movement, was 3.6), so its frames are combined first (`calm` in combine.py): below 3.1, and closer too."""
+    return max(w, h) > 1000 and a["l_mid"] < 0.30 and block_score(a) < 2.2 and a["noise"] < 1.2
+
+
 def automatic_cleanup(a, w, h, lifted=True, phases=None):
     """The automatic setting shared by processing and estimate guidance."""
     bpp = a.get("bpp")
@@ -1075,6 +1083,8 @@ def automatic_cleanup(a, w, h, lifted=True, phases=None):
     grain = a.get("grain", 0.0)
     if grain >= GRAIN_FULL or lifted and lifted_grain(a, phases):
         return 1.0, "full"
+    if clean_night(a, w, h):
+        return 0.6, "light"
     # A low bit rate alone isn't damage: a still, clean scene needs very few bits
     if ((starved and (damage or small or dark)) or blk >= 2.2 or a["noise"] >= 3.5
             or (dark and ebpp is not None and ebpp < 0.12) or (small and ebpp is not None and ebpp < 0.10)):
@@ -1479,7 +1489,8 @@ def build_plan(src, info, args, window):
     # Blending alone comes as close to the real picture (0.1 to 0.3 dB) in a tenth of the time. 720p gains 1 to 2 dB,
     # smaller video nothing certain: it was 0.3 dB closer in one scene and 0.6 further off in another
     plan["blend_only"] = bool(args.cleanup == "auto" and not strength and model != "rebuild" and max(plan["src_size"]) > 1000 and a.get("grain", 0.0) >= GRAIN_SEEN)
-    tone_options = {"cleaned": bool(strength) and strength >= 1.0 or model == "rebuild" and (bool(strength) or not plan["rough"]), "auto_grain": args.denoise == "auto", "washed": bool(strength)}
+    plan["clean_night"] = bool(args.cleanup == "auto" and strength == 0.6 and model != "rebuild" and clean_night(a, w, h))
+    tone_options = {"cleaned": bool(strength) and strength >= 1.0 or plan["clean_night"] or model == "rebuild" and (bool(strength) or not plan["rough"]), "auto_grain": args.denoise == "auto", "washed": bool(strength)}
     tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
     if not args.no_color:
@@ -1738,10 +1749,10 @@ def build_plan(src, info, args, window):
         plan["texture"] = TEXTURE
     # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Since 1.30 with Faster too: leaving
     # it out was what cost Faster its quality there (0.6 to 1.0 dB), and it is still done in half the time
-    if getattr(args, "combine", plan.get("rough") or plan["worn"] or plan["blend_only"]) and combine_problem(plan) is None:
+    if getattr(args, "combine", plan.get("rough") or plan["worn"] or plan["blend_only"] or plan["clean_night"]) and combine_problem(plan) is None:
         plan["combine"] = True
-        if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"] or plan.get("rough") or plan["blend_only"]:
-            plan["combine_grain"] = max(a.get("grain", 0.0), a.get("dark_grain", 0.0))
+        if max(a.get("grain", 0.0), a.get("dark_grain", 0.0)) >= GRAIN_LIGHT or plan["worn"] or plan.get("rough") or plan["blend_only"] or plan["clean_night"]:
+            plan["combine_grain"] = max(0.3 if plan["clean_night"] else 0.0, a.get("grain", 0.0), a.get("dark_grain", 0.0))
     return plan
 
 
@@ -1931,7 +1942,7 @@ class SteadyStopped(Exception):
     """Apple's noise filter gave up; the frames can still be combined without it."""
 
 
-def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0, area=None):
+def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0, area=None, calm=False):
     """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py).
     steady: then through Apple's noise filter, which takes out more of the flicker.
     area: (x, y, w, h) of the picture between black bars. Only that is combined: what is usual in a frame is read from
@@ -1982,7 +1993,7 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
                 yield planes
         done = 0
         try:
-            for planes in combine.stream(frames(), repeats, grain):
+            for planes in combine.stream(frames(), repeats, grain, calm):
                 if inner:
                     mixed, planes = planes, whole.popleft()
                     for p, i, m in zip(planes, inner, mixed):
@@ -4360,11 +4371,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     dim = plan.get("combine_grain") and not hasattr(args, "combine") and (plan.get("tone") or plan.get("tone_phases"))
                     state["steady"] = not state["done"] and not dim and can_steady(plan["src_size"])
                 try:
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"], plan.get("combine_grain", 0.0), area=area)
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"], plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
                 except SteadyStopped:
                     say("      The extra step against flicker stopped working, combining without it.")
                     state["steady"] = False
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, grain=plan.get("combine_grain", 0.0), area=area)
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, grain=plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
             except BaseException:
                 frames_from.unlink(missing_ok=True)
                 raise

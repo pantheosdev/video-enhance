@@ -22,6 +22,8 @@ BLUR = 1.5          # frames are compared slightly blurred, or the noise would h
 QUIET, NOISY = 1.0, 2.0     # below the first noise level frames stay untouched, above the second they combine fully
 REGION, SURE = 21, (0.3, 0.6)      # a pixel is blended if enough of what surrounds it can be
 EVEN, SMOOTH = 1.5, 3               # even_grain: what counts as grain rather than an edge, and how far it smooths
+STILL = 0.3         # calm: how many pixels of movement still count as none
+FAINT = 1.0         # calm: and this many levels of difference as flicker
 AREA = 4.0          # and once more over an area this wide
 WHITE = math.sqrt(2) / (2 * BLUR * math.sqrt(math.pi))     # what that blur leaves of white noise in a difference
 
@@ -51,10 +53,13 @@ class Frame:
 
 class Combiner:
     """grain: the video's grain in 8-bit levels, as enhance.py measured it between frames. noise_level hardly sees
-    grain that a camera, tape or codec has smeared, and without it such frames looked unrelated and were left alone."""
+    grain that a camera, tape or codec has smeared, and without it such frames looked unrelated and were left alone.
+    calm: for large night video, whose shadows flicker once they are brightened. Blends freely where nothing moves and
+    strictly elsewhere. Apple's noise filter calms more, but blurred whatever moved fast (0.2 dB)."""
 
-    def __init__(self, grain=0.0):
+    def __init__(self, grain=0.0, calm=False):
         self.grain = grain
+        self.calm = calm
         self.own = local()          # neighbours are lined up side by side, each thread with its own flow
         self.pool = ThreadPoolExecutor(2 * RADIUS * TOGETHER)
         self.grid = None
@@ -84,6 +89,11 @@ class Combiner:
         stay = still <= moved + 0.15 * s         # unmoved pixels are never resampled, so they stay sharp
         strict = 0.25 if self.grain else 0.5
         trust = np.exp(-(np.maximum(np.where(stay, still, moved) - 1.2 * s, 0) / (strict * s)) ** 2).astype(np.float32)
+        slow = None
+        if self.calm:           # where nothing moves, only the flicker of compression differs: blend that away freely
+            slow = np.clip(2 - cv2.blur(np.abs(flow).max(axis=2), (31, 31)) / STILL, 0, 1)
+            loose = max(s, FAINT)
+            slow = slow, np.exp(-(np.maximum(np.where(stay, still, moved) - 1.2 * loose, 0) / (0.5 * loose)) ** 2).astype(np.float32)
         planes = []
         apart = [np.where(stay, b, moved_b) - a] if self.grain else []
         for p in there.planes:
@@ -104,7 +114,7 @@ class Combiner:
         for d in apart:
             d = np.abs(cv2.GaussianBlur(d, (0, 0), AREA * d.shape[1] / w))
             wide.append((d, 1.4826 * float(np.median(d))))
-        return planes, trust, wide
+        return planes, trust, wide, slow
 
     def alike(self, found, shape):
         """Grain differs up and down and evens out over an area; another thing there differs one way. In the dark a red
@@ -115,13 +125,15 @@ class Combiner:
         real = [f for f in found if f[2][0][1] > most / 3] or found         # (a still title: all are copies)
         usual = [max(min(f[2][i][1] for f in real), 0.05) for i in range(3)]
         usual[0] = min(usual[0], 0.8 * self.grain)
-        for planes, trust, wide in found:
+        for planes, trust, wide, slow in found:
             for (d, _), u in zip(wide, usual):
                 same = np.exp(-(np.maximum(d - 2.5 * u, 0) / u) ** 2).astype(np.float32)
                 trust = trust * (same if d.shape == shape else cv2.resize(same, shape[::-1], interpolation=cv2.INTER_LINEAR))
             # Whole regions or nothing: single patches blended in something that moves too fast show up later
             sure = cv2.blur(cv2.erode(trust, np.ones((5, 5), np.uint8)), (REGION, REGION))
             trust = trust * np.clip((sure - SURE[0]) / (SURE[1] - SURE[0]), 0, 1)
+            if slow:
+                trust = slow[0] * slow[1] + (1 - slow[0]) * trust
             yield planes, trust
 
     def combine(self, here, others):
@@ -170,10 +182,10 @@ def even_grain(own, mixed, left):
     return mixed + (smooth - mixed) * cv2.blur(share, (5, 5))
 
 
-def stream(frames, repeats=None, grain=0.0):
+def stream(frames, repeats=None, grain=0.0, calm=False):
     """frames: an iterator of plane lists. repeats: '1' where a frame only repeats the one before it.
     Yields the combined planes in the same order. Repeats get the same result as the frame they repeat."""
-    work = Combiner(grain)
+    work = Combiner(grain, calm)
 
     def distinct():
         last = None

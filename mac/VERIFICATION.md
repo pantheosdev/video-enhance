@@ -443,3 +443,7 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.34.0 build 53, 24 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.35.0 build 54, 25 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.
