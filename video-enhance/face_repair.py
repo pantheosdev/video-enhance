@@ -148,11 +148,15 @@ def keep_shape(cv2, np, face, out, sigma):
     return np.clip(f_lo + detail * agree, 0, 255).astype(np.uint8)
 
 
-def keep_tone(cv2, np, face, out, sigma):
+def keep_tone(cv2, np, face, out, sigma, quick=False):
     """For grainy video: the repair's face with the video's own light and colour. There the video's shapes are
     blurred by the clean-up the grain needed, and keep_shape would keep that blur. Against known faces this
     came closer to the real one than keep_shape, by eye and by numbers; on clean video it's the other way round."""
     f, o = face.astype(np.float32), out.astype(np.float32)
+    if quick and sigma >= 16:       # so wide a blur is the same on a picture a quarter the size
+        small = cv2.resize(f - o, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+        light = cv2.resize(cv2.GaussianBlur(small, (0, 0), sigma / 4), (f.shape[1], f.shape[0]), interpolation=cv2.INTER_LINEAR)
+        return np.clip(o + light, 0, 255).astype(np.uint8)
     return np.clip(o + cv2.GaussianBlur(f, (0, 0), sigma) - cv2.GaussianBlur(o, (0, 0), sigma), 0, 255).astype(np.uint8)
 
 
@@ -544,6 +548,7 @@ def repair(resources, argv, models):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("frames")
     ap.add_argument("--codeformer-dir", required=True)
+    ap.add_argument("--dicface", help="DicFace's weights: repair five frames of a face at once with it instead of CodeFormer")
     ap.add_argument("--fidelity", type=float, default=0.8,
                     help="0 = strongest repair, 1 = closest to the original face (default 0.8)")
     ap.add_argument("--blend", type=float, default=0.7,
@@ -653,6 +658,10 @@ def repair(resources, argv, models):
         try:
             os.chdir(repo)  # facelib resolves its weights relative to the repo
             registry, helper_cls, gray = load_codeformer(repo)
+            # facelib picks the graphics chip by itself and then looks for faces there, whatever it was asked: the
+            # second try on the processor, after a problem with the chip, always failed
+            from facelib.detection.retinaface import retinaface
+            retinaface.device = device
             helper = helper_cls(1, face_size=512, crop_ratio=(1, 1), det_model="retinaface_resnet50",
                                 save_ext="png", use_parse=True, device=device)
             configure_face_parser(helper, device, torch)
@@ -670,11 +679,18 @@ def repair(resources, argv, models):
 
     w = min(max(args.fidelity, 0.0), 1.0)
     blend = min(max(args.blend, 0.0), 1.0)
+    worn_eyes = WORN_EYES
+    if args.dicface:
+        # It draws the same person where CodeFormer drew somebody else, so smaller faces and the whole repair. Closest
+        # to the video (1) came closest to the real face, on every kind of damage; a lower --fidelity still asks for more.
+        blend, worn_eyes = 1.0, (6, 10)
+        w = 1.0 if w >= 0.8 else w
+        near = w
     if args.worn:
         # Eyes 16 pixels apart are enough here; under 10 the repair draws somebody else
         w, blend = min(w, 0.5), 1 - (1 - blend) / 2
-        args.min_eye_px = min(args.min_eye_px, WORN_EYES[0])
-        args.min_src_eye_px, args.full_src_eye_px = min(args.min_src_eye_px, WORN_EYES[0]), min(args.full_src_eye_px, WORN_EYES[1])
+        args.min_eye_px = min(args.min_eye_px, worn_eyes[0])
+        args.min_src_eye_px, args.full_src_eye_px = min(args.min_src_eye_px, worn_eyes[0]), min(args.full_src_eye_px, worn_eyes[1])
     src_scale = max(args.src_scale, 1e-3)
     ramp_n = max(args.min_track, 1)
 
@@ -735,7 +751,10 @@ def repair(resources, argv, models):
         indices = list(track.frames)
         if not indices or track.hits < ramp_n:
             continue
-        sizes = [eye_distance(np, d.landmarks) / d.scale / src_scale for d in track.frames.values()]
+        measure = eye_distance
+        if args.dicface:     # a turned face has its eyes close together, its height stays
+            measure = lambda np, p: max(eye_distance(np, p), 0.97 * float(np.linalg.norm((p[0] + p[1]) / 2 - (p[3] + p[4]) / 2)))
+        sizes = [measure(np, d.landmarks) / d.scale / src_scale for d in track.frames.values()]
         size = float(np.median(sizes))
         scale_span = max(args.full_src_eye_px - args.min_src_eye_px, 1e-3)
         sz = float(np.clip((size - args.min_src_eye_px) / scale_span, 0, 1))
@@ -757,7 +776,7 @@ def repair(resources, argv, models):
 
     # Load the restoration network only when a track qualifies.
     net = models.get("net")
-    if net is None and any(plan):
+    if net is None and any(plan) and not args.dicface:
         net = models["registry"].get("CodeFormer")(dim_embd=512, codebook_size=1024, n_head=8, n_layers=9,
                                              connect_list=["32", "64", "128", "256"])
         ckpt = torch.load(weights, map_location="cpu", weights_only=True)
@@ -772,7 +791,7 @@ def repair(resources, argv, models):
 
     # Both chips repair faces. Which face goes where depends only on the part, so a resumed job gives the same file.
     second = None
-    if neural and sum(map(len, plan)) >= NEURAL_FACES:
+    if neural and not args.dicface and sum(map(len, plan)) >= NEURAL_FACES:
         if "second" not in models:
             models["second"] = on_neural_engine("Repair", net)
         second = models["second"]
@@ -817,7 +836,7 @@ def repair(resources, argv, models):
             if args.only_seen:
                 out = only_seen(cv2, np, face, out)
             if sigma > 0 and args.worn:
-                out = keep_tone(cv2, np, face, out, sigma * 6)
+                out = keep_tone(cv2, np, face, out, sigma * 6, quick=bool(args.dicface))
             elif sigma > 0:
                 out = keep_shape(cv2, np, anchor if anchor is not None else face, out, sigma)
             prev[ti] = (face.copy(), out.copy(), slot)
@@ -879,6 +898,38 @@ def repair(resources, argv, models):
         img = load_image(frames[i])
         return img, ref, is_gray(img, threshold=10)
 
+    five = None
+    if args.dicface and any(plan):
+        import dicface
+        if "five" not in models:
+            models["five"] = dicface.load(args.dicface).to(device)
+            if half:
+                models["five"].half()
+        five = models["five"]
+    group = []          # DicFace: frames whose faces are cut out and wait for the ones after them
+
+    def hand_over(snapshot, path, h0, w0, todo, anchors, predictions, slot):
+        if worker:
+            # The Neural Engine may be a few frames behind, and DicFace hands over five frames at once
+            while len(pending) >= (dicface.FRAMES if five is not None else 4 if neural_pool else 1):
+                pending.popleft().result()
+            pending.append(worker.submit(finish, snapshot, path, h0, w0, todo, anchors, predictions, slot))
+        else:
+            finish(snapshot, path, h0, w0, todo, anchors, predictions, slot)
+
+    def repair_group():
+        runs = {}
+        for n, (tensors, job) in enumerate(group):
+            for k, (tensor, (ti, *_)) in enumerate(zip(tensors, job[4])):
+                runs.setdefault(ti, []).append((n, k, tensor))
+        made = [[None] * len(tensors) for tensors, _ in group]
+        for run in runs.values():
+            for (n, k, _), out in zip(run, dicface.repair(five, [x[2] for x in run], near, half)):
+                made[n][k] = out
+        for (_, job), predictions in zip(group, made):
+            hand_over(*job[:6], predictions, job[6])
+        group.clear()
+
     for i, (img, aimg, gray) in enumerate(read_ahead(reader, load_pair, range(n_fr))):
         path, todo = frames[i], plan[i]
         if todo:
@@ -896,13 +947,16 @@ def repair(resources, argv, models):
                     aimg = cv2.resize(aimg, (0, 0), fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
                 anchors = [cv2.warpAffine(aimg, M, helper.face_size, borderMode=cv2.BORDER_CONSTANT,
                                           borderValue=(135, 133, 132)) for M in helper.affine_matrices]
-            predictions = []
+            predictions, tensors = [], []
             for (ti, _, _, fid, _), face, anchor in zip(todo, helper.cropped_faces, anchors):
                 if args.from_anchor and anchor is not None:
                     share = args.anchor_share
                     face = anchor if share == 1 else cv2.addWeighted(anchor, share, face, 1 - share, 0)
                 tt = torch.from_numpy(cv2.cvtColor(face, cv2.COLOR_BGR2RGB).transpose(2, 0, 1).copy()).float() / 255.0
                 normalize(tt, (0.5, 0.5, 0.5), (0.5, 0.5, 0.5), inplace=True)
+                if five is not None:
+                    tensors.append(tt)
+                    continue
                 if neural_pool and (slots[i] + ti) % NEURAL_SHARE == 0:
                     predictions.append(neural_pool.submit(on_second, tt, fid))
                     continue
@@ -913,18 +967,17 @@ def repair(resources, argv, models):
                     raise RuntimeError("Face model returned invalid pixels")
                 predictions.append(out)
             helper.get_inverse_affine(None)
-            if worker:
-                # The Neural Engine may be a few frames behind
-                while len(pending) >= (4 if neural_pool else 1):
-                    pending.popleft().result()
-                # clean_all replaces the helper's per-frame lists. A shallow
-                # snapshot retains those lists and the image without copying models.
-                pending.append(worker.submit(finish, copy(helper), path, h0, w0, todo, anchors, predictions, slots[i]))
+            # clean_all replaces the helper's per-frame lists. A shallow
+            # snapshot retains those lists and the image without copying models.
+            if five is not None:
+                group.append((tensors, (copy(helper), path, h0, w0, todo, anchors, slots[i])))
             else:
-                finish(helper, path, h0, w0, todo, anchors, predictions, slots[i])
+                hand_over(copy(helper) if worker else helper, path, h0, w0, todo, anchors, predictions, slots[i])
             if i < committed_count:
                 with_faces += 1
                 faces_total += len(todo)
+        if group and (i % dicface.FRAMES == dicface.FRAMES - 1 or i == n_fr - 1):
+            repair_group()
         done = i + 1
         if done % 5 == 0 or done == n_fr:
             took = max(time.monotonic() - start2, 1e-6)

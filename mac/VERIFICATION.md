@@ -451,3 +451,7 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.36.0 build 55, 25 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.37.0 build 56, 25 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.

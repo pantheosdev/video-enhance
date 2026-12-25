@@ -86,7 +86,7 @@ ARCH="$(uname -m)"
 if [ "$ARCH" != "arm64" ]; then
   info "Note: this Mac has an Intel processor. Everything works, but face repair will be slow."
 fi
-for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py rife.py face_colour.py enhance.sh; do
+for f in enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py rife.py face_colour.py dicface.py enhance.sh; do
   [ -f "$HERE/$f" ] || die "Can't find $f next to install.sh." "Keep all the files from the download together in one folder."
 done
 FREE_GB=$(df -g "$HOME" | awk 'NR==2 {print $4}')
@@ -228,6 +228,13 @@ if [ "${1:-}" = "--rebuild" ]; then      # 10 GB, so only when asked for
   done
 fi
 
+if [ "${1:-}" = "--dicface" ]; then      # 0.9 GB, optional: better face repair. Not for commercial use, like CodeFormer
+  mkdir -p "$TOOLS/DicFace"
+  download_optional "https://huggingface.co/fudan-generative-ai/DicFace_model/resolve/main/CodeFormer/bfr_100k.pth" "$TOOLS/DicFace/bfr_100k.pth" \
+    fb14b9d74f6b629d0b3f1f824cc7213eaa68a4759fbf2aa6a559a58cd7e297af \
+    || info "Couldn't download DicFace. Face repair works without it, with CodeFormer. To try again, run install.sh --dicface."
+fi
+
 # --- 6. Python packages and the scripts ---------------------------------------
 bold "Step 6 of 6: Python packages (PyTorch for the Mac graphics chip) and the scripts"
 VENV="$INSTALL_DIR/venv"
@@ -250,7 +257,7 @@ if ! "$VENV/bin/python" -m pip install -q "${TESTED[@]}" 2>/dev/null; then
 fi
 ok "Python packages installed"
 
-FILES="enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py rife.py face_colour.py enhance.sh README.md"
+FILES="enhance.py face_repair.py upscale_torch.py restore.py restore_arch.py upscale_vsr.py vsr_arch.py upscale_esr.py esr_arch.py faithful.py faster.py neural_faces.py combine.py rebuild.py rife.py face_colour.py dicface.py enhance.sh README.md"
 if [ "$HERE" != "$INSTALL_DIR" ]; then
   # Copy everything first, so a failed copy never leaves a mix of old and new files
   for f in $FILES; do

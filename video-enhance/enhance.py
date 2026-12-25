@@ -49,6 +49,7 @@ RIFE_NEW = TOOLS / "rife" / "rife-v4.25"     # run by rife.py; only on trial, se
 MOTION_BIN = TOOLS / "faster" / "motion"    # Apple's in-between frames, for Faster (macOS 15.4)
 STEADY_BIN = TOOLS / "faster" / "steady"      # Apple's noise filter over time, for Combine frames (macOS 26)
 CODEFORMER = TOOLS / "CodeFormer"
+DICFACE = TOOLS / "DicFace" / "bfr_100k.pth"          # optional: repairs five frames of a face at once
 FACE_SCRIPT = HERE / "face_repair.py"
 BACKUP_SCRIPT = HERE / "upscale_torch.py"
 BACKUP_WEIGHTS = TOOLS / "backup" / "RealESRGAN_x2plus.pth"
@@ -2746,6 +2747,10 @@ class FaceWorker:
             p.stdout.close()
 
 
+def five_frames(plan):
+    return plan["ai_model"] != "relayvsr" and DICFACE.is_file() and DICFACE.stat().st_size == 929937246
+
+
 def much_lifted(plan):
     """Is a dark part of this video brightened to almost twice its light or more?"""
     tones = [ph["tone"] for ph in plan["tone_phases"]] if plan.get("tone_phases") else [plan.get("tone")]
@@ -2753,7 +2758,7 @@ def much_lifted(plan):
 
 
 def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_short=640,
-          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False, worn_plain=False, rebuilt=False, lifted=False):
+          worker=None, timeline=None, anchor_size=None, from_anchor=False, half=False, neural=False, worn=False, worn_plain=False, rebuilt=False, lifted=False, five=False):
     stats = workdir / "faces.json"
     track_state = framedir.parent / "faces_state.npz"
     previous_state = workdir / f"faces_state_{part - 1:05d}.npz"
@@ -2777,6 +2782,8 @@ def faces(framedir, args, workdir, src_scale, part=0, anchor=None, count=0, src_
             base.append("--only-seen")
         if worn_plain and anchor is not None and not from_anchor:
             base.append("--from-anchor")
+    if five:
+        base += ["--dicface", DICFACE]
     if half:
         base.append("--half")
         if neural:
@@ -4476,6 +4483,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "face_half" not in state:
         # Faster mode's half-precision face model. Saved once, so a resumed job keeps the way it started.
         state["face_half"] = bool(getattr(args, "faster", False) and not state["done"])
+    # DicFace instead of CodeFormer, when it is there (1.37). An unfinished job keeps the one it started with.
+    if "five" not in state:
+        state["five"] = bool(plan["faces"] and not state["done"] and five_frames(plan))
+    if state["five"]:
+        need_file(DICFACE, "This video was started with it. Run install.sh --dicface, or start again with another --out name.")
     # The face parser on the Neural Engine, the face finder at half precision (1.12)
     if "face_neural" not in state:
         state["face_neural"] = state["face_half"] and not state["done"]
@@ -4695,7 +4707,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 face_cuts = ([0] if ch["starts_at_cut"] else []) + ch["cuts"]
                 fs = faces(cur, args, work, W / plan["src_size"][0], ci, anchor=anchor, count=real_n,
                            src_short=min(whole["src_size"]), worker=worker if len(chunks) > 1 else None,
-                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", worn_plain=bool(plan.get("worn_plain")), lifted=much_lifted(plan), rebuilt=plan["ai_model"] == "relayvsr", half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), timeline={"slots": pos, "end": n, "cuts": face_cuts,
+                           anchor_size=(W, H) if anchor else None, from_anchor=anchor == tmp / "plain", worn_plain=bool(plan.get("worn_plain")), lifted=much_lifted(plan), rebuilt=plan["ai_model"] == "relayvsr", half=state["face_half"], neural=state["face_neural"], worn=plan.get("worn", False), five=state["five"], timeline={"slots": pos, "end": n, "cuts": face_cuts,
                            "eye_spacing": plan.get("eye_spacing", False)})
                 if anchor is not None:
                     shutil.rmtree(anchor, ignore_errors=True)
