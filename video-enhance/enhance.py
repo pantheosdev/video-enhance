@@ -985,6 +985,7 @@ def faces_from_source(plan):
 
 
 EVEN_WHITE, EVEN_MID, EVEN_MOST = 0.09, 0.42, 0.55      # weak but even light: see tone_plan
+WEAK_TOP, WEAK_WHITE = (0.66, 0.76), 0.96      # nothing in the video is brighter than this; where its white then goes
 GLOW = 0.12, 0.20      # colour of the brightest tenth: below it something is white, above it nothing is
 
 
@@ -998,7 +999,18 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     cap = 7.0 if cleaned else 4.5
     lo, mid, hi = a["l_lo"], a["l_mid"], a["l_hi"]
     p90 = a.get("l_p90", 0.0)
-    if mid >= 0.35 or p90 >= LIT_P90[1]:
+    brightest = max(a.get("l_top", hi), hi)
+    # Where even the brightest parts have a colour, nothing says how bright they were: a dim sunset went to 0.55 and was
+    # 0.42, 7 to 20 dB further from the original
+    white_seen = min(max((GLOW[1] - a.get("l_glow", 0.0)) / (GLOW[1] - GLOW[0]), 0.0), 1.0)
+    # Something white, and nothing bright in the whole video: the light was too weak, also where the middle isn't dark.
+    # Then white goes back to white and the rest along with it. 836 dimmed copies of 209 scenes came out 5.7 dB closer to
+    # their originals; real night scenes have lamps or no white, and pictures without any grain are drawings.
+    grain = a.get("dark_grain", 0.0)
+    grainy = max(grain / 0.3, a.get("grain") or 0.0)
+    weak = (min(max((WEAK_TOP[1] - brightest) / (WEAK_TOP[1] - WEAK_TOP[0]), 0.0), 1.0) * white_seen
+            * min(max(2 * grainy - 1, 0.0), 1.0) * (not a.get("parts")))
+    if (mid >= 0.35 or p90 >= LIT_P90[1]) and not weak:
         return None                          # not dark, or a lit scene with dark things in it
     # Only haze has no real black. Taking a little off where the blacks were fine left dark hair and clothes at three
     # quarters of their light (the rest of the picture at nine tenths). A steep lift needs it all the same: without it,
@@ -1010,14 +1022,12 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     even = min(max((p90 / max(hi, 1e-3) - 0.6) / 0.12, 0.0), 1.0) * min(max((0.35 - mid) / 0.10, 0.0), 1.0)
     # Something bright in another part of the video means that the camera could take it: then the dark part really is dark
     # (a lamp switched off, a night after a day), and must not come out as bright as the rest.
-    brightest = max(a.get("l_top", hi), hi)
     dim = min(max((0.42 - brightest) / 0.12, 0.0), 1.0)
     if a.get("parts"):
         even *= dim
     # Only with the grain that weak light gives, so clean dark drawings and dark pictures made on purpose stay as they
     # were. Many cameras smooth that grain nearly away: a trace of it is enough where nothing at all is bright, which
     # a picture made dark on purpose hardly ever is.
-    grain = a.get("dark_grain", 0.0)
     if grain < GRAIN_DARK:
         even *= max(min(max(grain / GRAIN_DARK - 0.5, 0.0) * 2, 1.0) if cleaned else 0.0,
                     min(max((grain - 0.05) / 0.10, 0.0), 1.0) * dim if cleaned or washed else 0.0)
@@ -1036,14 +1046,13 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     target = max(target, mid)
     if p90 > LIT_P90[0]:                     # partly lit: lift less
         target = mid + (target - mid) * (LIT_P90[1] - p90) / (LIT_P90[1] - LIT_P90[0])
-    top = 0.92 if white < 0.97 else 1.0     # the brightest part of the scene lands here, not at pure white
+    top = 0.92 + (WEAK_WHITE - 0.92) * weak if white < 0.97 else 1.0     # the brightest part of the scene lands here
+    target *= 1 + (WEAK_WHITE / 0.92 - 1) * weak * even      # the shadows go up with the white
     top = min(top, cap * span)              # a plain stretch mustn't multiply noise more than about 4.5x
     # A dim indoor clip may go a little brighter than a night clip by stretching alone
     allow = target if mid < 0.18 else max(target, 0.42)
-    # The most is for white things that came out grey. Where even the brightest parts have a colour, nothing says how
-    # bright they were: a dim sunset went to 0.55 and was 0.42, 7 to 20 dB further from the original
-    white_seen = min(max((GLOW[1] - a.get("l_glow", 0.0)) / (GLOW[1] - GLOW[0]), 0.0), 1.0)
-    allow += max(EVEN_MOST - allow, 0.0) * even * white_seen
+    allow += max(EVEN_MOST - allow, 0.0) * even * white_seen      # the most is for white things that came out grey
+    allow += (1.0 - allow) * weak
     if m * top >= target:                    # stretching alone is enough: no extra curve
         k = 0.0
         if m * top > allow:                  # too bright: lower the top instead of over-brightening
@@ -1059,7 +1068,7 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     mid_after = top * curve(min(m, 1.0), k)
     if k < 0.3 and white > 0.97 and black < 0.01 and abs(mid_after - mid) < 0.02:
         return None
-    if mid >= 0.22 and mid_after - mid < 0.04:
+    if mid >= 0.22 and mid_after - mid < 0.04 * (1 - weak):
         return None                          # only a little dim: not worth changing the look
     if mid_after - mid < 0.02:
         return None                          # partly lit (see LIT_P90): the lift faded out
@@ -1904,6 +1913,54 @@ def near_repeats(prep, repeats, size):
     return "".join(flags)
 
 
+SLOW_RATE = 20, 25      # up to this many real pictures a second, in a file of at least this many
+
+
+def stored_doubled(prep, repeats, size, base):
+    """Slow video (15 or 10 pictures a second, as webcams and dark phones record) in a file of 25 frames a second or more,
+    each picture stored two or three times. `repeats` with a '1' for each copy, or None. An exact copy is known already;
+    compressed again, the copies differ by a trace, up to a sixth of what a new picture brings. Cartoons keep their rhythm:
+    where nothing moves, a new drawing is the same as the last, while a new recording differs everywhere."""
+    if base < SLOW_RATE[1] or len(repeats) < 12:
+        return None
+    np = np_mod()
+    w, h = size
+    k = min(1.0, 640 / max(w, h))
+    w, h = (max(16, round(s * k / 16) * 16) for s in (w, h))
+    mean, patch, calm, prev = [0.0], [0.0], [0.0], None
+    cmd = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough",
+           "-f", "rawvideo", "-"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        while len(raw := proc.stdout.read(w * h)) == w * h:
+            cur = np.frombuffer(raw, np.uint8).reshape(h, w).astype(np.int16)
+            if prev is not None:
+                d = np.abs(cur - prev).astype(np.float32).reshape(h // 8, 8, w // 8, 8).mean((1, 3))
+                mean.append(float(d.mean()))
+                patch.append(float(d.max()))
+                calm.append(float(np.percentile(d, 25)))
+            prev = cur
+        if proc.wait() or len(mean) != len(repeats):
+            return None
+    mean, patch, calm = np.array(mean), np.array(patch), np.array(calm)
+    n, copy, moving = len(mean), np.zeros(len(mean), bool), np.zeros(len(mean), bool)
+    for i in range(1, n):
+        at = slice(max(1, i - 6), i + 7)
+        usual = np.percentile(mean[at], 80)
+        moving[i] = usual > 1
+        copy[i] = moving[i] and mean[i] < 0.3 * usual and patch[i] < 0.4 * np.percentile(patch[at], 80)
+    real = [i for i in range(n) if not copy[i]]
+    steps = [b - a for a, b in zip(real, real[1:]) if moving[a + 1:b + 1].all()]
+    if len(steps) < 4:
+        return None
+    for every in (2, 3):
+        if base / every <= SLOW_RATE[0] and steps.count(every) >= 0.85 * len(steps):
+            new = [i for i in real[1:] if moving[i]]
+            if float(np.median(calm[new])) < 0.15:
+                return None
+            return "".join("1" if copy[i] or repeats[i] == "1" else "0" for i in range(n))
+    return None
+
+
 def frozen_frames(prep, repeats, size):
     """The places where a recorder saved the old picture again because it lost the new one. A real new picture brings new
     noise and movement; this one brings only traces of compression, and after it the movement jumps by the steps that are
@@ -1936,14 +1993,34 @@ def frozen_frames(prep, repeats, size):
     # Another scene says nothing about this one, and across a cut there is nothing to fill
     cuts = {i for i in range(1, n) if mean[i] > 10 and mean[i] > 4 * np.median(mean[max(1, i - 6):i] + mean[i + 1:i + 7] or [0.0])}
     scene = np.cumsum([i in cuts for i in range(n)])
-    still = set()
+    still, likely, weaker = set(), set(), set()
     for i in range(1, n):
         near = [j for j in range(max(1, i - 6), min(n, i + 7)) if j != i and not known[j] and j not in cuts and scene[j] == scene[i]]
-        if not known[i] and len(near) >= 4 and mean[i] < 0.15 * np.percentile([mean[j] for j in near], 75) \
-                and patch[i] < 0.4 * np.percentile([patch[j] for j in near], 75):
-            still.add(i)
+        if not known[i] and len(near) >= 4:
+            # Strong compression changes a copy more, but nowhere as much as something that moves
+            whole, place = (x[i] / max(float(np.percentile([x[j] for j in near], 75)), 1e-3) for x in (mean, patch))
+            if whole < 0.15 and place < 0.4:
+                still.add(i)
+            elif whole < 0.5 and place < 0.35:
+                weaker.add(i)
+                if whole < 0.45 and place < 0.2 and mean[i] < 0.9 and patch[i] < 10:        # traces, not slower movement
+                    likely.add(i)
+    alike = still | weaker | {i for i in range(n) if known[i]}
+    likely = {i for i in likely if not any(             # one in every so many, with new pictures in between: a film
+        {i + a * every, i + b * every} <= alike and not alike & {i + s for s in range(1 - every, every) if s}
+        for every in range(3, 7) for a, b in ((-1, 1), (1, 2), (-1, -2)))}
+    # Apart, so that a doubtful picture never makes the clear ones look like the rhythm of a film
+    found = lost_among(still, known, cuts, scene, pictures)
+    return found | lost_among(still | likely, known, cuts, scene, pictures) if likely else found
+
+
+def lost_among(still, known, cuts, scene, pictures):
+    """Which of these unchanged pictures stand where a new one was lost: see frozen_frames."""
     if not still:
         return set()
+    np = np_mod()
+    import cv2
+    n = len(known)
     same = [known[i] or i in still for i in range(n)]
     real = [i for i in range(n) if not same[i]]
     runs = [(a, b) for a, b in zip(real, real[1:]) if b - a > 1 and scene[a] == scene[b] and any(i in still for i in range(a + 1, b))]
@@ -1967,7 +2044,7 @@ def frozen_frames(prep, repeats, size):
     for i, cur in enumerate(pictures() if runs else ()):
         if i not in wanted:
             continue
-        held[i] = cv2.resize(cv2.GaussianBlur(cur, (0, 0), 2.5), (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        held[i] = cv2.resize(cv2.GaussianBlur(cur, (0, 0), 2.5), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
         if i in ends:
             a, b = held[ends[i]], held[i]
             gain = min(max(200 / max(float(np.percentile(a, 99)), 1.0), 1.0), 8.0)        # dark video moves just as far
@@ -4539,13 +4616,19 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         twice = []
         state["repeats"] = repeated_frames(src, window, plan, n_frames)
         source_unchanged(src, st)
-        if (state["repeats"] and getattr(args, "faster", False) and plan["ai_model"] not in VIDEO_MODELS
+        doubled = stored_doubled(prep, state["repeats"], plan["out_size"], base) if state["repeats"] and not args.evidence else None
+        if doubled:
+            state["repeats"] = doubled
+            real = doubled.count("0")
+            say(f"      This video has only {real} real pictures in its {n_frames} frames; the rest are copies."
+                + (" In-between frames take their place." if args.fps != "keep" and (plan["interp"] or plan.get("fill_gaps")) else ""))
+        elif (state["repeats"] and getattr(args, "faster", False) and plan["ai_model"] not in VIDEO_MODELS
                 and (plan["ai_model"] or plan["faces"] or (plan.get("cleanup") or {}).get("strength"))):
             exact, state["repeats"] = state["repeats"], near_repeats(prep, state["repeats"], plan["out_size"])
             twice = [i + 1 for i, (a, b) in enumerate(zip(exact, state["repeats"])) if a != b]
         # The recorder saved the old picture again where it lost one
         frozen = (frozen_frames(prep, exact if twice else state["repeats"], plan["out_size"])
-                  if state["repeats"] and (plan["interp"] or plan.get("fill_gaps")) else set())
+                  if state["repeats"] and not doubled and (plan["interp"] or plan.get("fill_gaps")) else set())
         if frozen:
             state["combine_repeats"] = state["repeats"]      # so the good pictures come out exactly as without this
             state["repeats"] = "".join("1" if i in frozen else r for i, r in enumerate(state["repeats"]))
@@ -4558,6 +4641,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             if r and (plan["interp"] or plan.get("fill_gaps")):
                 pictures = small_pictures(prep)
                 state["held"] = held_gaps(np_mod(), pictures, state["repeats"]) if len(pictures) == n_frames else []
+                if doubled and args.fps == "keep":          # asked for the pictures as they are
+                    real = [i for i, r_ in enumerate(doubled) if r_ == "0"]
+                    state["held"] = [b for a, b in itertools.pairwise(real) if b - a > 1]
                 # Film pictures that the file shows twice are shown twice again: nothing is missing there
                 state["held"] = sorted({*state["held"], *twice})
             r -= len(twice)

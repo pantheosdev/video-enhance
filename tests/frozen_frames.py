@@ -43,6 +43,31 @@ class Frozen(unittest.TestCase):
             self.assertLessEqual(got, lost)                         # never a good frame
             self.assertGreaterEqual(len(got), 7, (light, sorted(got)))
 
+    def small_mover(self, show, traces=0.6):
+        """Somebody walks through a still scene, strongly compressed: the copies differ by a third of what a new picture brings."""
+        rng = np.random.default_rng(6)
+        back = np.clip(60 + 25 * cv2.GaussianBlur(rng.normal(0, 1, (H, W)).astype(np.float32), (0, 0), 5) * 9, 0, 255)
+        skin = np.clip(140 + 400 * cv2.GaussianBlur(rng.normal(0, 1, (50, 34)).astype(np.float32), (0, 0), 3), 0, 255)
+        last, picture, raw = None, None, b""
+        for moment in show:
+            if moment != last:
+                picture, last = back + rng.normal(0, 0.7, (H, W)), moment
+                picture[80:130, 10 + 4 * moment:44 + 4 * moment] = skin
+            raw += np.clip(picture + rng.normal(0, traces, (H, W)), 0, 255).astype(np.uint8).tobytes()
+        with tempfile.TemporaryDirectory() as d:
+            prep = Path(d) / "prep.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", "30", "-i", "-",
+                            "-c:v", "ffv1", str(prep)], input=raw, check=True)
+            return E.frozen_frames(prep, "0" * len(show), (W, H))
+
+    def test_lost_frames_are_found_in_strongly_compressed_video(self):
+        lost = {7, 13, 14, 22, 30, 31, 32, 41}
+        got = self.small_mover(self.losing(lost))
+        self.assertLessEqual(got, lost)
+        self.assertGreaterEqual(len(got), 7, sorted(got))
+        self.assertEqual(self.small_mover(range(N)), set())
+        self.assertEqual(self.small_mover([i - (i + 1) // 5 for i in range(N)]), set())      # film stored at 30 fps
+
     def test_nothing_is_found_where_nothing_is_lost(self):
         self.assertEqual(self.found(range(N)), set())
         self.assertEqual(self.found(range(N), speed=0), set())      # a still scene with noise

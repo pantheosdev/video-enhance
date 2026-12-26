@@ -26,7 +26,19 @@ class Curve(unittest.TestCase):
         for mid in (0.07, 0.10, 0.16):
             white, t = self.white(light(l_mid=mid))
             self.assertGreater(white, 0.8, mid)
-            self.assertTrue(0.36 <= t["mid_after"] <= 0.56, t)
+            self.assertTrue(0.36 <= t["mid_after"] <= max(0.45, 0.97 * mid / 0.24), t)
+
+    def test_only_weak_light_goes_all_the_way(self):
+        """Dimmed copies of 209 scenes stayed too dark: the middle was held at 0.55, and from 0.35 nothing was done at all."""
+        dim = dict(l_lo=0.01, l_mid=0.40, l_p90=0.55, l_hi=0.60, l_top=0.62, l_glow=0.04, noise=1.0, grain=1.5, dark_grain=0.0)
+        self.assertAlmostEqual(E.tone_plan(dim, cleaned=True)["mid_after"], 0.40 / 0.60 * 0.96, delta=0.02)
+        self.assertGreater(E.tone_plan({**dim, "l_mid": 0.32, "dark_grain": 1.5}, cleaned=True)["mid_after"], 0.48)
+        for k in ({"l_top": 0.80}, {"l_glow": 0.30}, {"grain": 0.0}, {"parts": True}):      # a bright spot, no white, a drawing, a part
+            with self.subTest(**k):
+                self.assertIsNone(E.tone_plan({**dim, **k}, cleaned=True))
+        for key, values in (("l_top", np.linspace(0.60, 0.80, 81)), ("l_mid", np.linspace(0.20, 0.45, 81)), ("grain", np.linspace(0.3, 1.2, 81))):
+            after = [(E.tone_plan({**dim, key: float(v)}, cleaned=True) or {"mid_after": {**dim, key: v}["l_mid"]})["mid_after"] for v in values]
+            self.assertLess(max(abs(b - a) for a, b in zip(after, after[1:])), 0.05, key)
 
     def test_a_dim_sunset_is_no_dim_room(self):
         """Nothing in it is white, so nothing says it was brighter: 0.42 in the original, and it went to 0.55."""
@@ -34,7 +46,8 @@ class Curve(unittest.TestCase):
         lift = lambda glow: E.tone_plan({**sunset, "l_glow": glow}, cleaned=True)["mid_after"]
         self.assertGreater(lift(0.05), 0.5)             # white things in weak light
         self.assertLess(lift(0.33), 0.43)
-        steps = [lift(g) for g in np.linspace(0, 0.4, 81)]
+        lift = lambda glow: E.tone_plan({**sunset, "l_glow": glow, "parts": True}, cleaned=True)["mid_after"]
+        steps = [lift(g) for g in np.linspace(0, 0.4, 81)]          # parts of one video: no jumps between them
         self.assertLess(np.abs(np.diff(steps)).max(), 0.02)
 
     def test_night_with_lamps_stays_night(self):
@@ -50,7 +63,7 @@ class Curve(unittest.TestCase):
 
     def test_the_lift_fades_out(self):
         """Hazy video that is only slightly dim went to 0.55 while a slightly brighter one was left alone."""
-        after = [E.tone_plan(light(l_mid=float(m), l_p90=0.40, l_hi=0.45), cleaned=True)["mid_after"] for m in np.linspace(0.20, 0.349, 40)]
+        after = [E.tone_plan(light(l_mid=float(m), l_p90=0.40, l_hi=0.45, l_top=0.80), cleaned=True)["mid_after"] for m in np.linspace(0.20, 0.349, 40)]
         self.assertLess(after[-1], 0.47)
         self.assertLess(max(after), E.EVEN_MOST)
 
@@ -144,7 +157,7 @@ class Colour(unittest.TestCase):
         """Dim phone video at 1080p, with a little grain, came out grey."""
         got = []
         for mid in np.linspace(0.06, 0.24, 61):
-            t = E.tone_plan(light(l_mid=float(mid), dark_grain=1.0), cleaned=False, washed=True)
+            t = E.tone_plan(light(l_mid=float(mid), dark_grain=1.0, l_top=0.80), cleaned=False, washed=True)
             got.append((t["mid_after"] / mid, t.get("colour", 0.5)))
         self.assertTrue(all(c == 0.93 for g, c in got if g < 2.001), got)
         self.assertTrue(all(c < 0.52 for g, c in got if g > 2.65), got)
