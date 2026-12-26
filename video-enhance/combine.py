@@ -27,6 +27,7 @@ EVEN_FLAT, SMOOTH_FLAT = 3.0, 10    # and there for flat places, like sky
 STILL = 0.3         # calm: how many pixels of movement still count as none
 FAINT = 1.0         # calm: and this many levels of difference as flicker
 AREA = 4.0          # and once more over an area this wide
+BENT, WRONG = (0.8, 1.2), 0.12     # bending: how much is too much at a point, and in which share of the picture for all of it
 WHITE = math.sqrt(2) / (2 * BLUR * math.sqrt(math.pi))     # what that blur leaves of white noise in a difference
 
 
@@ -44,6 +45,15 @@ def noise_level(y):
     return float(np.percentile(rough, 30)) * math.sqrt(math.pi / 2) / 6
 
 
+def bending(flow):
+    """How much the movement differs from one pixel to the next, around each point. Real movement stays below 0.6 nearly
+    everywhere. A picture of another scene with a wall as pale as this one's was bent to fit the grain: coloured streaks."""
+    across, down = np.zeros(flow.shape[:2], np.float32), np.zeros(flow.shape[:2], np.float32)
+    across[:, :-1] = np.abs(np.diff(flow, axis=1)).max(axis=2)
+    down[:-1] = np.abs(np.diff(flow, axis=0)).max(axis=2)
+    return cv2.blur(np.maximum(across, down), (15, 15))
+
+
 class Frame:
     """planes: float32 Y, U, V in 0..255. Comparison pictures are made once."""
 
@@ -51,6 +61,13 @@ class Frame:
         self.planes = planes
         self.soft = cv2.GaussianBlur(planes[0], (0, 0), BLUR)
         self.noise = noise_level(planes[0])
+        self.tiny = cv2.resize(planes[0], (32, 18), interpolation=cv2.INTER_AREA)       # grain evens out in this
+
+    def another_shot(self, other):
+        """Whether the other picture shows something else altogether. A wall there can be as bright as the one here, and
+        then only grain seems to differ. Too even a picture (fog, black) can't be told, and does no harm."""
+        a, b = self.tiny - self.tiny.mean(), other.tiny - other.tiny.mean()
+        return min(a.std(), b.std()) > 3 and float((a * b).mean()) < 0.5 * float(a.std() * b.std())
 
 
 class Combiner:
@@ -71,6 +88,8 @@ class Combiner:
     def neighbour(self, here, there):
         """The planes of `there` moved onto `here`, how far to trust each pixel, and the differences
         over an area (for `alike`); None if unrelated."""
+        if self.grain and here.another_shot(there):
+            return None
         a, b = here.soft, there.soft
         h, w = a.shape
         if not hasattr(self.own, "flow"):
@@ -118,7 +137,7 @@ class Combiner:
         for d in apart:
             d = np.abs(cv2.GaussianBlur(d, (0, 0), AREA * d.shape[1] / w))
             wide.append((d, 1.4826 * float(np.median(d))))
-        return planes, trust, wide, slow
+        return planes, trust, wide, slow, bending(flow) if self.grain else None
 
     def alike(self, found, shape):
         """Grain differs up and down and evens out over an area; another thing there differs one way. In the dark a red
@@ -129,13 +148,16 @@ class Combiner:
         real = [f for f in found if f[2][0][1] > most / 3] or found         # (a still title: all are copies)
         usual = [max(min(f[2][i][1] for f in real), 0.05) for i in range(3)]
         usual[0] = min(usual[0], 0.8 * self.grain)
-        for planes, trust, wide, slow in found:
+        for planes, trust, wide, slow, bent in found:
             for (d, _), u in zip(wide, usual):
                 same = np.exp(-(np.maximum(d - 2.5 * u, 0) / u) ** 2).astype(np.float32)
                 trust = trust * (same if d.shape == shape else cv2.resize(same, shape[::-1], interpolation=cv2.INTER_LINEAR))
             # Whole regions or nothing: single patches blended in something that moves too fast show up later
             sure = cv2.blur(cv2.erode(trust, np.ones((5, 5), np.uint8)), (REGION, REGION))
             trust = trust * np.clip((sure - SURE[0]) / (SURE[1] - SURE[0]), 0, 1)
+            if (bent[trust > 0.5] > BENT[0]).mean() > WRONG if (trust > 0.5).any() else False:
+                continue
+            trust = trust * np.clip((BENT[1] - bent) / (BENT[1] - BENT[0]), 0, 1)
             if slow:
                 trust = slow[0] * slow[1] + (1 - slow[0]) * trust
             yield planes, trust
@@ -154,7 +176,10 @@ class Combiner:
         near = [f for f in self.pool.map(lambda there: self.neighbour(here, there), others) if f is not None]
         if self.grain and len(near) < 2 <= len(others):
             return here.planes          # the picture moves too fast here: a lone neighbour can't be checked
-        for planes, trust in self.alike(near, (h, w)) if self.grain and near else [f[:2] for f in near]:
+        near = list(self.alike(near, (h, w))) if self.grain and near else [f[:2] for f in near]
+        if self.grain and len(near) < 2 <= len(others):
+            return here.planes
+        for planes, trust in near:
             trust = trust * amount
             for i, p in enumerate(planes):
                 t = trust if p.shape == trust.shape else cv2.resize(trust, p.shape[::-1], interpolation=cv2.INTER_AREA)
@@ -217,8 +242,9 @@ def grain_by_light(own, mixed, done, usual, grain):
     return table[np.clip(base + 0.5, 0, 255).astype(np.uint8)]
 
 
-def stream(frames, repeats=None, grain=0.0, calm=False, dark=False):
+def stream(frames, repeats=None, grain=0.0, calm=False, dark=False, leave=()):
     """frames: an iterator of plane lists. repeats: '1' where a frame only repeats the one before it.
+    leave: numbers of frames that stay as they are (a clean shot between grainy ones: what moved in it was blended).
     Yields the combined planes in the same order. Repeats get the same result as the frame they repeat."""
     work = Combiner(grain, calm, dark)
 
@@ -230,7 +256,7 @@ def stream(frames, repeats=None, grain=0.0, calm=False, dark=False):
                 continue
             if last is not None:
                 yield last
-            last = [Frame(planes), 1]
+            last = [Frame(planes), 1, i in leave]
         if last is not None:
             yield last
 
@@ -238,9 +264,9 @@ def stream(frames, repeats=None, grain=0.0, calm=False, dark=False):
     side_by_side, most = None, 1
 
     def start():
-        here, times = window[at]
-        others = [f for i, (f, _) in enumerate(window) if i != at and abs(i - at) <= RADIUS]
-        waiting.append((side_by_side.submit(work.combine, here, others), times))
+        here, times, as_is = window[at]
+        others = [] if as_is else [f for i, (f, *_) in enumerate(window) if i != at and abs(i - at) <= RADIUS]
+        waiting.append((side_by_side.submit((lambda f, _: f.planes) if as_is else work.combine, here, others), times))
 
     def ready(left):
         while len(waiting) > left:

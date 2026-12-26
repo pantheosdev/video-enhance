@@ -437,7 +437,8 @@ class Pipeline:
     starts on the Neural Engine before the previous frame is finished, and saving has its own threads.
     share: the part of the frames that the graphics chip upscales alone, spread evenly."""
 
-    def __init__(self, upscaler, folder, size=(1920, 1080), share=0, free=0.0):
+    def __init__(self, upscaler, folder, size=(1920, 1080), share=0, free=0.0, own=()):
+        self.own = frozenset(own)       # frames of a clean shot: true to their own detail (own_frames in enhance.py)
         self.upscaler, self.folder, self.size, self.share, self.free = upscaler, folder, size, share, free
         self.waiting, self.saving, self.alone = deque(), deque(), False
         self.neural, self.writer = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=WRITERS)
@@ -445,7 +446,7 @@ class Pipeline:
     def store(self, cleaned, upscaled, target):
         while len(self.saving) >= WRITERS or self.saving and self.saving[0].done():
             self.saving.popleft().result()
-        self.saving.append(self.writer.submit(save, cleaned, upscaled, target, self.size, self.free))
+        self.saving.append(self.writer.submit(save, cleaned, upscaled, target, self.size, -1.0 if target.name in self.own else self.free))
 
     def drain(self, keep=0):
         """Finish the oldest frames until `keep` are left, and any more that are ready."""
@@ -506,12 +507,12 @@ def process(argv, restore, models):
     # A part usually ends with the frame that starts the next one. Reuse it only if the input is identical.
     options = tuple(argv[2:])
     last = models.pop("faster_last", None)
-    reusable = "--tone-list" not in options
+    reusable = "--tone-list" not in options and "--share-list" not in options
     if reusable and last and last[0] == options and last[1] == (src / names[0]).read_bytes():
         for folder, data in zip((dst, up), last[2:]):
             (folder / names[0]).write_bytes(data)
     share = job.get("share", 0) if models["faster"].units else 0
-    pipeline = Pipeline(models["faster"], up, tuple(job["out"]), share, job.get("free", 0.0))
+    pipeline = Pipeline(models["faster"], up, tuple(job["out"]), share, job.get("free", 0.0), job.get("own", ()))
     try:
         restore.main(argv, models, on_clean=pipeline.submit)
     finally:

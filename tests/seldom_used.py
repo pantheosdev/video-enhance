@@ -72,10 +72,15 @@ class Seldom(unittest.TestCase):
         self.assertLess(shake(out), shake(self.root / src) / 2)
 
     def test_short_light_change_joins_its_neighbour(self):
-        src = self.make("light.mp4", "testsrc2=s=320x180:r=10:d=20", "-vf",
-                        "format=gray,geq=lum='16+(lum(X,Y)-16)*if(lt(T,8),0.2,if(lt(T,10.5),0.55,0.95))'")
-        said, _ = self.export(src, "--model", "lanczos", "--dry-run")
-        self.assertIn("lighting changes 1 time(s)", said)
+        # A middle level between dark and light: reached little by little, or only for a moment, it belongs to a neighbour.
+        # A sharp step that lasts is a lamp of its own (tests/lighting.py)
+        for name, middle, parts in (("slow", "if(lt(T,9),0.2+0.35*(T-8),if(lt(T,10),0.55,if(lt(T,11),0.55+0.4*(T-10),0.95)))", 2),
+                                    ("moment", "if(lt(T,8.7),0.55,0.95)", 2), ("lamp", "if(lt(T,10.5),0.55,0.95)", 3)):
+            with self.subTest(name):
+                src = self.make(name + ".mp4", "testsrc2=s=320x180:r=10:d=20", "-vf",
+                                f"format=gray,geq=lum='16+(lum(X,Y)-16)*if(lt(T,8),0.2,{middle})'")
+                said, _ = self.export(src, "--model", "lanczos", "--dry-run")
+                self.assertIn(f"lighting changes {parts - 1} time(s)", said)
 
     def test_every_upscaler_and_backup(self):
         usual = self.pictures(self.export("small.mp4", "--fps", "keep")[1])

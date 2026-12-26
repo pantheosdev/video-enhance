@@ -112,6 +112,7 @@ class Frames(unittest.TestCase):
         frames = []
         for i in range(5):
             y = cv2.GaussianBlur(scene(1, w=640, h=360), (0, 0), 1)
+            y[:, 320:] += 80                                    # a lit half, or the block would be all there is
             y[100:200, 60 + 90 * i:160 + 90 * i] = 150         # too fast to be followed
             u = np.full((180, 320), 128, np.float32)
             u[50:100, 30 + 45 * i:80 + 45 * i] = 160

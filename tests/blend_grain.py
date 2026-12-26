@@ -50,6 +50,30 @@ class Blend(unittest.TestCase):
             at = i - 7 if other else i
             self.assertLess(self.off(out[i], at, other), self.off(source, at, other))
 
+    def test_a_pale_wall_in_the_shot_before(self):
+        """It is as bright as the wall in this shot, so only grain seemed to differ. Bent until it fitted that grain, it drew streaks."""
+        rng, (y, x) = np.random.default_rng(6), np.mgrid[:H, :W].astype(np.float32)
+        flat = [np.full((H // 2, W // 2), 128, np.float32)] * 2
+        hand, face = (np.where(np.hypot(x - a, (y - b) * c) < 60, 60, 150).astype(np.float32) for a, b, c in ((90, 190, 1.6), (230, 200, .8)))
+        for sigma in (3, 7, 11):
+            shots = [combine.Frame([grainy(p, rng, sigma), *flat]) for p in [hand] * 3 + [face] * 3]
+            work = combine.Combiner(8.0, dark=True)
+            for i, before, after in ((3, shots[1:3], shots[4:6]), (2, shots[3:5], shots[:2])):     # the first of a shot, the last of one
+                self.assertTrue(np.array_equal(work.combine(shots[i], before + after)[0], work.combine(shots[i], after)[0]), sigma)
+                self.assertFalse(np.array_equal(work.combine(shots[i], after)[0], shots[i].planes[0]))
+
+    def test_strong_bending_is_seen(self):
+        flow = np.zeros((60, 80, 2), np.float32)
+        flow[..., 0] = np.linspace(0, 8, 80)            # a zoom: a tenth of a pixel from one to the next
+        self.assertLess(combine.bending(flow).max(), 0.2)
+        flow[..., 1] = -np.arange(60)[:, None]          # one line of the other picture, drawn out over all of this one
+        self.assertGreater(combine.bending(flow)[10:-10, 10:-10].min(), 0.9)
+
+    def test_a_clean_shot_is_left_alone(self):
+        out = list(combine.stream(iter(self.frames + self.cut), None, self.grain, leave=set(range(7, 14))))
+        self.assertTrue(all(np.array_equal(p, q) for a, b in zip(out[7:], self.cut) for p, q in zip(a, b)))
+        self.assertFalse(np.array_equal(out[3][0], self.frames[3][0]))
+
     def test_the_same_result_every_time(self):
         a, b = (list(combine.stream(iter(self.frames), None, self.grain)) for _ in range(2))
         self.assertTrue(all(np.array_equal(p, q) for x, y in zip(a, b) for p, q in zip(x, y)))

@@ -544,9 +544,9 @@ def film_cadence(src, video_map, start, dur, vs):
 
 
 def uneven_rhythm(src, video_map, start, dur, vs):
-    """20, 24 or 25 pictures a second stored at 30 by showing every second, fourth or fifth one twice: the movement stops
-    for a moment again and again. How many stored pictures make one round (3, 5 or 6), or 0. The whole video has to be like
-    that, since one picture of every round is left out. Nothing is said by scenes that hardly move, nor by drawings that
+    """20, 24 or 25 pictures a second stored at 30 by showing some twice, or 24, 48 or 50 stored at 60: the movement stops for
+    a moment again and again. (Stored pictures in one round, real ones among them), or None. The whole video has to be like
+    that, since the others are left out. Nothing is said by scenes that hardly move, nor by drawings that
     stand still for several pictures."""
     np = np_mod()
 
@@ -562,26 +562,30 @@ def uneven_rhythm(src, video_map, start, dur, vs):
                     change.append(float(np.abs(cur - prev).mean()))
                 prev = cur
         change = np.array(change)
-        for every in (3, 5, 6):
+        for every, real in kinds:
             whole = change[:len(change) // every * every].reshape(-1, every)
             low = np.sort(whole, axis=1)
-            moves = low[:, 1] > 0.15                # everything else in this round is a new picture
+            copy, new = low[:, every - real - 1], low[:, every - real]
+            moves = new > 0.15                      # everything else in this round is a new picture
             if moves.sum() < max(8, 0.2 * len(whole)):
                 continue
-            trace = low[:, 0] / np.maximum(low[:, 1], 0.01)      # strong compression changes a copy a little too
-            at_place = whole.argmin(1)
-            steady = np.append(at_place[1:] == at_place[:-1], True) | np.append(True, at_place[1:] == at_place[:-1])
+            trace = copy / np.maximum(new, 0.01)      # strong compression changes a copy a little too
+            places = np.sort(np.argsort(whole, axis=1)[:, every - real:], axis=1)       # of the new pictures
+            as_next = (places[1:] == places[:-1]).all(1)
+            steady = np.append(as_next, True) | np.append(True, as_next)
             wrong = moves & ~((trace < 0.6) & steady)
             if np.median(trace[moves]) < 0.25 and wrong.sum() <= max(1, 0.03 * len(wrong)) and not (wrong[1:] & wrong[:-1]).any():
-                return every
-        return 0
+                return every, real
+        return None
     rate = frac(vs.get("r_frame_rate"), "0")
-    if not Fraction(29) < rate < Fraction(31) or dur < 1.2:
-        return 0
+    kinds = (((3, 2), (5, 4), (6, 5)) if Fraction(29) < rate < Fraction(31) else
+             ((5, 2), (5, 4), (6, 5)) if Fraction(59) < rate < Fraction(61) else ())
+    if not kinds or dur < 1.2:
+        return None
     if dur > 20:                                    # a short look first: nearly every video ends here
-        looks = {rounds(start + dur * f, 5.0) for f in (.15, .5, .8)} - {0}
+        looks = {rounds(start + dur * f, 5.0) for f in (.15, .5, .8)} - {None}
         if len(looks) != 1:
-            return 0
+            return None
     return rounds(start, dur)
 
 
@@ -771,7 +775,7 @@ def analyse_video(src, info, vs, window, args):
     a["src_fps"] = str(rate)
     # "keep" promises the file's own rate, an evidence copy every stored picture
     a["pulled"] = (uneven_rhythm(src, video_map, start, dur, vs)
-                   if not (interlaced or a["vfr"] or args.evidence or args.fps == "keep") else 0)
+                   if not (interlaced or a["vfr"] or args.evidence or args.fps == "keep") else None)
 
     # Colour matrix of the source
     cs = (vs.get("color_space") or "").lower()
@@ -1359,7 +1363,8 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
     camera going from day to night) and measures each part, so each gets its own
     brightness setting. Someone walking past the camera isn't a lighting change: the
     split looks at the brighter part of the picture (walls, lights), and only at changes
-    that last. Returns None when the lighting stays the same."""
+    that last. At a cut to another scene a part can be as short as the shot: in edited video dark shots stayed
+    dark, or a normal shot next to them went white. Returns None when the lighting stays the same."""
     np = np_mod()
     fps = min(float(base), 15.0)
     w, h = 96, 54
@@ -1370,21 +1375,27 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
            "format=rgb24"]
     cmd = ["ffmpeg", "-v", "error"] + apple_decoder(vs) + whole["in"] + ["-i", str(src), "-map", f"0:{vs['index']}", "-vf", ",".join(vf),
                                                                          "-f", "rawvideo", "-"]
-    lvl = []
+    lvl, alike = [], []
     wts = np.array([0.2126, 0.7152, 0.0722], np.float32)
 
     def levels():
+        last = None
         log("\n$ " + " ".join(cmd))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         size = w * h * 3
         while len(buf := proc.stdout.read(size)) == size:
             lum = np.frombuffer(buf, np.uint8).reshape(-1, 3).astype(np.float32) @ wts / 255.0
             lvl.append(float(np.percentile(lum, 80)))
-        return lvl if proc.wait() == 0 else None
-    lvl = remembered(src, cmd, levels) or lvl
+            # The same scene keeps its shapes when the light goes on or off; another scene has others
+            small = lum.reshape(h // 3, 3, w // 3, 3).mean((1, 3))
+            small = (small - small.mean()) / (small.std() + 1e-4)
+            alike.append(1.0 if last is None else round(float((small * last).mean()), 3))
+            last = small
+        return [lvl, alike] if proc.wait() == 0 else None
+    lvl, alike = remembered(src, [*cmd, "cuts"], levels) or (lvl, alike)
     n = len(lvl)
     hold, short = int(round(fps * 1.5)), fps * 4.0
-    if n < short * 2:
+    if n < fps:
         return None
     v = np.log(np.array(lvl) + 0.02)
     T = math.log(1.8)
@@ -1399,13 +1410,35 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
             start, i = j, j + int(fps)
             continue
         i += 1
+    if n < short * 2:
+        cuts = []
+    # Cuts to another scene with clearly other light
+    here = {i for i in range(2, n - 2) if alike[i] < 0.6 and alike[i] < min(alike[i - 1], alike[i + 1]) - 0.2}
+    # A lamp that goes on or off from one frame to the next is as sharp a change, if it stays so for a second
+    lamp = {i for i in range(2, n - 2) if abs(v[i + 1] - v[i - 2]) > math.log(1.6)
+            and abs(v[i] - v[i - 1]) > 0.8 * abs(v[i + 1] - v[i - 2])} - here
+    here = sorted(here | lamp)
+    while here:
+        # First those go that change the light least, then one side of every shot too short to matter
+        ends = [0, *here, n]
+        change = [abs(float(np.median(v[x:i]) - np.median(v[i:y]))) for x, i, y in zip(ends, here, ends[2:])]
+        k = int(np.argmin(change))
+        if change[k] > math.log(1.4):
+            brief = [j for j, (x, i, y) in enumerate(zip(ends, here, ends[2:])) if min(i - x, y - i) < fps * (1.0 if i in lamp else 0.4)]
+            if not brief:
+                break
+            k = min(brief, key=lambda j: change[j])
+        del here[k]
+    hard = set(here)
+    cuts = sorted(hard | {j for j in cuts if all(abs(j - i) > fps for i in hard)})
     if not cuts:
         return None
     parts = [[s, e] for s, e in zip([0] + cuts, cuts + [n])]
     # Parts too short to be a real lighting change (a flash, the camera settling) join
     # the neighbour that looks most like them
     while len(parts) > 1:
-        lens = [e - s for s, e in parts]
+        # (a whole shot between two cuts is long enough whatever its length)
+        lens = [short if s in hard | {0} and e in hard | {n} else e - s for s, e in parts]
         k = int(np.argmin(lens))
         if lens[k] >= short:
             break
@@ -1422,7 +1455,8 @@ def light_phases(src, a, vs, base, bwdif_mode, whole):
     t0w = whole["start"]
     for s, e in parts:
         t0, t1 = t0w + s / fps, t0w + e / fps
-        times = [t0 + (t1 - t0) * (k + 0.5) / 8 for k in range(8)]
+        some = 8 if len(parts) <= 12 else 3
+        times = [t0 + (t1 - t0) * (k + 0.5) / some for k in range(some)]
         fw, fh = a["size"]
         sh = even(320 * fh / fw)
         fw, fh = a["area"][2:] if a.get("area") else (fw, fh)
@@ -1450,6 +1484,49 @@ def phase_tones(plan, slots, base, start):
         t = start + sl / float(base)
         res.append(next((p["tone"] for p in ph if p["t0"] <= t < p["t1"]), ph[-1]["tone"]))
     return res
+
+
+def part_cleanup(src, a, phases, vs, base, bwdif_mode, whole):
+    """The clean-up each part would get as a video of its own, for parts that aren't brightened. The grain of a dark shot
+    decided for the whole video, and the normal shots around it lost the fine lines of hands and pale markings to it."""
+    np = np_mod()
+    w, h = a["size"]
+    vf = ",".join(f for f in (a.get("head_vf"), f"bwdif=mode=send_frame:parity={a['parity']}:deint=all" if bwdif_mode or a.get("film") else None,
+                              SAR_FIX.format(flags="") if odd_pixels(vs) else None) if f)
+    for ph in phases:
+        if ph["tone"]:
+            continue
+        t0, t1 = max(ph["t0"], whole["start"]), min(ph["t1"], whole["start"] + whole["dur"])
+        times = [t0 + (t1 - t0) * k for k in (0.2, 0.5, 0.75)]
+        grays = grab_frames(src, times, vf, "gray", w, h, whole, vs["index"])
+        found = grain_level(src, times, vf, (w, h), a.get("area"), whole, vs["index"])
+        if not grays or not found:
+            continue
+        if a.get("area"):
+            x, y, aw, ah = a["area"]
+            grays = [g[y:y + ah, x:x + aw] for g in grays]
+        noise = sorted(noise_sigma(g) for g in grays)
+        own = dict(a, **{k: ph[k] for k in LIGHT_LEVELS if k in ph}, **found, noise=noise[len(noise) // 2])
+        ph["share"] = automatic_cleanup(own, *a["size"], lifted=False)[0] or 0.0
+
+
+def light_at_cuts(plan, cuts, base, start):
+    """Move each change of the brightness setting to the very frame of the cut it belongs to. The changes are looked for in
+    fewer frames than the video has, and one frame with the setting of the other scene flashes."""
+    ph = plan.get("tone_phases") or []
+    for before, after in zip(ph, ph[1:]):
+        near = min(cuts, key=lambda i: abs(start + i / float(base) - after["t0"]), default=None)
+        if near is not None and abs(start + near / float(base) - after["t0"]) <= 0.15:
+            before["t1"] = after["t0"] = start + (near - 0.5) / float(base)
+
+
+def phase_shares(plan, slots, base, start):
+    """How much of the clean-up each frame slot gets, or None when all get the same."""
+    ph, usual = plan.get("tone_phases"), (plan.get("cleanup") or {}).get("strength")
+    if not ph or not usual or not any(p.get("share", usual) < usual for p in ph):
+        return None
+    at = [start + sl / float(base) for sl in slots]
+    return [min(usual, next((p for p in ph if p["t0"] <= t < p["t1"]), ph[-1]).get("share", usual)) for t in at]
 
 
 def build_plan(src, info, args, window):
@@ -1491,8 +1568,10 @@ def build_plan(src, info, args, window):
         base = src_fps * 4 / 5
         notes.append(f"film stored as interlaced video → its {fmt_rate(base)} real pictures a second")
     elif a.get("pulled"):
-        base = src_fps * (a["pulled"] - 1) / a["pulled"]
-        notes.append(f"every {a['pulled']}{'rd' if a['pulled'] == 3 else 'th'} picture is only a copy → its {fmt_rate(base)} real pictures a second")
+        every, real = a["pulled"]
+        base = src_fps * real / every
+        notes.append(("some pictures are stored twice, others three times" if every - real > 1 else
+                      f"every {every}{'rd' if every == 3 else 'th'} picture is only a copy") + f" → its {fmt_rate(base)} real pictures a second")
     elif a["interlaced"]:
         # Each field becomes a frame: true, smooth motion straight from the source.
         bwdif_mode = ("send_frame" if want in ("25", "30", "keep") and getattr(args, "slow", 1) == 1 else "send_field")
@@ -1629,7 +1708,10 @@ def build_plan(src, info, args, window):
     # smaller video nothing certain: it was 0.3 dB closer in one scene and 0.6 further off in another
     plan["blend_only"] = bool(args.cleanup == "auto" and not strength and model != "rebuild" and max(plan["src_size"]) > 1000 and a.get("grain", 0.0) >= GRAIN_SEEN)
     plan["clean_night"] = bool(args.cleanup == "auto" and strength == 0.6 and model != "rebuild" and clean_night(a, w, h))
-    tone_options = {"cleaned": bool(strength) and strength >= 1.0 or plan["clean_night"] or model == "rebuild" and (bool(strength) or not plan["rough"]), "auto_grain": args.denoise == "auto", "washed": bool(strength)}
+    # The full clean-up leaves nothing for the extra care with dark, grainy shadows to do. That only took their colour:
+    # without it 19 of 19 very dark, noisy clips came closer to the real scene (1 dB, 4 dB in the colours of dark places)
+    thorough = strength == 1.0 and model != "rebuild"
+    tone_options = {"cleaned": bool(strength) and strength >= 1.0 or plan["clean_night"] or model == "rebuild" and (bool(strength) or not plan["rough"]), "auto_grain": args.denoise == "auto" and not thorough, "washed": bool(strength)}
     tone = None if args.no_color else tone_plan(a, **tone_options)
     plan["tone_phases"] = None
     if not args.no_color:
@@ -1641,6 +1723,8 @@ def build_plan(src, info, args, window):
             lit = [ph for ph in phases if ph["tone"]]
             if lit and len(lit) < len(phases) or len({json.dumps(ph["tone"]) for ph in lit}) > 1:
                 plan["tone_phases"] = phases
+                if strength == 1.0 and args.cleanup == "auto" and model != "rebuild" and not plan["unblur"]:
+                    part_cleanup(src, a, phases, vs, base, bwdif_mode, whole)
                 # for the choices below that only ask "is anything lifted": the darkest part
                 tone = min(lit, key=lambda ph: ph["l_mid"])["tone"]
             elif not lit:
@@ -1699,7 +1783,7 @@ def build_plan(src, info, args, window):
     if a.get("pulled"):
         # Every stored picture in its slot, so that a gap in the times can't shift the rounds, then the copies out.
         # (The usual step after that would lose the very last picture.)
-        fps_vf = f"{fps_vf.replace(f'fps={base}', f'fps={src_fps}')},decimate=cycle={a['pulled']}"
+        fps_vf = f"{fps_vf.replace(f'fps={base}', f'fps={src_fps}')},decimate=cycle={a['pulled'][0]}" + (",decimate=cycle=2" if a["pulled"][1] == 2 and a["pulled"][0] == 5 else "")
     pre.append(fps_vf)
     pre.append("setpts=N/FRAME_RATE/TB")
     # What decides which picture lands in each frame slot, to find frames the camera dropped
@@ -2269,7 +2353,7 @@ class SteadyStopped(Exception):
     """Apple's noise filter gave up; the frames can still be combined without it."""
 
 
-def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0, area=None, calm=False, dark=False):
+def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0, area=None, calm=False, dark=False, leave=()):
     """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py).
     steady: then through Apple's noise filter, which takes out more of the flicker.
     area: (x, y, w, h) of the picture between black bars. Only that is combined: what is usual in a frame is read from
@@ -2320,7 +2404,7 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
                 yield planes
         done = 0
         try:
-            for planes in combine.stream(frames(), repeats, grain, calm, dark):
+            for planes in combine.stream(frames(), repeats, grain, calm, dark, leave):
                 if inner:
                     mixed, planes = planes, whole.popleft()
                     for p, i, m in zip(planes, inner, mixed):
@@ -2397,11 +2481,19 @@ def mix_feed(plan):
     return rebuild.feed_size(*plan["src_size"], *plan["out_size"], most=max(320 * 180, math.prod(plan["src_size"]) / 4))
 
 
-def mix_frames(sized, made, share, pos=None):
-    """Blend Rebuild's frames into the finished ones, in place. pos: the slots kept when repeated frames were left out."""
+def mix_frames(sized, made, share, pos=None, slots=None, own=()):
+    """Blend Rebuild's frames into the finished ones, in place. pos: the slots kept when repeated frames were left out.
+    slots: the slot of each of Rebuild's frames, when it made only some. own: slots that stay as they are."""
     import cv2
     ours, theirs = frame_files(sized), frame_files(made)
-    if pos is not None:
+    if slots is not None:
+        at = list(range(len(ours))) if pos is None else pos
+        if len(theirs) != len(slots) or len(at) != len(ours):
+            raise Stop(f"The two pictures to mix have {len(ours)} and {len(theirs)} frames. The finished parts are kept.")
+        theirs = dict(zip(slots, theirs))
+        pairs = [(f, theirs[i]) for f, i in zip(ours, at) if i in theirs and i not in own]
+        ours, theirs = [f for f, _ in pairs], [f for _, f in pairs]
+    elif pos is not None:
         theirs = [theirs[i] for i in pos]
     if len(ours) != len(theirs):
         raise Stop(f"The two pictures to mix have {len(ours)} and {len(theirs)} frames. The finished parts are kept.")
@@ -2615,7 +2707,7 @@ def process_image_part(stage, argv, helper, models, boundary):
     src, dst = map(Path, argv[:2])
     files = frame_files(src)
     opts = tuple(argv[2:])
-    cacheable = bool(files) and "--tone-list" not in opts
+    cacheable = bool(files) and "--tone-list" not in opts and "--share-list" not in opts
     last = boundary.pop(stage, None)
     if cacheable and last and last[0] == opts and last[1] == files[0].read_bytes():
         target = dst / files[0].name
@@ -2859,7 +2951,7 @@ def torch_step(script_args, what, out_dir, n, devices=("auto", "cpu"), images=No
 
 
 def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, quick=False, one_pass=False, windows=False, deep=False,
-            plain=None):
+            plain=None, shares=None):
     """AI clean-up (SCUNet) and the night brightness curve, before upscaling.
     tones: one brightness setting per frame, when the lighting changes in the video.
     up: Faster mode puts the upscaled frames here at the same time. False if it couldn't.
@@ -2867,7 +2959,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
     quick: Faster mode's noise removal (the graphics chip's attention routine, whole frames).
     one_pass: with quick, most of the network's work in one pass through memory (1.8.4).
     windows: with one_pass, on the matrix units of an M5 or later (1.8.5). deep: all levels (1.10.0).
-    plain: also write the frames here with the brightness changes but no AI clean-up, for face repair."""
+    plain: also write the frames here with the brightness changes but no AI clean-up, for face repair.
+    shares: how much of the clean-up each frame gets (see part_cleanup)."""
     outdir.mkdir(parents=True, exist_ok=True)
     n = count_files(indir)
     c = plan["cleanup"]
@@ -2899,6 +2992,10 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
             args += ["--tone", json.dumps(tones[0])]
     elif plan["tone"]:
         args += ["--tone", json.dumps(plan["tone"])]
+    if shares and c["strength"]:
+        sl = outdir.parent / "shares.json"
+        sl.write_text(json.dumps(shares))
+        args += ["--share-list", sl]
     if plan.get("zones"):
         args += ["--zones", json.dumps(plan["zones"])]
     if up is not None:
@@ -2915,6 +3012,8 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
         job = {"scale": plan["ai_scale"], "model": str(model), "shape": list(shape), "out": list(plan["out_size"])}
         if ai_freedom(plan):
             job["free"] = ai_freedom(plan)
+        if own_frames(plan, shares, indir):
+            job["own"] = own_frames(plan, shares, indir)
         if FALLBACK.get("units"):
             clean = bool(c.get("strength"))
             job["units"], job["share"] = True, faster.LIGHT_SHARE["half" if half else clean] if light else faster.SHARE[plan["ai_scale"], clean]
@@ -2979,7 +3078,15 @@ def ai_freedom(plan):
     return plan.get("ai_share", 0.0) or (-1.0 if plan.get("put_right") else 0.0)
 
 
-def keep_faithful(src_dir, ai_dir, out_dir, W, H, args, free=0.0):
+def own_frames(plan, shares, folder):
+    """The names of the frames whose shot needed less clean-up than the rest of the video. They aren't grainy, so they are
+    upscaled as clean video is: true to their own shapes and detail, and without Rebuild's part."""
+    if not shares:
+        return []
+    return [f.name for f, s in zip(frame_files(folder), shares) if s < plan["cleanup"]["strength"]]
+
+
+def keep_faithful(src_dir, ai_dir, out_dir, W, H, args, free=0.0, own=()):
     """AI frames to the final size, kept faithful to the video: shapes from the video
     itself, AI detail no stronger than the video's own (see faithful.py)."""
     sys.path.insert(0, str(HERE))
@@ -2989,7 +3096,7 @@ def keep_faithful(src_dir, ai_dir, out_dir, W, H, args, free=0.0):
         raise Stop(f"A Python package is missing ({e.name}). Run install.sh again.")
     try:
         faithful.frames(str(src_dir), str(ai_dir), str(out_dir), W, H, mix=args.ai_mix, free=free,
-                        consume_ai=True)
+                        consume_ai=True, own=own)
     except (RuntimeError, OSError, cv2_error()) as e:
         raise Stop(f"Fitting the AI frames to the video failed: {e}")
 
@@ -4756,6 +4863,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Not enough free disk space to combine frames, so this grainy video is exported without it.")
         plan["combine"] = False
         save_state()
+    if plan.get("tone_phases") and "chunks" not in state and "light_cuts" not in state:
+        state["light_cuts"] = scene_cuts(prep, base, n_frames)
+    light_at_cuts(plan, state.get("light_cuts") or [], base, window["start"])
+    shares = phase_shares(plan, range(n_frames), base, window["start"]) or []
+    leave = {i for i, s in enumerate(shares) if s < plan["cleanup"]["strength"]}
     if plan.get("combine"):
         frames_from = work / "combined.mkv"
         if not (state.get("combined_sha256") and frames_from.is_file() and state["combined_sha256"] == digest(frames_from)):
@@ -4773,11 +4885,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     state["dark_grain"] = bool(not state["done"] and not plan.get("clean_night") and plan["cleanup"]["strength"]
                                                and (plan.get("tone") or plan.get("tone_phases")))
                 try:
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, state["steady"], plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")), dark=state["dark_grain"])
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, state["steady"], plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")), dark=state["dark_grain"], leave=leave)
                 except SteadyStopped:
                     say("      The extra step against flicker stopped working, combining without it.")
                     state["steady"] = False
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, grain=plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")), dark=state["dark_grain"])
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, grain=plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")), dark=state["dark_grain"], leave=leave)
             except BaseException:
                 frames_from.unlink(missing_ok=True)
                 raise
@@ -4785,10 +4897,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             save_state()
     if "chunks" not in state:
         rebuilding = plan["ai_model"] == "relayvsr" or bool(plan.get("mix"))
-        cuts = scene_cuts(prep, base, n_frames) if motion or plan["faces"] or rebuilding else []
+        needed = motion or plan["faces"] or rebuilding
+        cuts = state["light_cuts"] if "light_cuts" in state else scene_cuts(prep, base, n_frames) if needed else []
         if rebuilding:
             state["cuts"] = cuts
-        state["chunks"] = chunk_list(n_frames, base, ratio, cuts, args.chunk_seconds, repeats)
+        state["chunks"] = chunk_list(n_frames, base, ratio, cuts if needed else [], args.chunk_seconds, repeats)
         state["n_frames"] = n_frames
         save_state()
     chunks = state["chunks"]
@@ -4929,6 +5042,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         """Rebuild's picture of this part, a share of it mixed into the frames in tmp/sized. False if it can't be made."""
         import rebuild
         first, last, stretches = rebuild.schedule(start, start + count, state["cuts"], n_frames)
+        shares, only = phase_shares(plan, range(start, start + count), base, window["start"]), {}
+        if shares:          # clean shots go without, and nothing is made for them
+            own = {i for i, s in enumerate(shares) if s < plan["cleanup"]["strength"]}
+            stretches = [s for s in stretches if not own.issuperset(range(s[3] - start, s[4] - start))]
+            if not stretches:
+                return True
+            first, last = min(min([k0, *w]) for w, k0, *_ in stretches), max(s[2] for s in stretches)
+            only = {"slots": [i - start for *_, lo, hi in stretches for i in range(lo, hi)], "own": own}
         light = dict(plan, cleanup={"strength": 0.6, "level": "light"}, texture=None, rough=True, feed=mix_feed(plan))
         slots = range(first, last + 1)
         extract(frames_from, first, len(slots), base, a["matrix"], a["range"], tmp / "mix_in", window=state["window"] and state["window"][0],
@@ -4946,7 +5067,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         made = upscale_rebuild(tmp / "mix_clean", tmp / "mix_up", light, first, stretches, both_networks, needed=False)
         shutil.rmtree(tmp / "mix_clean", ignore_errors=True)
         if made:
-            mix_frames(tmp / "sized", tmp / "mix_up", plan["mix"], pos)
+            mix_frames(tmp / "sized", tmp / "mix_up", plan["mix"], pos, **only)
         shutil.rmtree(tmp / "mix_up", ignore_errors=True)
         return made
 
@@ -4996,7 +5117,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             cur = tmp / "in"
             # Frames the camera only repeated: left out of the AI work (they'd cost time and
             # come out the same), and rebuilt at the end
-            pos = None
+            pos, own = None, []
             if repeats and plan["ai_model"] not in VIDEO_MODELS:
                 pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
                 if len(pos) == count:
@@ -5005,16 +5126,18 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     compact_frames(cur, pos)
             real_n = n if pos is None else sum(1 for q in pos if q < n)
             if need_restore or quick:
-                tones = None
+                tones = shares = None
                 if plan.get("tone_phases"):
                     slots = ([ch["start"] + q for q in pos] if pos is not None
                              else [ch["start"] - head + i for i in range(count + head + tail)])
                     tones = phase_tones(plan, slots, base, window["start"])
+                    shares = phase_shares(plan, slots, base, window["start"])
+                    own = own_frames(plan, shares, cur)
                 tk = time.monotonic()
                 plain = tmp / "plain" if from_source else None
                 if quick and not restore(cur, tmp / "clean", plan, tones, shared, up=tmp / "up", half=half, quick=brisk,
                                          one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"],
-                                         plain=plain):
+                                         plain=plain, shares=shares):
                     say("      Faster mode had a problem. Using the standard way for the rest of this video…")
                     quick = False
                     state["faster_failed"] = True
@@ -5024,7 +5147,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                         shared.close()      # its networks take memory the standard way needs
                 if not quick and need_restore:
                     restore(cur, tmp / "clean", plan, tones, images, half=half, quick=brisk,
-                            one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"], plain=plain)
+                            one_pass=state["one_pass"], windows=state["windows"], deep=state["deep"], plain=plain, shares=shares)
                 timer.add("upscale" if quick and not plan["cleanup"]["strength"] else "clean", tk)
                 encoder.collect(wait=False)
                 if need_restore or quick:
@@ -5046,7 +5169,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             elif plan["ai_model"]:
                 # Fit the network output on the CPU while the GPU starts the
                 # next frame. Other backends still use the file-based path.
-                fit = (W, H, args.ai_mix, free) if images and W * H <= 1920 * 1080 else None
+                fit = (W, H, args.ai_mix, free) if images and W * H <= 1920 * 1080 and not own else None
                 fitted = upscale(cur, tmp / "up", plan["ai_model"], plan["ai_scale"], images=images, fit=fit)
             if plan["ai_model"]:
                 timer.add("upscale", tk)
@@ -5061,7 +5184,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 if fitted:
                     (tmp / "up").rename(tmp / "sized")
                 else:
-                    keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args, free)
+                    keep_faithful(cur, tmp / "up", tmp / "sized", W, H, args, free, own)
                     shutil.rmtree(tmp / "up", ignore_errors=True)
                 timer.add("upscale", tk)
                 if plan["faces"]:

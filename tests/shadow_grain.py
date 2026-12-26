@@ -1,5 +1,7 @@
 """Regression tests for shadow grain cleanup. No model weights or GPU needed."""
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -8,6 +10,7 @@ import numpy as np
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root if (root / "enhance.py").exists() else root / "video-enhance"))
+import enhance
 from enhance import tone_plan
 from restore import apply_tone, calm_shadow_grain, clean_shadow_chroma
 
@@ -59,6 +62,23 @@ class ShadowGrainTests(unittest.TestCase):
         weights = np.array([.2126, .7152, .0722])
         self.assertAlmostEqual(float(a @ weights), float(b @ weights), places=5)
         self.assertLess(float(np.ptp(b)), float(np.ptp(a)))
+
+    def test_only_where_noise_is_left(self):
+        """The full clean-up takes the grain away, and then the extra care only turned dark places grey."""
+        with tempfile.TemporaryDirectory() as box:
+            src = Path(box) / "night.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2", "-vf",
+                            "lutrgb=r=val*0.18:g=val*0.18:b=val*0.18,noise=alls=26:allf=t", "-c:v", "libx264", "-crf", "16",
+                            "-pix_fmt", "yuv420p", str(src)], check=True)
+
+            def plan(*options):
+                r = subprocess.run([sys.executable, str(Path(enhance.__file__)), "--dry-run", "--out", str(Path(box) / "out.mp4"), *options, str(src)],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, (r.stdout + r.stderr)[-800:])
+                self.assertIn("brightness lifted", r.stdout)
+                return r.stdout
+            self.assertNotIn("extra shadow grain cleanup", plan())
+            self.assertIn("extra shadow grain cleanup", plan("--cleanup", "light"))
 
 
 if __name__ == "__main__":

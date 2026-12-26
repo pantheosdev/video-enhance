@@ -28,6 +28,9 @@ import sys
 import time
 
 
+WHITE_16 = 65280.0      # FFmpeg's white in 16-bit frames is 255 * 256. Read as 65535, 10-bit and combined video came out up to 1 of 255 darker
+
+
 def fail(msg):
     print(f"\n[restore] {msg}", file=sys.stderr)
     sys.exit(2)
@@ -348,6 +351,7 @@ def main(argv=None, models=None, on_clean=None):
     ap.add_argument("--tone", help="JSON brightness curve worked out by enhance.py")
     ap.add_argument("--zones", help='JSON: lift dark zones, e.g. {"target":0.4,"amount":0.6,"max":3}')
     ap.add_argument("--tone-list", help="JSON file: one curve (or null) per frame, in frame order")
+    ap.add_argument("--share-list", help="JSON file: how much of the clean-up each frame gets (0-1), in frame order")
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
     ap.add_argument("--tile", type=int, default=768)
     ap.add_argument("--half-size", action="store_true",
@@ -390,6 +394,12 @@ def main(argv=None, models=None, on_clean=None):
             tones = json.load(f)
         if len(tones) != len(frames):
             fail(f"Brightness list has {len(tones)} entries for {len(frames)} frames")
+    shares = None
+    if args.share_list:
+        with open(args.share_list) as f:
+            shares = json.load(f)
+        if len(shares) != len(frames):
+            fail(f"Clean-up list has {len(shares)} entries for {len(frames)} frames")
     os.makedirs(args.outdir, exist_ok=True)
     if args.plain:
         os.makedirs(args.plain, exist_ok=True)
@@ -510,7 +520,9 @@ def main(argv=None, models=None, on_clean=None):
                 reader = pool.submit(load, frames[i])
             # 10-bit video arrives as 16-bit frames, so the night lift spreads real shadow
             # steps instead of stretching 8-bit ones into visible bands
-            rgb = img[:, :, ::-1].astype(np.float32) / (65535.0 if img.dtype == np.uint16 else 255.0)
+            rgb = img[:, :, ::-1].astype(np.float32) / (WHITE_16 if img.dtype == np.uint16 else 255.0)
+            if img.dtype == np.uint16:
+                np.minimum(rgb, 1.0, out=rgb)
             t = tones[i - 1] if tones is not None else tone
             shadow_cleanup = t.get("shadow_grain", 0.0) if t else 0.0
             if shadow_cleanup:
@@ -528,7 +540,9 @@ def main(argv=None, models=None, on_clean=None):
             # the shadows smooth, while lifting first makes the noise louder for the AI to fight.
             # Very dark, grainy video is shown to the AI evenly brighter ("clean_at"), and darkened again after:
             # it was trained on normal light. That came 0.4 dB closer to the real scenes, with more fine detail.
-            if net is not None:
+            if shares is not None:
+                s = min(max(shares[i - 1], 0.0), 1.0)
+            if net is not None and s > 0:
                 even = t.get("clean_at", 1.0) if t else 1.0
                 seen = np.minimum(rgb * even, 1.0) if even > 1 else rgb
                 x = torch.from_numpy(np.ascontiguousarray(seen.transpose(2, 0, 1))).unsqueeze(0).to(device)

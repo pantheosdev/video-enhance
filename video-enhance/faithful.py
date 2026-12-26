@@ -111,9 +111,10 @@ def fit_frame(src, ai, W, H, mix, free):
     return out
 
 
-def frames(src_dir, ai_dir, out_dir, W, H, mix=1.0, free=False, workers=4, consume_ai=False):
+def frames(src_dir, ai_dir, out_dir, W, H, mix=1.0, free=False, workers=4, consume_ai=False, own=()):
     """For every frame: AI frame at W x H, made faithful to the source frame (unless
     `free`), then mixed with the plainly enlarged source when mix < 1.
+    own: names of frames that are put right against the source whatever `free` says.
     Only consume_ai=True releases disposable upscaler PNGs as each output closes."""
     os.makedirs(out_dir, exist_ok=True)
     if consume_ai and (os.path.samefile(ai_dir, src_dir) or os.path.samefile(ai_dir, out_dir)):
@@ -125,7 +126,7 @@ def frames(src_dir, ai_dir, out_dir, W, H, mix=1.0, free=False, workers=4, consu
         src = cv2.imread(os.path.join(src_dir, name), cv2.IMREAD_COLOR)
         if ai is None or src is None:
             raise RuntimeError(f"Could not read frame {name}")
-        out = fit_frame(src, ai, W, H, mix, free)
+        out = fit_frame(src, ai, W, H, mix, -1.0 if name in own else free)
         ok, buf = cv2.imencode(".png", out, [cv2.IMWRITE_PNG_COMPRESSION, 1])
         if not ok:
             raise RuntimeError(f"Could not write frame {name}")
