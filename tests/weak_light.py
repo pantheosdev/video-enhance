@@ -28,6 +28,15 @@ class Curve(unittest.TestCase):
             self.assertGreater(white, 0.8, mid)
             self.assertTrue(0.36 <= t["mid_after"] <= 0.56, t)
 
+    def test_a_dim_sunset_is_no_dim_room(self):
+        """Nothing in it is white, so nothing says it was brighter: 0.42 in the original, and it went to 0.55."""
+        sunset = {"l_lo": .023, "l_mid": .225, "l_p90": .35, "l_hi": .379, "noise": 2.3, "dark_grain": 2.0}
+        lift = lambda glow: E.tone_plan({**sunset, "l_glow": glow}, cleaned=True)["mid_after"]
+        self.assertGreater(lift(0.05), 0.5)             # white things in weak light
+        self.assertLess(lift(0.33), 0.43)
+        steps = [lift(g) for g in np.linspace(0, 0.4, 81)]
+        self.assertLess(np.abs(np.diff(steps)).max(), 0.02)
+
     def test_night_with_lamps_stays_night(self):
         for hi in (0.45, 0.7, 1.0):
             _, t = self.white(light(l_hi=hi, l_p90=0.2))

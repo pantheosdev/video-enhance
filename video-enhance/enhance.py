@@ -864,6 +864,9 @@ def analyse_video(src, info, vs, window, args):
     if rgbs:
         lum = np.stack(rgbs).astype(np.float32) @ np.array([0.2126, 0.7152, 0.0722], np.float32) / 255.0
         a["l_lo"], a["l_mid"], a["l_p90"], a["l_hi"] = (float(v) for v in np.percentile(lum, [0.5, 50, 90, 99.8]))
+        # How colourful the brightest tenth is: near 0 where something is white, 0.2 and up in a sunset (see tone_plan)
+        glow = np.stack(rgbs)[lum >= a["l_p90"]].mean(0)
+        a["l_glow"] = float((glow.max() - glow.min()) / max(float(glow.max()), 1e-3))
         a["zone_share"], a["shade_near"], a["local_share"] = zone_share(np, lum)
     else:
         a.update(l_lo=0.05, l_mid=0.45, l_p90=0.8, l_hi=0.95, zone_share=0.0, shade_near=None)
@@ -982,6 +985,7 @@ def faces_from_source(plan):
 
 
 EVEN_WHITE, EVEN_MID, EVEN_MOST = 0.09, 0.42, 0.55      # weak but even light: see tone_plan
+GLOW = 0.12, 0.20      # colour of the brightest tenth: below it something is white, above it nothing is
 
 
 def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
@@ -1036,7 +1040,10 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     top = min(top, cap * span)              # a plain stretch mustn't multiply noise more than about 4.5x
     # A dim indoor clip may go a little brighter than a night clip by stretching alone
     allow = target if mid < 0.18 else max(target, 0.42)
-    allow += max(EVEN_MOST - allow, 0.0) * even
+    # The most is for white things that came out grey. Where even the brightest parts have a colour, nothing says how
+    # bright they were: a dim sunset went to 0.55 and was 0.42, 7 to 20 dB further from the original
+    white_seen = min(max((GLOW[1] - a.get("l_glow", 0.0)) / (GLOW[1] - GLOW[0]), 0.0), 1.0)
+    allow += max(EVEN_MOST - allow, 0.0) * even * white_seen
     if m * top >= target:                    # stretching alone is enough: no extra curve
         k = 0.0
         if m * top > allow:                  # too bright: lower the top instead of over-brightening
@@ -1895,6 +1902,86 @@ def near_repeats(prep, repeats, size):
         if same(i, 2.5) or same(i, 6) and (same(i - 5, 6) or same(i + 5, 6)):
             flags[i] = "1"
     return "".join(flags)
+
+
+def frozen_frames(prep, repeats, size):
+    """The places where a recorder saved the old picture again because it lost the new one. A real new picture brings new
+    noise and movement; this one brings only traces of compression, and after it the movement jumps by the steps that are
+    missing. Film pictures and drawings shown twice come in a steady rhythm or go on without a jump, and a still scene
+    has no movement to miss: those are left alone, and so is everything in doubt."""
+    np = np_mod()
+    import cv2
+    w, h = size
+    k = min(1.0, 640 / max(w, h))
+    w, h = (max(16, round(s * k / 16) * 16) for s in (w, h))
+    n = len(repeats)
+
+    def pictures():
+        cmd = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough",
+               "-f", "rawvideo", "-"]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            while len(raw := proc.stdout.read(w * h)) == w * h:
+                yield np.frombuffer(raw, np.uint8).reshape(h, w)
+            proc.wait()
+    mean, patch, prev = [0.0], [0.0], None
+    for cur in pictures():
+        if prev is not None:
+            d = cv2.absdiff(cur, prev).astype(np.float32)
+            mean.append(float(d.mean()))
+            patch.append(float(d.reshape(h // 8, 8, w // 8, 8).mean((1, 3)).max()))
+        prev = cur
+    if len(mean) != n:
+        return set()
+    known = [r == "1" for r in repeats]
+    # Another scene says nothing about this one, and across a cut there is nothing to fill
+    cuts = {i for i in range(1, n) if mean[i] > 10 and mean[i] > 4 * np.median(mean[max(1, i - 6):i] + mean[i + 1:i + 7] or [0.0])}
+    scene = np.cumsum([i in cuts for i in range(n)])
+    still = set()
+    for i in range(1, n):
+        near = [j for j in range(max(1, i - 6), min(n, i + 7)) if j != i and not known[j] and j not in cuts and scene[j] == scene[i]]
+        if not known[i] and len(near) >= 4 and mean[i] < 0.15 * np.percentile([mean[j] for j in near], 75) \
+                and patch[i] < 0.4 * np.percentile([patch[j] for j in near], 75):
+            still.add(i)
+    if not still:
+        return set()
+    same = [known[i] or i in still for i in range(n)]
+    real = [i for i in range(n) if not same[i]]
+    runs = [(a, b) for a, b in zip(real, real[1:]) if b - a > 1 and scene[a] == scene[b] and any(i in still for i in range(a + 1, b))]
+
+    def rhythm(at):
+        """Every second to sixth picture shown again, for a while: film or drawings, not a loss."""
+        for every in range(3, 7):               # three in a row at the same distance, and nothing in between
+            for first in (at - 2 * every, at - every, at):
+                if first > 0 and first + 2 * every < n - 1 and all(
+                        same[i] == ((i - first) % every == 0) for i in range(first - 1, first + 2 * every + 2)):
+                    return True
+        return any(sum(same[i] for i in places) >= 0.7 * len(places) for every in range(2, 7)
+                   if len(places := [i for i in range(at - 6 * every, at + 6 * every + 1, every) if 0 < i < n and i != at]) >= 4)
+    runs = [(a, b) for a, b in runs if not any(rhythm(i) for i in range(a + 1, b))]
+    # How far things move from one real picture to the next, only around those places
+    pairs = {(a, b) for x, y in runs for a, b in zip(real, real[1:])
+             if abs(b - y) <= 8 and scene[a] == scene[b] == scene[y] and (b - a == 1 or b == y)}
+    ends = {b: a for a, b in pairs}
+    flow, held, moved = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST), {}, {}
+    wanted = {i for pair in pairs for i in pair}
+    for i, cur in enumerate(pictures() if runs else ()):
+        if i not in wanted:
+            continue
+        held[i] = cv2.resize(cv2.GaussianBlur(cur, (0, 0), 2.5), (w // 2, h // 2), interpolation=cv2.INTER_AREA)
+        if i in ends:
+            a, b = held[ends[i]], held[i]
+            gain = min(max(200 / max(float(np.percentile(a, 99)), 1.0), 1.0), 8.0)        # dark video moves just as far
+            v = flow.calc(*(np.clip(z * gain, 0, 255).astype(np.uint8) for z in (a, b)), None)
+            moved[i] = float(np.percentile(np.hypot(v[..., 0], v[..., 1]), 90))
+        for j in [j for j in held if j < i - 40]:
+            del held[j]
+    lost = set()
+    for a, b in runs:
+        step = [moved[y] for x, y in pairs if y - x == 1 and abs(y - b) <= 8 and scene[y] == scene[b] and y in moved]
+        usual = float(np.median(step)) if len(step) >= 3 else 0.0
+        if usual > 0.3 and moved.get(b, 0.0) > 1.4 * usual:
+            lost |= {i for i in range(a + 1, b) if i in still}
+    return lost
 
 
 def chapter_file(info, start, length, slow, path):
@@ -2959,9 +3046,10 @@ def newer_rife(indir, numframe, segout):
     return False
 
 
-def rife_run(indir, numframe, workdir, defer_crop=False):
+def rife_run(indir, numframe, workdir, defer_crop=False, gap=False):
     """Runs RIFE on a folder of frames numbered from 1 and returns its output frames
-    (numframe of them, evenly spaced from the first frame towards the last)."""
+    (numframe of them, evenly spaced from the first frame towards the last).
+    gap: frames are missing here, so things move far. Apple's way then tore a still title apart and showed people twice."""
     segout = workdir / "seg_out"
     for d in (segout, workdir / "seg_pad", workdir / "seg_cut"):
         shutil.rmtree(d, ignore_errors=True)
@@ -2970,7 +3058,7 @@ def rife_run(indir, numframe, workdir, defer_crop=False):
     # then cut its frames back to the real size
     first = frame_files(indir)[0]
     W, H = png_size(first)
-    if FALLBACK.get("apple_motion") and W * H >= MOTION_PIXELS:
+    if FALLBACK.get("apple_motion") and W * H >= MOTION_PIXELS and not gap:
         drop_companions(indir)
         out = run([MOTION_BIN, indir, segout, numframe], "Making in-between frames", check=False)
         got = frame_files(segout)
@@ -3178,7 +3266,7 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None, def
                     link_or_copy(seg_files[t], segin / f"{i:08d}.png")
                 # RIFE spreads its n input frames over all its outputs, so asking for n*K
                 # puts output w*K+m exactly m/K of the way from input w to input w+1
-                got = rife_run(segin, len(order) * K, workdir)
+                got = rife_run(segin, len(order) * K, workdir, gap=any(seg_pos[ib] - seg_pos[ia] > 1 for ia, ib in pairs))
                 keep = workdir / f"seg_made_{K}"
                 shutil.rmtree(keep, ignore_errors=True)
                 keep.mkdir()
@@ -4449,6 +4537,14 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 and (plan["ai_model"] or plan["faces"] or (plan.get("cleanup") or {}).get("strength"))):
             exact, state["repeats"] = state["repeats"], near_repeats(prep, state["repeats"], plan["out_size"])
             twice = [i + 1 for i, (a, b) in enumerate(zip(exact, state["repeats"])) if a != b]
+        # The recorder saved the old picture again where it lost one
+        frozen = (frozen_frames(prep, exact if twice else state["repeats"], plan["out_size"])
+                  if state["repeats"] and (plan["interp"] or plan.get("fill_gaps")) else set())
+        if frozen:
+            state["combine_repeats"] = state["repeats"]      # so the good pictures come out exactly as without this
+            state["repeats"] = "".join("1" if i in frozen else r for i, r in enumerate(state["repeats"]))
+            twice = [i for i in twice if i - 1 not in frozen]
+            say(f"      {len(frozen)} of {n_frames} frames are frozen: the old picture was saved again where one was lost.")
         if state["repeats"]:
             r = state["repeats"].count("1")
             if twice:
@@ -4492,11 +4588,11 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     dim = plan.get("combine_grain") and not hasattr(args, "combine") and (plan.get("tone") or plan.get("tone_phases"))
                     state["steady"] = not state["done"] and not dim and can_steady(plan["src_size"])
                 try:
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, state["steady"], plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, state["steady"], plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
                 except SteadyStopped:
                     say("      The extra step against flicker stopped working, combining without it.")
                     state["steady"] = False
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, repeats, grain=plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, grain=plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
             except BaseException:
                 frames_from.unlink(missing_ok=True)
                 raise

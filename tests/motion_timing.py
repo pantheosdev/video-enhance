@@ -12,7 +12,7 @@ sys.path.insert(0, str(root if (root / "enhance.py").exists() else root / "video
 import enhance
 
 
-def sample(folder, count, tmp, defer_crop=False):
+def sample(folder, count, tmp, defer_crop=False, gap=False):
     # Each file holds a source position. Restrict the model to one scene.
     row = [Fraction(f.read_text()) for f in sorted(folder.glob("*.png"))]
     assert max(row) // 1000 == min(row) // 1000
