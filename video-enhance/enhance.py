@@ -1009,7 +1009,9 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     grain = a.get("dark_grain", 0.0)
     grainy = max(grain / 0.3, a.get("grain") or 0.0)
     weak = (min(max((WEAK_TOP[1] - brightest) / (WEAK_TOP[1] - WEAK_TOP[0]), 0.0), 1.0) * white_seen
-            * min(max(2 * grainy - 1, 0.0), 1.0) * (not a.get("parts")))
+            * min(max(2 * grainy - 1, 0.0), 1.0)
+            # Of a video in parts, only those about as light as the lightest: a lamp switched off stays seen
+            * (min(max((hi / max(brightest, 1e-3) - 0.70) / 0.15, 0.0), 1.0) if a.get("parts") else 1.0))
     if (mid >= 0.35 or p90 >= LIT_P90[1]) and not weak:
         return None                          # not dark, or a lit scene with dark things in it
     # Only haze has no real black. Taking a little off where the blacks were fine left dark hair and clothes at three
@@ -1880,6 +1882,21 @@ def repeated_frames(src, window, plan, n_frames):
     return "".join(flags)
 
 
+def unsteadied(src, window, plan, prep):
+    """A small copy of the video as it was filmed, picture for picture like `prep`. Steadying moves every picture a little
+    differently, also those that only repeat the one before, and then nothing looks repeated any more."""
+    small = Path(prep).parent / "filmed.mkv"
+    w, h = plan["out_size"]
+    k = min(1.0, 640 / max(w, h))
+    w, h = (max(16, round(s * k / 16) * 16) for s in (w, h))
+    cmd = ["ffmpeg", "-v", "error", "-y", *seek_to(window["start"]), "-i", str(src)]
+    if window["limited"]:
+        cmd += ["-t", f"{window['dur']:.3f}"]
+    run([*cmd, "-map", f"0:{plan['analysis']['video_index']}", "-vf", f"{plan['slot_filters']},scale={w}:{h}:flags=area",
+         "-fps_mode", "passthrough", "-an", "-c:v", "ffv1", small], "Looking for repeated frames", capture=True)
+    return small
+
+
 def near_repeats(prep, repeats, size):
     """`repeats` with a '1' as well for pictures that are the same but for traces of compression, as in film
     stored at 30 fps, which shows every fourth picture twice. Not one 16x16 patch may differ, and the video has to move
@@ -1918,7 +1935,7 @@ SLOW_RATE = 20, 25      # up to this many real pictures a second, in a file of a
 
 def stored_doubled(prep, repeats, size, base):
     """Slow video (15 or 10 pictures a second, as webcams and dark phones record) in a file of 25 frames a second or more,
-    each picture stored two or three times. `repeats` with a '1' for each copy, or None. An exact copy is known already;
+    each picture stored two, three or four times. `repeats` with a '1' for each copy, or None. An exact copy is known already;
     compressed again, the copies differ by a trace, up to a sixth of what a new picture brings. Cartoons keep their rhythm:
     where nothing moves, a new drawing is the same as the last, while a new recording differs everywhere."""
     if base < SLOW_RATE[1] or len(repeats) < 12:
@@ -1944,21 +1961,35 @@ def stored_doubled(prep, repeats, size, base):
     mean, patch, calm = np.array(mean), np.array(patch), np.array(calm)
     n, copy, moving = len(mean), np.zeros(len(mean), bool), np.zeros(len(mean), bool)
     for i in range(1, n):
-        at = slice(max(1, i - 6), i + 7)
-        usual = np.percentile(mean[at], 80)
+        at = slice(max(1, i - 8), i + 9)       # at least three new pictures, also when each is stored four times
+        usual = np.percentile(mean[at], 86)
         moving[i] = usual > 1
-        copy[i] = moving[i] and mean[i] < 0.3 * usual and patch[i] < 0.4 * np.percentile(patch[at], 80)
+        copy[i] = moving[i] and mean[i] < 0.3 * usual and patch[i] < 0.4 * np.percentile(patch[at], 86)
     real = [i for i in range(n) if not copy[i]]
-    steps = [b - a for a, b in zip(real, real[1:]) if moving[a + 1:b + 1].all()]
-    if len(steps) < 4:
+    steps = [(a, b) for a, b in zip(real, real[1:]) if moving[a + 1:b + 1].all()]
+    found = set()
+    for every in (2, 3, 4):
+        if base / every > SLOW_RATE[0]:
+            continue
+        # Stretch by stretch: a phone slows down only while the scene is dark. Nine steps in a row, one of them may differ
+        right = [b - a == every for a, b in steps]
+        size = min(9, len(steps))
+        held = [k for k in range(len(steps) - size + 1) if size >= 4 and sum(right[k:k + size]) >= size - (size >= 7)
+                and steps[k + size - 1][1] - steps[k][0] <= every * size + 4]
+        inside = sorted({x for k in held for x in range(k, k + size) if right[x]})
+        for first in [x for x in inside if x - 1 not in inside and x - 2 not in inside]:
+            last = first
+            while last + 1 in inside or last + 2 in inside:
+                last += 1
+            run = [steps[x] for x in range(first, last + 1) if x in inside]
+            if float(np.median(calm[[b for a, b in run]])) >= 0.15:
+                found |= {i for a, b in run for i in range(a + 1, b)}
+                tail = [i for i in range(run[-1][1] + 1, n) if copy[i]]         # the copies after the very last picture
+                if run[-1][1] == real[-1]:
+                    found |= set(tail)
+    if not found:
         return None
-    for every in (2, 3):
-        if base / every <= SLOW_RATE[0] and steps.count(every) >= 0.85 * len(steps):
-            new = [i for i in real[1:] if moving[i]]
-            if float(np.median(calm[new])) < 0.15:
-                return None
-            return "".join("1" if copy[i] or repeats[i] == "1" else "0" for i in range(n))
-    return None
+    return "".join("1" if i in found or repeats[i] == "1" else "0" for i in range(n))
 
 
 def frozen_frames(prep, repeats, size):
@@ -4616,19 +4647,23 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         twice = []
         state["repeats"] = repeated_frames(src, window, plan, n_frames)
         source_unchanged(src, st)
-        doubled = stored_doubled(prep, state["repeats"], plan["out_size"], base) if state["repeats"] and not args.evidence else None
+        filmed = unsteadied(src, window, plan, prep) if state["repeats"] and args.stabilize and not args.evidence else prep
+        doubled = stored_doubled(filmed, state["repeats"], plan["out_size"], base) if state["repeats"] and not args.evidence else None
         if doubled:
             state["repeats"] = doubled
             real = doubled.count("0")
-            say(f"      This video has only {real} real pictures in its {n_frames} frames; the rest are copies."
+            say((f"      This video has only {real} real pictures in its {n_frames} frames; the rest are copies." if real < 0.6 * n_frames else
+                 f"      {n_frames - real} of {n_frames} frames are copies: parts of this video were filmed at a slower rate.")
                 + (" In-between frames take their place." if args.fps != "keep" and (plan["interp"] or plan.get("fill_gaps")) else ""))
         elif (state["repeats"] and getattr(args, "faster", False) and plan["ai_model"] not in VIDEO_MODELS
                 and (plan["ai_model"] or plan["faces"] or (plan.get("cleanup") or {}).get("strength"))):
-            exact, state["repeats"] = state["repeats"], near_repeats(prep, state["repeats"], plan["out_size"])
+            exact, state["repeats"] = state["repeats"], near_repeats(filmed, state["repeats"], plan["out_size"])
             twice = [i + 1 for i, (a, b) in enumerate(zip(exact, state["repeats"])) if a != b]
         # The recorder saved the old picture again where it lost one
-        frozen = (frozen_frames(prep, exact if twice else state["repeats"], plan["out_size"])
-                  if state["repeats"] and not doubled and (plan["interp"] or plan.get("fill_gaps")) else set())
+        frozen = (frozen_frames(filmed, exact if twice else state["repeats"], plan["out_size"])
+                  if state["repeats"] and (plan["interp"] or plan.get("fill_gaps")) else set())
+        if filmed != prep:
+            filmed.unlink(missing_ok=True)
         if frozen:
             state["combine_repeats"] = state["repeats"]      # so the good pictures come out exactly as without this
             state["repeats"] = "".join("1" if i in frozen else r for i, r in enumerate(state["repeats"]))
@@ -4647,7 +4682,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 # Film pictures that the file shows twice are shown twice again: nothing is missing there
                 state["held"] = sorted({*state["held"], *twice})
             r -= len(twice)
-            if r:
+            if r and not doubled:
                 say(f"      {r} of {n_frames} frames repeat the picture before (the camera skipped them, or nothing moved)"
                     + ("; in-between frames will fill the gaps where things move" if plan["interp"] or plan.get("fill_gaps")
                        else "; each gap repeats the last real picture"))

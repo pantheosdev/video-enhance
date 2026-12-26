@@ -59,6 +59,21 @@ class Doubled(unittest.TestCase):
                 with self.subTest(every=every, crf=crf):
                     self.assertEqual(self.find(live(count, every), crf=crf), ("0" + "1" * (every - 1)) * count)
 
+    def test_fast_files_of_slow_video(self):
+        for every, count in ((3, 16), (4, 14)):
+            with self.subTest(every=every):
+                self.assertEqual(self.find(live(count, every), rate=60, crf=28), ("0" + "1" * (every - 1)) * count)
+        self.assertIsNone(self.find(live(24, 2), rate=60))              # 30 real ones a second are smooth enough
+
+    def test_only_while_the_scene_is_dark(self):
+        """A phone slows down for a while: only that stretch is doubled."""
+        frames = list(live(46, 1))
+        shown = [f for i, f in enumerate(frames) for _ in range(2 if 14 <= i < 30 else 1)]
+        found = self.find(shown)
+        right = "".join("01" if 14 <= i < 30 else "0" for i in range(46))
+        self.assertLessEqual(sum(a != b for a, b in zip(found, right)), 1)
+        self.assertIsNone(self.find([f for i, f in enumerate(frames) for _ in range(2 if 14 <= i < 18 else 1)]))      # too short to be sure
+
     def test_what_is_left_alone(self):
         self.assertIsNone(self.find(live(32, 1)))                       # every picture is new
         self.assertIsNone(self.find(drawn(16, 2)))                      # a cartoon on twos
@@ -81,6 +96,7 @@ class Doubled(unittest.TestCase):
         self.write(live(16, 2), crf=18)
         said, frames = self.export()
         self.assertIn("only 16 real pictures in its 32 frames", said)
+        self.assertNotIn("repeat the picture before", said)        # said once
         self.assertEqual(len(frames), 32)
         steps = np.abs(np.diff(frames, axis=0)).mean((1, 2))[:30]
         self.assertGreater(steps.min(), 0.4 * steps.max())
@@ -90,6 +106,13 @@ class Doubled(unittest.TestCase):
         steps = np.abs(np.diff(frames, axis=0)).mean((1, 2))[:30]
         self.assertLess(steps[::2].max(), 0.3 * steps[1::2].min())
         self.assertNotIn("take their place", said)
+
+    def test_steadied_video_too(self):
+        """Steadying shifts each copy a little, so none was seen as one any more."""
+        self.write(live(16, 2), crf=18)
+        said, frames = self.export("--stabilize")
+        self.assertIn("only 16 real pictures in its 32 frames", said)
+        self.assertEqual(len(frames), 32)
 
     def test_evidence_copy_is_left_alone(self):
         self.write(live(16, 2))

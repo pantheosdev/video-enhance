@@ -33,12 +33,22 @@ class Curve(unittest.TestCase):
         dim = dict(l_lo=0.01, l_mid=0.40, l_p90=0.55, l_hi=0.60, l_top=0.62, l_glow=0.04, noise=1.0, grain=1.5, dark_grain=0.0)
         self.assertAlmostEqual(E.tone_plan(dim, cleaned=True)["mid_after"], 0.40 / 0.60 * 0.96, delta=0.02)
         self.assertGreater(E.tone_plan({**dim, "l_mid": 0.32, "dark_grain": 1.5}, cleaned=True)["mid_after"], 0.48)
-        for k in ({"l_top": 0.80}, {"l_glow": 0.30}, {"grain": 0.0}, {"parts": True}):      # a bright spot, no white, a drawing, a part
+        for k in ({"l_top": 0.80}, {"l_glow": 0.30}, {"grain": 0.0}):      # a bright spot, no white, a drawing
             with self.subTest(**k):
                 self.assertIsNone(E.tone_plan({**dim, **k}, cleaned=True))
         for key, values in (("l_top", np.linspace(0.60, 0.80, 81)), ("l_mid", np.linspace(0.20, 0.45, 81)), ("grain", np.linspace(0.3, 1.2, 81))):
             after = [(E.tone_plan({**dim, key: float(v)}, cleaned=True) or {"mid_after": {**dim, key: v}["l_mid"]})["mid_after"] for v in values]
             self.assertLess(max(abs(b - a) for a, b in zip(after, after[1:])), 0.05, key)
+
+    def test_parts_of_a_dim_video(self):
+        """The lighter parts get the full light too. A lamp switched off within it stays seen, and a day keeps its night."""
+        part = dict(l_lo=0.01, l_mid=0.36, l_p90=0.55, l_hi=0.60, l_top=0.62, l_glow=0.04, noise=1.0, grain=1.5, dark_grain=1.5, parts=True)
+        self.assertGreater(E.tone_plan(part, cleaned=True)["mid_after"], 0.5)
+        off = dict(l_mid=0.18, l_p90=0.33, l_hi=0.38)
+        self.assertEqual(E.tone_plan({**part, **off}, cleaned=True), E.tone_plan({**part, **off, "l_glow": 0.9}, cleaned=True))
+        self.assertIsNone(E.tone_plan({**part, "l_top": 0.80}, cleaned=True))
+        after = [E.tone_plan({**part, "l_mid": 0.3, "l_hi": float(h)}, cleaned=True)["mid_after"] for h in np.linspace(0.40, 0.62, 45)]
+        self.assertLess(np.abs(np.diff(after)).max(), 0.04)
 
     def test_a_dim_sunset_is_no_dim_room(self):
         """Nothing in it is white, so nothing says it was brighter: 0.42 in the original, and it went to 0.55."""
@@ -46,8 +56,8 @@ class Curve(unittest.TestCase):
         lift = lambda glow: E.tone_plan({**sunset, "l_glow": glow}, cleaned=True)["mid_after"]
         self.assertGreater(lift(0.05), 0.5)             # white things in weak light
         self.assertLess(lift(0.33), 0.43)
-        lift = lambda glow: E.tone_plan({**sunset, "l_glow": glow, "parts": True}, cleaned=True)["mid_after"]
-        steps = [lift(g) for g in np.linspace(0, 0.4, 81)]          # parts of one video: no jumps between them
+        lift = lambda glow: E.tone_plan({**sunset, "l_glow": glow, "l_top": 0.8}, cleaned=True)["mid_after"]
+        steps = [lift(g) for g in np.linspace(0, 0.4, 81)]
         self.assertLess(np.abs(np.diff(steps)).max(), 0.02)
 
     def test_night_with_lamps_stays_night(self):

@@ -676,3 +676,12 @@ Two things that made 720p and 1080p video look worse, found by comparing exports
 - **More lost frames found in strongly compressed dark video** (`frozen_frames`, `lost_among`): 279 instead of 264 of 576 in 108 clips, still none wrong, and the same as before in 91 ordinary clips. Most of the others stand in nearly still scenes or in film stored at 30 fps, where nothing should be filled.
 - An export stopped in 1.43.0 and finished with this one is bit for bit the same as one made in one go.
 - Tests: tests/stored_doubled.py (new), tests/weak_light.py, tests/frozen_frames.py.
+
+## 1.45.0 (build 64), 26 December 2026
+
+- **Slow video stored several times over is found in more places** (`stored_doubled`). Also in 60 fps files, each picture three or four times, and stretch by stretch: a phone slows down only while the scene is dark. Nine steps in a row have to keep the rhythm, one may differ. In a clip of 46 doubled frames and 24 normal ones the standing steps went from 33% to 1%. All 32 doubled clips at 30 fps and 15 of 16 at 60 fps found (one of them only in part), none of 149 ordinary clips.
+- **With Stabilize on, repeated and frozen frames are found again** (`unsteadied`). Steadying moves each copy a little, so none looked like one. They are now looked for in a small copy of the video as it was filmed.
+- **Dim video whose light changes gets its full light too** (`tone_plan` with `parts`). 1.44.0 left video in parts as it was. The parts about as light as the lightest one now get it: 18.8 to 29.2 dB in 30 made-up videos of three scenes. A darker part in between stays darker, and videos with a normally lit part are the same as before (47 checked).
+- Every kind of export was tried with doubled video: slow motion, 50 and 60 fps, kept rate, ProRes, faces, Stabilize, Rebuild, the video upscaler, holes in the file, interlaced, short parts. The number of frames was right in all of them.
+- Test groups that press Stop must not be started with a plain `&` in a script: that switches the Stop signal off, and five tests fail for nothing.
+- Tests: tests/stored_doubled.py, tests/weak_light.py.
