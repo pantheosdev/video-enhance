@@ -67,6 +67,13 @@ def tone_lum(np, lum, t):
     over = x > 1.0
     if over.any() and top < 1.0:
         y[over] = top + (1.0 - top) * np.minimum((x[over] - 1.0) / (xmax - 1.0), 1.0)
+    if t.get("toe"):
+        # A soft landing for the shadows instead of a cut at `black`. The clean-up leaves deep shadows about half as bright
+        # as they were, so below that point there is more than dirt: trees at dusk became flat black patches
+        low = b + min(2 * b, 0.02)
+        x = (low - b) / span
+        at = top * (np.log1p(k * x) / np.log1p(k) if k > 1e-3 else x)
+        y = np.where(lum < low, at * (np.maximum(lum, 0) / low) ** t["toe"], y).astype(np.float32)
     return y
 
 
@@ -128,10 +135,11 @@ def keep_texture(np, cv2, noisy, clean, part):
 
 
 def calm_specks(np, cv2, full, half, lift=1.0):
-    """Dark places only: where most of the fine detail left after the full-size clean-up is missing from the half-size one, it is specks.
+    """Dark places: where most of the fine detail left after the full-size clean-up is missing from the half-size one, it is specks.
     full: the cleaned frame. half: the same frame cleaned at half size. The network takes coarse, squeezed grain for texture;
     at half size that grain is fine again and goes. Only as much of the half-size one is used as the place needs.
-    lift: how much brighter the video ends up. What counts as dark is judged by that, not by the dim picture as filmed."""
+    lift: how much brighter the video ends up. What counts as dark is judged by that, not by the dim picture as filmed.
+    In middling light (skin) only where nearly all of it is missing: grainy patches that came and went. Real texture stays."""
     light = np.array([0.2126, 0.7152, 0.0722], np.float32)
     h, w = full.shape[:2]
     half = cv2.resize(half, (w, h), interpolation=cv2.INTER_CUBIC)
@@ -139,13 +147,15 @@ def calm_specks(np, cv2, full, half, lift=1.0):
     def soft(z, s):
         return cv2.GaussianBlur(z, (0, 0), s)
     seen = half @ light * lift
-    dark = np.clip((0.40 - soft(seen, 6)) / 0.20, 0, 1)
-    if not dark.any():
+    level = soft(seen, 6)
+    dark, middling = np.clip((0.40 - level) / 0.20, 0, 1), np.clip((0.80 - level) / 0.10, 0, 1)
+    if not middling.any():
         return full
     extra = (full - half) @ light * lift
     middle = seen - soft(seen, 4)
     ratio = np.sqrt(soft(extra * extra, 3)) / (np.sqrt(soft(middle * middle, 4.5)) + 0.004)
-    part = soft((np.clip((ratio - 0.6) / 0.8, 0, 1) * dark).astype(np.float32), 1.5)
+    part = np.maximum(np.clip((ratio - 0.6) / 0.8, 0, 1) * dark, np.clip(ratio - 1.8, 0, 1) * middling)
+    part = soft(part.astype(np.float32), 1.5)
     return full + (half - full) * part[..., None]
 
 

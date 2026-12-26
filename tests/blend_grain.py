@@ -2,6 +2,7 @@
 so the frames looked unrelated and were left alone: it did nothing on the video it was made for."""
 import subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 import cv2
 import numpy as np
 
@@ -61,6 +62,19 @@ class Blend(unittest.TestCase):
             for i, before, after in ((3, shots[1:3], shots[4:6]), (2, shots[3:5], shots[:2])):     # the first of a shot, the last of one
                 self.assertTrue(np.array_equal(work.combine(shots[i], before + after)[0], work.combine(shots[i], after)[0]), sigma)
                 self.assertFalse(np.array_equal(work.combine(shots[i], after)[0], shots[i].planes[0]))
+
+    def test_nothing_comes_from_beyond_the_edge(self):
+        """The last row of the other picture, drawn out, fits a plain wall: it left streaks like hairs at the top."""
+        rng, x = np.random.default_rng(8), np.mgrid[:H, :W][1].astype(np.float32)
+        flat = [np.full((H // 2, W // 2), 128, np.float32)] * 2
+        here, there = (combine.Frame([grainy(120 + 60 * np.sin((x + s) / 9), rng, 3), *flat]) for s in (0, 5))
+        work = combine.Combiner(6.0, dark=True)
+        work.combine(here, [there])
+        way = np.dstack([np.full((H, W), -5, np.float32), np.full((H, W), -40, np.float32)])      # it came down 40 rows
+        work.own.flow = mock.Mock(calc=lambda *a: way)
+        trust = work.neighbour(here, there)[1]
+        self.assertGreater(np.median(trust[60:, 20:]), 0.5)
+        self.assertLess(np.median(trust[:36, 20:]), 0.01)
 
     def test_strong_bending_is_seen(self):
         flow = np.zeros((60, 80, 2), np.float32)

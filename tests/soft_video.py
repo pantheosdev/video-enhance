@@ -25,6 +25,13 @@ class SoftVideo(unittest.TestCase):
                 self.assertAlmostEqual(enhance.edge_blur(np, cv2, y), real, delta=0.25, msg=(real, noise))
         self.assertIsNone(enhance.edge_blur(np, cv2, np.full((720, 1280), 90, np.uint8)))
 
+    def test_more_edges_than_opencv_takes_at_once(self):
+        """HD video of water, leaves or gravel stopped before the export began: "src.cols < SHRT_MAX"."""
+        y, x = np.mgrid[:1080, :1920]
+        z = (((x // 9 + y // 9) % 2) * 120 + 60).astype(np.uint8)
+        self.assertGreater(1080 * 1920 // 81, 25000)
+        self.assertLess(enhance.edge_blur(np, cv2, z) or 0, 1)
+
     def test_texture_without_real_edges_is_not_soft(self):
         rng = np.random.default_rng(8); y, x = np.mgrid[:720, :1280].astype(np.float32)
         layer = lambda s: cv2.GaussianBlur(rng.normal(0, 1, y.shape).astype(np.float32), (0, 0), s) * s

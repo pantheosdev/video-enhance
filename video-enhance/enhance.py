@@ -420,6 +420,8 @@ def edge_blur(np, cv2, gray):
     v, u = np.nonzero((slope >= cv2.dilate(slope, np.ones((5, 5), np.uint8))) & (step > 40) & (slope > 4))
     if len(v) < 200:
         return None
+    thin = -(-len(v) // 30000)      # OpenCV takes 32766 places at most; HD video of water or leaves has more
+    v, u = v[::thin], u[::thin]
     s, high = slope[v, u], step[v, u]
     at = lambda d: cv2.remap(y, (u + d * gx[v, u] / s).astype(np.float32)[None], (v + d * gy[v, u] / s).astype(np.float32)[None],
                              cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0]
@@ -1145,6 +1147,8 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
             t["clean_at"] = round(min(2.0, max(1.0, 0.9 / white)), 3)
         if a.get("dark_grain", 0.0) >= GRAIN_DARK / 2 and mid_after >= 1.5 * mid:
             t["specks"] = round(max(1.0, 1.25 / white), 3)      # see calm_specks in restore.py
+            if black > 0:
+                t["toe"] = 1.25                                 # see tone_lum in restore.py
     # Restrict extra grain cleanup to steep lifts of genuinely dark, noisy footage.
     # Ramp the strength so adjacent lighting phases do not get radically different treatment.
     noise = a.get("noise", 0.0)

@@ -112,6 +112,11 @@ class Combiner:
         stay = still <= moved + 0.15 * s         # unmoved pixels are never resampled, so they stay sharp
         strict = 0.25 if self.grain else 0.5
         trust = np.exp(-(np.maximum(np.where(stay, still, moved) - 1.2 * s, 0) / (strict * s)) ** 2).astype(np.float32)
+        if self.grain:
+            # Beyond the edge of the other picture there is nothing. Its last row, drawn out, fits a plain wall and
+            # left streaks like hairs there
+            away = np.maximum(np.maximum(-mx, mx - (w - 1)), np.maximum(-my, my - (h - 1)))
+            trust = np.where(stay, trust, trust * np.clip(2 - away, 0, 1))
         slow = None
         if self.calm:           # where nothing moves, only the flicker of compression differs: blend that away freely
             slow = np.clip(2 - cv2.blur(np.abs(flow).max(axis=2), (31, 31)) / STILL, 0, 1)
