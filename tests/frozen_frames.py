@@ -76,6 +76,16 @@ class Frozen(unittest.TestCase):
         self.assertEqual(self.found([i - (i + 1) // 5 for i in range(N)]), set())       # film stored at 30 fps
         self.assertEqual(self.found([i // 2 for i in range(N)]), set())                 # drawn on twos
 
+    def test_losses_in_a_steady_rhythm_are_found_by_the_jump_after_them(self):
+        """A recorder that loses every sixth picture was taken for film, and nothing was filled."""
+        for every in (4, 5, 6):
+            lost = set(range(every - 1, N - 3, every))
+            for light, noise in ((60, 3.0), (25, 4.0)):
+                self.assertEqual(self.found(self.losing(lost), light=light, noise=noise), lost, (every, light))
+        for every in (4, 5, 6):                 # film: held just as often, but the movement goes on without a jump
+            for speed in (2, 4, 7):
+                self.assertEqual(self.found([i - (i + 1) // every for i in range(N)], speed=speed), set(), (every, speed))
+
     def test_a_short_piece_of_film_is_enough(self):
         show = [0]
         for i in range(1, N):

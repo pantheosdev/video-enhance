@@ -717,3 +717,34 @@ Two things that made 720p and 1080p video look worse, found by comparing exports
 - **Deep shadows ended in flat black patches** in very dark, noisy video. The clean-up network leaves them about half as bright as they were (2.0 instead of 3.8 of 255), and the brightening cut off all below its black point (2.2 there). The curve now lands softly (`toe` in `tone_lum`, set after the full clean-up of dark grain): a power of 1.25 from 0 up to three times the black point, unchanged above. 37 dark pictures: dark places 0.7 dB closer, at worst 0.05 dB further; places in flat black 10.8% to 3.5%; real black 0.7 of 255 brighter on average, black bars 5 at most. A straight line gained 1.0 dB but made the bars greyer; a lower black point cost up to 2.3 dB in single clips.
 - Looked at and left: RIFE judging movement on a half or quarter size picture (0.2 dB worse at 720p, 0.05 to 0.2 better at 1080p); the worn-face repair in clean shots of mixed video (no visible difference); colour strength in dark video (0.85 to 0.93 of the real scene).
 - Tests: tests/blend_grain.py, dark_specks.py, soft_video.py.
+
+## 1.49.0 build 68, 26 December: leaves, lost frames and flickering light
+- **Leaves, gravel and grass in dark HD video were cleaned away.** They count as noise (1.3 to 2.1) and so got the full clean-up. `clean_night` now also takes video above 1000 px whose grain in the dark is next to none (below 0.6; real noise 1 to 2.4). 0.2 to 2.2 dB closer in 12 clips, worst places too. Test: night_detail.py.
+- **Pictures lost at a steady rhythm** (every fourth to sixth) were taken for film and left frozen. In film the movement goes on, here it jumps after each hold: `lost_among` fills them when 4 of 5 jump. 21 to 33 dB in those pictures; 216 made-up film cases come out as before. Test: frozen_frames.py.
+- **Lamp flicker and the dark bands phones record under lamps** are evened out in the lossless copy, before anything compares frames (`light_track`, `even_light`). Bands 28.4 to 33.3 dB; flicker a tenth or less. 210 other clips, 15 strongly shaken ones among them, aren't touched. Not with "keep colours" or evidence. Test: even_light.py.
+- Looked at and left: a strong colour cast of the light (can't be told from an intended one).
+
+### Round two: people moving in dark, noisy HD video
+
+Four 1080p pictures of nine scenes each (36 clips with faces), darkened and made noisy in three ways, next to their originals.
+
+- Changed: only the report line for Repair faces. With the new face AI it said "fidelity 0.5, stronger for grainy video", but that AI runs at the fidelity asked for and also takes smaller faces. `tests/worn_faces.py` fails on the old line.
+- Tried and left out: a stronger night repair, half of it (near 0.5, blend 0.5). It came 0.2 dB closer on 226 faces, but mixing today's repair half and half with no repair gave more (27.63 against 27.54 dB on 91 fresh faces). So the gain was softness, and on a plainly blurred face it was worse (match 0.912 against 0.934).
+- Tried and left out: undoing the raised black that noise gives (floor taken off per colour, four strengths). 18 to 22 of 41 pictures better, others up to 3.7 dB worse, dark parts up to 9 dB worse.
+- Known limits: with Repair faces, night faces in HD become a little more like the person (0.542 to 0.525 on 91 fresh faces), but 0.2 dB further off, for about 2.5 to 3 times the time. On the 135 faces of the first two sets they became less alike. Dim daylight people come out 1.2 to 1.4 times too bright and 1.2 times too colourful; not told apart from intended darkness.
+- For any mix of two pictures: always compare with a plain half-and-half mix. dB rewards softness.
+
+### Round three: lost frames along their real path
+
+RIFE lets everything glide evenly from the picture before a gap to the one after it. The real pictures around the gap show how fast things moved on either side; `rife.bend` now uses them, so what speeds up or slows down stands where it was.
+
+- Measured on 54 clips enlarged to 720p with real frames taken out (27 for tuning, 27 after that): 1 frame lost +0.55 dB, 2 lost +0.65, 3 lost +1.0, 5 lost +1.1; slow video stored doubled or tripled +0.3 to 0.5. The detail stays the same, so it isn't softness. More clips gain than lose (about 3 to 1 for one lost frame, 9 to 1 for five).
+- Whole exports with frozen frames: dark and noisy 26.4 to 26.8 dB, daylight 25.4 to 26.3 dB; 49 of 72 lost frames closer, 4 further off. The real frames score the same.
+- 60% of the measured change in speed is followed (`BEND`); all of it made more clips worse. What stands still across the gap stays put: without that, titles over moving things got bent.
+- Speeds are read at a tenth from the ends and from both movement maps; at the very end RIFE finds them 3 to 9% too small.
+- Used for gaps of up to 8 places and half a second, with a real picture on both sides in the same shot and no pause next to it. Everything else, and any problem, goes the usual way (`FALLBACK["bend"]`, state key `bend`; unfinished exports keep the old way).
+- RIFE 4.6 runs in PyTorch for this, in the helper process that is already there: about 0.23 s per lost 1080p frame.
+- Tried and left out: movement judged at half and quarter size, 4.25, averaging two directions (only softer), taking one side only where both disagree, choosing the best size spot by spot (+0.07 dB).
+- On a drawn ball a single lost frame came out 0.6 dB worse; on real clips it is the other way round.
+
+Tests: tests/lost_path.py.

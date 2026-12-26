@@ -95,7 +95,7 @@ MIX_PIXELS = 1024 * 576 # the largest source that gets it
 REBUILD_MEMORY = 20e9    # bytes the Mac needs: the networks and their work take 12 to 16 GB
 VSR_MAX_SIDE = 1000      # the video upscaler is for small sources; bigger ones use the photo upscaler
 GPU_ERRORS = ("vkcreateinstance", "invalid gpu", "vkcreatedevice", "no vulkan", "vk_error")
-INITIAL_BACKENDS = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "rife_new": None, "vsr": False,
+INITIAL_BACKENDS = {"esr": os.environ.get("ENHANCE_FORCE_BACKUP") == "1", "rife": os.environ.get("ENHANCE_RIFE_CPU") == "1", "rife_new": None, "bend": None, "vsr": False,
             "restore_cpu": False, "esr_torch": os.environ.get("ENHANCE_NO_TORCH_UPSCALE") == "1",
             "esr_cpu": False}
 FALLBACK = INITIAL_BACKENDS.copy()
@@ -1195,7 +1195,10 @@ def clean_night(a, w, h):
     Small video: 0.1 dB closer. There the cheapest security cameras keep the full one."""
     if max(w, h) <= 1000 and a.get("bpp") is not None and a["bpp"] * CODEC_CREDIT.get(a.get("codec"), 1.0) < 0.06:
         return False
-    return a["l_mid"] < 0.30 and block_score(a) < 2.2 and a["noise"] < 1.2
+    # Leaves and gravel count as noise too (1.3 to 2.1), but hardly as grain: 0.05 to 0.5, real noise 1 to 2.4.
+    # The full one took up to a tenth of such detail and was 0.2 to 2.2 dB further from the original (12 clips at 1080p)
+    texture = max(w, h) > 1000 and a["noise"] < 3 and 0 < a.get("dark_grain", 0.0) < 0.6 and a.get("grain", 0.0) < 0.45
+    return a["l_mid"] < 0.30 and block_score(a) < 2.2 and (a["noise"] < 1.2 or texture)
 
 
 def automatic_cleanup(a, w, h, lifted=True, phases=None):
@@ -2208,7 +2211,7 @@ def lost_among(still, known, cuts, scene, pictures):
                     return True
         return any(sum(same[i] for i in places) >= 0.7 * len(places) for every in range(2, 7)
                    if len(places := [i for i in range(at - 6 * every, at + 6 * every + 1, every) if 0 < i < n and i != at]) >= 4)
-    runs = [(a, b) for a, b in runs if not any(rhythm(i) for i in range(a + 1, b))]
+    steady = {(a, b) for a, b in runs if any(rhythm(i) for i in range(a + 1, b))}
     # How far things move from one real picture to the next, only around those places
     pairs = {(a, b) for x, y in runs for a, b in zip(real, real[1:])
              if abs(b - y) <= 8 and scene[a] == scene[b] == scene[y] and (b - a == 1 or b == y)}
@@ -2226,11 +2229,18 @@ def lost_among(still, known, cuts, scene, pictures):
             moved[i] = float(np.percentile(np.hypot(v[..., 0], v[..., 1]), 90))
         for j in [j for j in held if j < i - 40]:
             del held[j]
-    lost = set()
+    lost, jumps = set(), {}
     for a, b in runs:
         step = [moved[y] for x, y in pairs if y - x == 1 and abs(y - b) <= 8 and scene[y] == scene[b] and y in moved]
         usual = float(np.median(step)) if len(step) >= 3 else 0.0
-        if usual > 0.3 and moved.get(b, 0.0) > 1.4 * usual:
+        jumps[a, b] = moved.get(b, 0.0) / usual if usual > 0.3 else 0.0
+        if (a, b) not in steady and jumps[a, b] > 1.4:
+            lost |= {i for i in range(a + 1, b) if i in still}
+    # A recorder can also lose every sixth picture. In film shown in such a rhythm the movement just goes on; here it
+    # jumps, nearly every time: one jump alone could be a movement that gets faster
+    for a, b in steady:
+        near = [jumps[r] for r in steady if abs(r[1] - b) <= 40 and scene[r[1]] == scene[b]]
+        if jumps[a, b] > 1.4 and len(near) >= 4 and sum(j > 1.6 for j in near) >= 0.8 * len(near):
             lost |= {i for i in range(a + 1, b) if i in still}
     return lost
 
@@ -2317,6 +2327,114 @@ def small_pictures(prep, w=64, h=36):
     finally:
         small.unlink(missing_ok=True)
     return data[:len(data) // (w * h) * w * h].reshape(-1, h, w).astype(np.float32)
+
+
+FLICKER = (0.0035, 0.007)     # how surely the light goes up and down again from frame to frame: below, nothing is done; above, all of it
+# Lamps that flicker and the dark bands phones record under them: 0.0071 and up (8 clips). 205 others, also strongly shaken ones: 0.0013 at most.
+
+
+def light_track(pictures, scale=1.0):
+    """The light of each frame, or None if it doesn't flicker: (logarithm of what to multiply every strip by, the strips' side).
+    A lamp changes a whole strip of the picture alike, also under things that move, so the middle change of a strip counts."""
+    np = np_mod()
+    n = len(pictures)
+    if n < 8:
+        return None
+    best = None
+    for side in (1, 2):              # strips across, and down: phones held upright turn the bands
+        strips = pictures.shape[side]
+        step, rough = np.zeros((2, n, strips), np.float32)
+        light = None
+        for i in range(n):           # one at a time: an hour has 100,000
+            was, light = light, np.log((pictures[i] if side == 1 else pictures[i].T) * scale + 4.0)
+            if was is None:
+                continue
+            change = light - was
+            step[i] = np.median(change, 1)
+            rough[i] = np.median(np.abs(change - step[i][:, None]), 1)
+        cut = np.abs(np.median(step, 1)) > 0.7                      # another scene, or a flash: starts anew
+        if cut.sum() > max(3, 0.05 * n):
+            return None                                             # flashing on purpose
+        step[cut] = 0
+        track = np.cumsum(step, 0)
+        there = np.zeros((n, strips), np.float32)
+        # Up and down again. Movement that comes in uneven steps goes one way,
+        # and a shaking camera changes a strip unevenly
+        sure = np.sign(step) * np.maximum(np.abs(step) - rough, 0)
+        there[1:-1] = np.sqrt(np.maximum(-sure[1:-1] * sure[2:], 0))
+        there[0], there[-1] = there[1], there[-2]
+        if best is None or there.mean() > best[1].mean() * 1.3:
+            best = track, there, side, np.cumsum(cut)
+    track, there, side, scene = best
+    # Only the parts of the video where it goes on for a second or so, and in most strips
+    usual = np.array([np.percentile(there[max(0, i - 12):i + 13].mean(0), 30) for i in range(n)])
+    share = np.clip((usual - FLICKER[0]) / (FLICKER[1] - FLICKER[0]), 0, 1)
+    if not share.any():
+        return None
+    at = np.arange(n)
+    even = np.empty_like(track)
+    for i in range(n):               # a straight line through the frames around it, so fades and slow changes stay
+        near = np.flatnonzero((np.abs(at - i) <= 12) & (scene == scene[i]))
+        x, weight = (near - i).astype(np.float32), np.exp(-0.5 * ((near - i) / 4.0) ** 2)
+        a, b, c = weight.sum(), (weight * x).sum(), (weight * x * x).sum()
+        weight = weight * (c - b * x) / (a * c - b * b) if a * c - b * b > 1e-3 * a * a else weight / a
+        even[i] = weight @ track[near]
+    gain = np.clip(even - track, -0.7, 0.7) * share[:, None]
+    smooth = np.pad(gain, ((0, 0), (1, 1)), "edge")
+    return (smooth[:, :-2] + 2 * smooth[:, 1:-1] + smooth[:, 2:]) / 4, side
+
+
+def even_light(prep, size, fps, matrix_range, n_frames):
+    """Take the flicker of a lamp out of the lossless copy, before anything compares its frames. Returns whether there was any."""
+    np = np_mod()
+    import cv2
+    w, h = size
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(prep), "-vf", "scale=32:24:flags=area,format=gray16le", "-fps_mode", "passthrough",
+                          "-f", "rawvideo", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    pictures = np.frombuffer(raw[:len(raw) // 1536 * 1536], np.uint16).reshape(-1, 24, 32)
+    found = light_track(pictures, 1 / 257) if len(pictures) == n_frames else None
+    free = free_space(prep.parent)
+    if found is None or free is not None and free < 2 * prep.stat().st_size + 1e9:
+        return False
+    gains, side = found
+    dest = prep.with_name("prep_even.mkv")
+    cw, ch = (w + 1) // 2, (h + 1) // 2
+    sizes = [(h, w), (ch, cw), (ch, cw)]
+    length = 2 * sum(math.prod(s) for s in sizes)
+    black = 64 if matrix_range == "tv" else 0
+    same = f"scale=in_range={matrix_range}:out_range={matrix_range},format=yuv420p10le"
+    read = ["ffmpeg", "-v", "error", "-i", str(prep), "-vf", same, "-f", "rawvideo", "-"]
+    write = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-r", str(fps),
+             "-i", "-", "-c:v", "ffv1", "-level", "3", "-g", "1", *slices(*size), str(dest)]
+    log("\n$ " + " ".join(read) + " | even light | " + " ".join(write))
+    done = 0
+    try:
+        with (open(LOG or os.devnull, "a") as lf, subprocess.Popen(read, stdout=subprocess.PIPE, stderr=lf, stdin=subprocess.DEVNULL) as source,
+              subprocess.Popen(write, stdin=subprocess.PIPE, stderr=lf) as sink):
+            while len(data := source.stdout.read(length)) == length:
+                gain = gains[done] if done < len(gains) else gains[-1]
+                if np.abs(gain).max() > 0.002:
+                    planes, at = [], 0
+                    for k, (ph, pw) in enumerate(sizes):
+                        plane = np.frombuffer(data, np.uint16, ph * pw, at).reshape(ph, pw).astype(np.float32)
+                        at += 2 * ph * pw
+                        strip = np.exp(gain).astype(np.float32)
+                        strip = cv2.resize(strip[:, None] if side == 1 else strip[None], (1, ph) if side == 1 else (pw, 1), interpolation=cv2.INTER_LINEAR)
+                        zero = 512 if k else black
+                        planes.append(np.clip((plane - zero) * strip + zero + 0.5, 0, 1023).astype(np.uint16).tobytes())
+                    data = b"".join(planes)
+                sink.stdin.write(data)
+                done += 1
+            sink.stdin.close()
+        if source.returncode or sink.returncode or done != n_frames:
+            raise OSError("the evened copy is not complete")
+        os.replace(dest, prep)
+    except OSError as e:
+        log(f"light not evened: {e}")
+        return False
+    finally:
+        dest.unlink(missing_ok=True)
+    return True
 
 
 def compact_frames(d, keep):
@@ -2742,6 +2860,9 @@ def image_worker_main():
         elif stage == "motion":
             import rife
             rife.process(argv, models)
+        elif stage == "lost":
+            import rife
+            rife.fill(argv, models)
         else:
             helper = {"cleanup": restore, "upscale": upscale_esr}[stage]
             process_image_part(stage, argv, helper, models, boundary)
@@ -3391,6 +3512,42 @@ def rife_run(indir, numframe, workdir, defer_crop=False, gap=False):
     return got
 
 
+def bent_gaps(gaps, files, pos, base_fps, held, workdir):
+    """Lost frames with a real picture before and after the gap's own two: made along the path these show (rife.bend).
+    gaps: {(ia, ib): {(m, K), ...}}. Returns {(ia, ib, m, K): file}; whatever isn't in it is made the usual way."""
+    worker = FALLBACK.get("bend")
+    if worker is None or FALLBACK["rife"]:
+        return {}
+    work, where = [], {}
+    folder = workdir / "seg_made_bent"
+    for (ia, ib), steps in sorted(gaps.items()):
+        if ia == 0 or ib + 1 >= len(files):
+            continue
+        gap, sides = pos[ib] - pos[ia], (pos[ia] - pos[ia - 1], pos[ib + 1] - pos[ib])
+        # Far apart, what the pictures on either side show has nothing to do with the gap any more
+        if not 1 < gap <= 8 or max(sides) > 8 or max(gap, *sides) / float(base_fps) > 0.5 or held & {pos[ia], pos[ib], pos[ib + 1]}:
+            continue
+        make = []
+        for m, K in sorted(steps):
+            name = f"{len(where) + 1:08d}.png"
+            where[ia, ib, m, K] = folder / name
+            make.append((m / K, name))
+        work.append({"pictures": [str(files[i]) for i in (ia - 1, ia, ib, ib + 1)], "gap": gap, "sides": sides, "make": make})
+    if not work:
+        return {}
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir()
+    todo = workdir / "gaps.json"
+    todo.write_text(json.dumps(work))
+    log(f"\nLost frames along their path: {len(work)} gaps, {len(where)} frames")
+    with open(LOG, "a") as lf:
+        if worker.run("lost", [str(todo), str(folder), str(RIFE_MODEL)], lf, folder, len(where)):
+            return where
+    log("Lost frames along their path: not available, made the usual way")
+    FALLBACK["bend"] = None
+    return {}
+
+
 def steps_per_gap(ratio, gap):
     """How finely the time between two real frames `gap` slots apart is divided."""
     r = Fraction(ratio)
@@ -3531,9 +3688,13 @@ def interpolate(framedir, outdir, chunk, ratio, base_fps, workdir, pos=None, def
                     dst = outdir / f"{k + i + 1:08d}.png"
                     os.replace(got[i], dst)
                     plan_out[i] = ("saved",)
-            made = {}
-            for K in sorted({x[4] for x in plan_out if x[0] == "mid"}):
-                pairs = sorted({(x[1], x[2]) for x in plan_out if x[0] == "mid" and x[4] == K})
+            lost = {}
+            for x in plan_out:
+                if x[0] == "mid":
+                    lost.setdefault(x[1:3], set()).add(x[3:])
+            made = bent_gaps(lost, seg_files, seg_pos, base_fps, {h - s for h in held}, workdir)
+            for K in sorted({x[4] for x in plan_out if x[0] == "mid" and x[1:] not in made}):
+                pairs = sorted({(x[1], x[2]) for x in plan_out if x[0] == "mid" and x[4] == K and x[1:] not in made})
                 order, where = [], {}
                 for ia, ib in pairs:      # one row of frames; pairs that follow on share a frame
                     if not order or order[-1] != ia:
@@ -4712,7 +4873,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         step(f"plain resize, no AI {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} (Lanczos)")
     else:
         step(f"no upscale needed ({W}×{H})")
-    step("face repair: " + ("on (half of each face, the other half is Rebuild's)" if plan["faces"] and plan["ai_model"] == "relayvsr" else "on (" + (f"fidelity {min(args.face_fidelity, 0.5)}, stronger for grainy video)" if plan.get("worn") and args.face_fidelity <= 0.8
+    step("face repair: " + ("on (half of each face, the other half is Rebuild's)" if plan["faces"] and plan["ai_model"] == "relayvsr" else "on (" + ((f"fidelity {args.face_fidelity}, smaller faces too in" if five_frames(plan) else f"fidelity {min(args.face_fidelity, 0.5)}, stronger for") + " grainy video)" if plan.get("worn") and args.face_fidelity <= 0.8
                                       else f"fidelity {args.face_fidelity})") if plan["faces"]
                             else "off (add --faces to turn it on)"))
     if plan.get("slow"):
@@ -4800,6 +4961,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if not preparation_done:
         if "n_frames" in state and n_frames != state["n_frames"]:
             raise Stop("The rebuilt video length changed. Use --out with a new filename to start fresh.")
+        if not args.evidence and not args.no_color and even_light(prep, plan["src_size"], base, a["range"], n_frames):
+            say("      The light flickers from frame to frame (a lamp, or bands from one). It is evened out.")
         state["prep_sha256"] = digest(prep)
         save_state()
         marker.write_text("ok")
@@ -5021,6 +5184,10 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     if "rife_new" not in state:
         state["rife_new"] = os.environ.get("ENHANCE_RIFE_NEW") == "1" and not state["done"] and all((RIFE_NEW / f"flownet.{k}").is_file() for k in ("param", "bin"))
     FALLBACK["rife_new"] = both_networks if state["rife_new"] else None
+    # Lost frames along the path that the pictures around the gap show (1.49)
+    if "bend" not in state:
+        state["bend"] = bool(motion and not state["done"] and not state["rife_new"] and sys.platform == "darwin")
+    FALLBACK["bend"] = both_networks if state["bend"] else None
     if state["apple_motion"] and motion and (ratio != 1 or plan.get("fill_gaps")) and W * H >= MOTION_PIXELS:
         # The first time at each size macOS needs about 20 seconds. Let that pass during the clean-up.
         subprocess.Popen([str(MOTION_BIN), "prepare", str(W), str(H)], stdin=subprocess.DEVNULL,
@@ -5245,6 +5412,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 timer.add("motion", tk)
                 if state["rife_new"] and FALLBACK["rife_new"] is None:
                     state["rife_new"] = False
+                    save_state()
+                if state["bend"] and FALLBACK["bend"] is None:
+                    state["bend"] = False
                     save_state()
                 shutil.rmtree(cur, ignore_errors=True)
                 cur = tmp / "interp"

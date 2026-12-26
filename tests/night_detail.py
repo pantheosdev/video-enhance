@@ -25,6 +25,9 @@ class Rule(unittest.TestCase):
         night = {"l_mid": .11, "noise": .4, "block": 1.3, "bpp": .07, "grain": .3, "codec": "h264"}
         for change, size, want in (({}, (1920, 1080), "light"), ({"bpp": .02, "block": 2.0}, (1280, 720), "light"), ({"block": 2.6}, (1280, 720), "full"),
                                    ({"noise": 1.5}, (1280, 720), "full"), ({"grain": 4.0}, (1280, 720), "full"), ({}, (640, 360), "light"), ({"bpp": .04}, (640, 360), "full"),
+                                   # leaves and gravel are no noise, but real noise measures as grain in the dark too
+                                   ({"noise": 1.8, "dark_grain": .1}, (1920, 1080), "light"), ({"noise": 1.8, "dark_grain": 1.1}, (1920, 1080), "full"),
+                                   ({"noise": 1.8, "dark_grain": .1}, (640, 360), "full"),
                                    ({"l_mid": .45, "noise": .4, "bpp": .1}, (1920, 1080), "off")):
             self.assertEqual(E.automatic_cleanup({**night, **change}, *size, lifted=False)[1], want, (change, size))
 

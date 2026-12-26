@@ -42,14 +42,14 @@ class WornFaces(unittest.TestCase):
         print(f"match {match:.3f} amount {amount:.2f}")
         self.assertGreater(match, 0.74)       # 0.731 and 0.75 before
         self.assertGreater(amount, 0.78)
-        self.assertIn("stronger for grainy video", said)
+        self.assertIn("fidelity 0.8, smaller faces too in grainy video" if E.DICFACE.is_file() else "fidelity 0.5, stronger for grainy video", said)
         # The repair starts from the cleaned picture enlarged plainly, not from the upscaler's
         self.assertIn("--from-anchor", self.log)
 
     def test_a_clean_face_is_repaired_as_before(self):
         real = read(CLIP, 640, 360, 5)
         said, _ = self.export(self.dir, [cv2.resize(f, (320, 180), interpolation=cv2.INTER_AREA) for f in real], "clean")
-        self.assertNotIn("stronger for grainy video", said)
+        self.assertNotIn("grainy video", said)
 
     def test_a_higher_fidelity_keeps_the_videos_own_shapes(self):
         from argparse import Namespace

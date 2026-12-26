@@ -1,9 +1,10 @@
-"""In-between frames with RIFE 4.25, in PyTorch on the graphics chip.
+"""In-between frames with RIFE in PyTorch on the graphics chip: 4.25 on trial, and lost frames with 4.6 (see bend).
 
 The model comes as two ncnn files (flownet.param, flownet.bin). The ncnn program installed with the engine is
 older than this model and can't load it, so the layers are run here. With the 4.6 files this gives the
 program's own pictures to within rounding (tests/newer_rife.py).
 Model: RIFE by Zhewei Huang and others, https://github.com/hzwer/Practical-RIFE, MIT."""
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
@@ -74,6 +75,7 @@ class Flow:
             row = [torch.linspace(-1, 1, s, device=x.device, dtype=torch.float32) for s in (w, h)]
             self.grid[h, w] = row[0].view(1, 1, w).expand(1, h, w), row[1].view(1, h, 1).expand(1, h, w)
         gx, gy = self.grid[h, w]
+        self.flows.append(flow)
         flow = flow.float()         # places in the picture need full precision
         at = torch.stack((gx + flow[:, 0] * (2 / (w - 1)), gy + flow[:, 1] * (2 / (h - 1))), 3)
         return F.grid_sample(x.float(), at, mode="bilinear", padding_mode="border", align_corners=True).to(x.dtype)
@@ -81,6 +83,7 @@ class Flow:
     @torch.inference_mode()
     def __call__(self, x0, x1, step):
         v = {"in0": x0, "in1": x1, "in2": torch.full_like(x0[:, :1], step)}
+        self.flows = []
         for i, (kind, below, above, a, w) in enumerate(self.ops):
             if kind == "Input":
                 continue
@@ -98,6 +101,7 @@ class Flow:
                 out = [F.leaky_relu(x[0], a.get(0, 0))]
             elif kind == "Sigmoid":
                 out = [torch.sigmoid(x[0])]
+                self.share = out[0]
             elif kind == "Concat":
                 out = [torch.cat(x, 1)]
             elif kind == "PixelShuffle":
@@ -126,6 +130,12 @@ class Flow:
                     v.pop(name, None)
         return v["out0"]
 
+    def movement(self, x0, x1, step):
+        """Only with 4.6: where in x0 and in x1 every point of the picture in between comes from, and the share of x0."""
+        self(x0, x1, step)
+        second, first = self.flows[-2:]
+        return first.float(), second.float(), self.share.float()
+
 
 def moments(count, wanted):
     """For every output: which input it follows, and how far on to the next. The same clock as the ncnn program."""
@@ -135,6 +145,59 @@ def moments(count, wanted):
         k = int(at)
         found.append((k, at - k) if k < count - 1 else (count - 1, Fraction(0)))
     return found
+
+
+BEND = 0.6      # how much of the measured change in speed is followed; all of it made more frames worse
+
+
+def even_out(x, r=8):
+    return F.avg_pool2d(F.pad(x, (r,) * 4, mode="replicate"), 2 * r + 1, 1)
+
+
+@torch.inference_mode()
+def bend(net, before, a, b, after, gap, h0, h1, steps):
+    """The frames lost between a and b, `gap` places apart, at the moments in steps (0 to 1).
+    RIFE lets everything glide evenly from a to b. The real picture before a (h0 places) and the one after b (h1) tell how
+    fast things moved on either side: what was speeding up or slowing down is put where it really was."""
+    first, second, _ = net.movement(before, a, 0.9)          # not at the very end: there it finds the movement too small
+    v0 = (second - first) / h0                              # movement per place, seen from a and from b
+    first, second, _ = net.movement(b, after, 0.1)
+    v1 = (second - first) / h1
+    for t in steps:
+        first, second, share = net.movement(a, b, t)
+        change = even_out(net.warp(v0, first)) - even_out(net.warp(v1, second))
+        off = BEND * change * (t * (1 - t) * gap * gap / (2 * gap + h0 + h1))
+        # What stands still across the gap stays put: a title over something that moves got bent along with it
+        off = off * ((second - first).square().sum(1, keepdim=True).sqrt() - 0.5).clamp(0, 1)
+        yield net.warp(a, first - off).float() * share + net.warp(b, second - off).float() * (1 - share)
+
+
+def fill(argv, models, device="mps"):
+    """argv: list of gaps (JSON), output folder, model folder. See bend. Every gap: its four pictures, sizes and frames to make."""
+    gaps, dst, folder = json.loads(Path(argv[0]).read_text()), Path(argv[1]), argv[2]
+    if ("rife", folder) not in models:
+        models["rife", folder] = Flow(folder, device, torch.float16 if device == "mps" else torch.float32)
+    net, kept = models["rife", folder], {}
+    for i, g in enumerate(gaps, 1):
+        for name in [n for n in kept if n not in g["pictures"]]:
+            del kept[name]
+        for name in g["pictures"]:
+            if name not in kept:
+                f = cv2.imread(name, cv2.IMREAD_COLOR)
+                if f is None:
+                    raise OSError(f"cannot read {name}")
+                h, w = f.shape[:2]
+                x = torch.from_numpy(f[..., ::-1].copy()).to(device).permute(2, 0, 1)[None].to(net.dtype) / 255
+                kept[name] = F.pad(x, (0, -w % STEP, 0, -h % STEP), mode="replicate")
+        made = bend(net, *(kept[n] for n in g["pictures"]), g["gap"], *g["sides"], [s for s, _ in g["make"]])
+        for (_, name), y in zip(g["make"], made):
+            y = y[0, :, :h, :w]
+            if not torch.isfinite(y).all():
+                raise ArithmeticError("the graphics chip gave a broken picture")
+            y = (y.permute(1, 2, 0).clamp(0, 1) * 255).round().byte().cpu().numpy()[..., ::-1]
+            if not cv2.imwrite(str(dst / name), y, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                raise OSError(f"cannot write {dst / name}")
+        print(f"      lost frames: gap {i}/{len(gaps)}", flush=True)
 
 
 def process(argv, models, device="mps"):
