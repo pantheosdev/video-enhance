@@ -1273,7 +1273,7 @@ struct Workspace: View {
                                 }.labelsHidden().buttonSizing(.flexible)
                             }
                         }
-                            .tip("Brightens dark areas and leaves bright ones alone.",
+                            .tip("Brightens dark areas. In uneven light, Automatic does so only for people.",
                                  warning:"Strong can look flat and show more noise.")
                         option("Combine frames",Binding(get:{ studio.advanced.combine == true },
                                                         set:{ studio.advanced.combine = $0 ? true : nil }))

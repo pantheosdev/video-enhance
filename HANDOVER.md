@@ -629,3 +629,12 @@ Aimed at 720p and 1080p, the sizes the user has. New test set: sharp 1080p origi
 - Same eight 720p and 1080p clips with each version's own defaults: 1.7.1 358 s, 1.20.1 307 s, 1.39.0 134 s. The picture was the same in the first two; 1.39.0 is up to 1.2 dB closer. The versions between them were about grainy, dark and small video.
 - 1.38.0 was built and tested but never released: it is part of this version.
 - **Dim video that gets only the light clean-up keeps its colour.** Brightening gave back about half of it, against colour specks; that is still so for strong lifts, but up to twice the light the specks don't show (`tone_plan`, `colour`). Dim phone video at 1080p: colour error 7.4 to 4.8.
+
+## 1.40.0 (build 59), 25 December 2026
+
+Two things that made 720p and 1080p video look worse, found by comparing exports with their originals by eye and without evening out the light first (the usual score did, and hid both).
+
+- **Areas in shade are lifted by themselves only when there is a face in them** (`spare_silhouettes`, `look_at_faces`). Rocks before a sunset measured as shade and went from black to dark grey: 720p 27.2 dB, 29.8 without the lift; 1080p 27.7 and 31.4. The face finder of `face_colour.py` looks at six frames; a face darker than 0.40 counts. Costs 3 s, only for video with large dark areas. Without such a face the lift is suggested instead. If the finder can't run, the lift stays.
+- **Dark parts are no longer pushed towards black in dim video** (`tone_plan`, `black`). A little was always taken off, against haze; now only where even the darkest points are not black (0.025 to 0.05), and where the lift is steep (three to four times), because specks in pure black showed there (tests/black_bars.py). Dark hair and clothes got 74% of their light back while the rest got 90%; now 89 and 92%. Five dim clips came 0.5 to 1.1 dB closer.
+- Tried and left out: more texture. 720p web copies keep 44 to 56% of the finest real texture and the export keeps nearly all of that; up to 13 neighbouring frames add 1 or 2 points, because each frame of web video copies the losses of the one before. Added texture (noise shaped by the coarser detail) looked like noise and scored lower.
+- Tests: tests/weak_light.py.

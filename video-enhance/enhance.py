@@ -70,6 +70,7 @@ ESR_X2_MAX = 2.25
 # for broad dim areas hidden by bright surroundings.
 DARK_ZONE_MIN, DARK_ZONE_GAIN = 0.05, 1.1
 SHADE_NEAR = (0.50, 0.60)
+SHADED_FACE = 0.40      # a face darker than this is in the shade: see spare_silhouettes
 LOCAL_SHADE = {"local": True, "target": 0.32, "amount": 0.75, "max": 1.95, "size": 6}
 ZONES = {"auto": {"target": 0.42, "amount": 0.7, "max": 3.0},
          "strong": {"target": 0.5, "amount": 0.9, "max": 4.0}}
@@ -995,7 +996,11 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     p90 = a.get("l_p90", 0.0)
     if mid >= 0.35 or p90 >= LIT_P90[1]:
         return None                          # not dark, or a lit scene with dark things in it
-    black = min(max(lo * 0.6, 0.0), 0.08)    # soft: the darkest detail isn't cut to pure black
+    # Only haze has no real black. Taking a little off where the blacks were fine left dark hair and clothes at three
+    # quarters of their light (the rest of the picture at nine tenths). A steep lift needs it all the same: without it,
+    # what compression leaves in pure black shows (29 of 255 in black bars)
+    haze, steep = (lo - 0.025) / 0.025, 0.92 / max(hi, 1e-3) - 3
+    black = min(max(lo * 0.6, 0.0) * min(max(haze, steep, 0.0), 1.0), 0.08)
     # Lamps in a night scene are far brighter than the rest. Where a tenth of the picture is nearly as bright as its
     # brightest point, the light was only too weak: white things were white, and grey ones made it look flat
     even = min(max((p90 / max(hi, 1e-3) - 0.6) / 0.12, 0.0), 1.0) * min(max((0.35 - mid) / 0.10, 0.0), 1.0)
@@ -3547,29 +3552,40 @@ def leave_noise(plan, args):
                 and block_score(a) < 2.2)
 
 
+def look_at_faces(plan, src, window, tones, a):
+    """(how colourful, how light) each face is in a few frames, after the brightening in tones."""
+    script, repo = HERE / "face_colour.py", Path(CODEFORMER)
+    if not script.is_file() or not (repo / "weights/facelib/detection_Resnet50_Final.pth").is_file():
+        return None
+    first, last = window["start"], window["start"] + window["dur"]
+    w, h = plan["src_size"]
+    small = min(1.0, 720 / min(w, h))
+    w, h = even(w * small), even(h * small)
+    vf = ",".join([f for f in (a.get("head_vf"),) if f] + [f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area,format=rgb24"])
+    used, data = [], []
+    for ph in tones:
+        t0, t1 = max(ph["t0"], first), min(ph["t1"], last)
+        n = max(2, 6 // len(tones))
+        for frame in grab_frames(src, [t0 + (t1 - t0) * (k + 0.5) / n for k in range(n)], vf, "rgb24", w, h, window, a["video_index"]):
+            used.append(ph["tone"])
+            data.append(frame.tobytes())
+    told = json.dumps({"width": w, "height": h, "tones": used}).encode() + b"\n"
+    p = subprocess.run([sys.executable, "-W", "ignore", str(script), str(repo)], input=told + b"".join(data), capture_output=True, timeout=180)
+    said = p.stdout.decode(errors="replace")
+    light = re.search(r"^light (\[.*\])$", said, re.M)
+    return json.loads(re.search(r"^faces (\[.*\])$", said, re.M).group(1)), json.loads(light.group(1)) if light else []
+
+
 def ease_colours(plan, src, args, window):
     """Dark video whose faces would come out more colourful than skin ever is: ease all colours by the same amount.
     How much colour is right can't be told from the light alone, and a fixed lower setting turned other video grey."""
     tones = [ph for ph in plan["tone_phases"] if ph["tone"]] if plan.get("tone_phases") else [{"tone": plan["tone"], "t0": -1e9, "t1": 1e9}]
-    a, script, repo = plan["analysis"], HERE / "face_colour.py", Path(CODEFORMER)
-    if not script.is_file() or not (repo / "weights/facelib/detection_Resnet50_Final.pth").is_file():
-        return
+    a = plan["analysis"]
     try:
-        first, last = window["start"], window["start"] + window["dur"]
-        w, h = plan["src_size"]
-        small = min(1.0, 720 / min(w, h))
-        w, h = even(w * small), even(h * small)
-        vf = ",".join([f for f in (a.get("head_vf"),) if f] + [f"scale={w}:{h}:in_color_matrix={a['matrix']}:in_range={a['range']}:flags=area,format=rgb24"])
-        used, data = [], []
-        for ph in tones:
-            t0, t1 = max(ph["t0"], first), min(ph["t1"], last)
-            n = max(2, 6 // len(tones))
-            for frame in grab_frames(src, [t0 + (t1 - t0) * (k + 0.5) / n for k in range(n)], vf, "rgb24", w, h, window, a["video_index"]):
-                used.append(ph["tone"])
-                data.append(frame.tobytes())
-        told = json.dumps({"width": w, "height": h, "tones": used}).encode() + b"\n"
-        p = subprocess.run([sys.executable, "-W", "ignore", str(script), str(repo)], input=told + b"".join(data), capture_output=True, timeout=180)
-        found = json.loads(re.search(r"^faces (\[.*\])$", p.stdout.decode(errors="replace"), re.M).group(1))
+        seen = look_at_faces(plan, src, window, tones, a)
+        if not seen:
+            return
+        found = seen[0]
     except Exception as e:                      # only a finer choice of colour: the export goes on without it
         log(f"\nThe colour of faces wasn't measured: {e!r}")
         return
@@ -3581,9 +3597,26 @@ def ease_colours(plan, src, args, window):
         plan["notes"].append("faces would come out too colourful → colours eased")
 
 
+def spare_silhouettes(plan, src, window):
+    """Automatic lifts areas in shade for the people in them. Rocks before a sunset, trees or furniture measure the same,
+    and lifted they only turned from black to grey: so without a face in the shade it stays off, and is suggested."""
+    try:
+        seen = look_at_faces(plan, src, window, [{"tone": None, "t0": -1e9, "t1": 1e9}], plan["analysis"])
+    except Exception as e:                      # the lift stays, as before
+        log(f"\nFaces in the shade weren't looked for: {e!r}")
+        return
+    if seen is None:
+        return
+    log(f"\nLight of the faces before lifting the shade: {seen[1]}")
+    if not any(v < SHADED_FACE for v in seen[1]):
+        plan["zones"], plan["shade_hint"] = None, True
+
+
 def new_plan(src, info, args, window):
     """The plan of a new job. It is saved with the job, so one that was begun before keeps its own."""
     plan = build_plan(src, info, args, window)
+    if plan.get("zones") and args.shadows == "auto":
+        spare_silhouettes(plan, src, window)
     if much_lifted(plan) and not args.dry_run:
         ease_colours(plan, src, args, window)
     if not plan.get("unblur") and leave_noise(plan, args):

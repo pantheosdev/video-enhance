@@ -89,6 +89,32 @@ class Curve(unittest.TestCase):
         self.assertNotIn("colour", t)
 
 
+class Shade(unittest.TestCase):
+    """Dark hair and rocks: what is dark on purpose stays dark, and what was recorded too dark isn't pushed to black."""
+    def test_black_is_only_taken_off_haze(self):
+        for lo, most in ((0.005, 0.0), (0.02, 0.0), (0.03, 0.006)):
+            self.assertLessEqual(E.tone_plan(light(l_lo=lo, l_hi=0.4), cleaned=False, washed=True)["black"], most, lo)
+        self.assertGreater(E.tone_plan(light(l_lo=0.06, l_hi=0.4), cleaned=False, washed=True)["black"], 0.03)
+        self.assertGreater(E.tone_plan(light(l_hi=0.15), cleaned=False, washed=True)["black"], 0.005)     # a steep lift hides specks in black
+
+    def test_shade_is_lifted_for_people_only(self):
+        """A sunset over rocks came out 2.6 to 3.7 dB further from the original with the lift."""
+        old = E.look_at_faces
+        try:
+            for seen, lifted in (([[], []], False), ([[.5], [.62]], False), ([[.5, .5], [.62, .24]], True), (None, True), (ValueError("x"), True)):
+                def look(*a, seen=seen):
+                    if isinstance(seen, Exception):
+                        raise seen
+                    return seen
+                E.look_at_faces = look
+                plan = {"zones": dict(E.ZONES["auto"]), "analysis": {}}
+                E.spare_silhouettes(plan, "x", {})
+                self.assertEqual(bool(plan["zones"]), lifted, seen)
+                self.assertEqual(bool(plan.get("shade_hint")), not lifted, seen)
+        finally:
+            E.look_at_faces = old
+
+
 class Colour(unittest.TestCase):
     """Brightened dark video looked grey: skin kept 68 to 80% of its colour."""
     def kept(self, cleaned, skin=(0.80, 0.55, 0.45), **k):
@@ -111,9 +137,9 @@ class Colour(unittest.TestCase):
         for mid in np.linspace(0.06, 0.24, 61):
             t = E.tone_plan(light(l_mid=float(mid), dark_grain=1.0), cleaned=False, washed=True)
             got.append((t["mid_after"] / mid, t.get("colour", 0.5)))
-        self.assertTrue(all(c == 0.93 for g, c in got if g < 1.95), got)
+        self.assertTrue(all(c == 0.93 for g, c in got if g < 2.001), got)
         self.assertTrue(all(c < 0.52 for g, c in got if g > 2.65), got)
-        self.assertTrue(any(g < 1.95 for g, c in got) and any(g > 2.65 for g, c in got), got)
+        self.assertTrue(any(g < 2.001 for g, c in got) and any(g > 2.65 for g, c in got), got)
         got.sort(); self.assertLess(max(abs(b[1] - a[1]) for a, b in zip(got, got[1:])), 0.1)
 
     def test_skin_in_lamplight_isnt_sunburnt(self):
