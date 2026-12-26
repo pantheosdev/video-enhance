@@ -140,8 +140,12 @@ class Estimate(unittest.TestCase):
         """At 10 to 15 pictures a second Apple's way tore a still title apart and arms shone through clothes."""
         from types import SimpleNamespace
         ask = lambda rate, faster=True: enhance.quick_motion(SimpleNamespace(faster=faster), rate)
-        self.assertEqual([ask(r) for r in (7.5, 10, 15, 20, 23.976, 25, 30)], [False] * 4 + [True] * 3)
-        self.assertFalse(ask(30, False))
+        here, missing = Path(__file__), Path(__file__).with_name("missing")
+        with mock.patch.object(enhance, "MOTION_BIN", here):            # a Mac that has it
+            self.assertEqual([ask(r) for r in (7.5, 10, 15, 20, 23.976, 25, 30)], [False] * 4 + [True] * 3)
+            self.assertFalse(ask(30, False))
+        with mock.patch.object(enhance, "MOTION_BIN", missing):         # one with an older macOS
+            self.assertFalse(ask(30))
 
     def test_estimate_allows_for_it(self):
         # Measured with exports of 92 frames made 186: 6.7 s at 1080p; 4K, 50 frames: 3.6 s

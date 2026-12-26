@@ -1,5 +1,6 @@
 """Soft video is measured from its own edges and its blur undone; sharp video is left alone. No AI and no graphics chip."""
-import os, subprocess, sys, unittest
+import contextlib, io, os, subprocess, sys, tempfile, unittest
+from unittest import mock
 from pathlib import Path
 import cv2, numpy as np
 sys.path.insert(0, os.environ.get("ENHANCE_ENGINE") or str(next(p for p in (Path(__file__).resolve().parents[1], Path(__file__).resolve().parents[1] / "video-enhance") if (p / "enhance.py").exists())))
@@ -38,6 +39,27 @@ class SoftVideo(unittest.TestCase):
         z = np.frombuffer(out, np.uint8).reshape(720, 1280).astype(np.float32); off = lambda v: float(((v - x) ** 2).mean())
         self.assertLess(off(z), 0.8 * off(y.astype(np.float32)))
         self.assertLess(abs(z.mean() - y.mean()), 0.6)
+
+    def test_dark_video_with_grain_is_not_sharpened(self):
+        """Compression smears its grain, so it reads as soft. Sharpened, the grain became white specks on everything dark."""
+        frame = cv2.GaussianBlur(scene(), (0, 0), 1.3).round().astype(np.uint8)
+        got, look, build = [], enhance.analyse_video, enhance.build_plan
+
+        def plan(*a, **k):
+            got.append(build(*a, **k))
+            return got[-1]
+        with tempfile.TemporaryDirectory() as d:
+            clip = Path(d) / "soft.mp4"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "1280x720", "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "16",
+                            "-pix_fmt", "yuv420p", str(clip)], input=b"".join(np.roll(frame, 2 * i, 1).tobytes() for i in range(20)), check=True)
+            for dark in ({}, {"dark_grain": 0.5}, {"dark_grain": 0.5, "l_lo": 0.02, "l_mid": 0.21, "l_hi": 0.45, "l_top": 0.45, "l_p90": 0.36}):
+                with mock.patch.object(enhance, "analyse_video", lambda *a, **k: {**look(*a, **k), **dark}), \
+                        mock.patch.object(enhance, "build_plan", plan), contextlib.redirect_stdout(io.StringIO()), contextlib.suppress(SystemExit):
+                    enhance.main(["--dry-run", str(clip)])
+        self.assertTrue(got[0]["unblur"])
+        self.assertEqual(got[1]["unblur"], got[0]["unblur"])        # daylight with a little grain in its shadows
+        self.assertTrue(got[2]["tone"])
+        self.assertIsNone(got[2]["unblur"])
 
 
 if __name__ == "__main__":

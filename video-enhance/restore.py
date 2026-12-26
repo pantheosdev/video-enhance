@@ -124,6 +124,28 @@ def keep_texture(np, cv2, noisy, clean, part):
     return clean + (noisy - clean) * (part * much)[..., None]
 
 
+def calm_specks(np, cv2, full, half, lift=1.0):
+    """Dark places only: where most of the fine detail left after the full-size clean-up is missing from the half-size one, it is specks.
+    full: the cleaned frame. half: the same frame cleaned at half size. The network takes coarse, squeezed grain for texture;
+    at half size that grain is fine again and goes. Only as much of the half-size one is used as the place needs.
+    lift: how much brighter the video ends up. What counts as dark is judged by that, not by the dim picture as filmed."""
+    light = np.array([0.2126, 0.7152, 0.0722], np.float32)
+    h, w = full.shape[:2]
+    half = cv2.resize(half, (w, h), interpolation=cv2.INTER_CUBIC)
+
+    def soft(z, s):
+        return cv2.GaussianBlur(z, (0, 0), s)
+    seen = half @ light * lift
+    dark = np.clip((0.40 - soft(seen, 6)) / 0.20, 0, 1)
+    if not dark.any():
+        return full
+    extra = (full - half) @ light * lift
+    middle = seen - soft(seen, 4)
+    ratio = np.sqrt(soft(extra * extra, 3)) / (np.sqrt(soft(middle * middle, 4.5)) + 0.004)
+    part = soft((np.clip((ratio - 0.6) / 0.8, 0, 1) * dark).astype(np.float32), 1.5)
+    return full + (half - full) * part[..., None]
+
+
 def clean_shadow_chroma(np, cv2, rgb, strength):
     """Reduce chroma speckling before denoising and lifting the picture."""
     ycc = cv2.cvtColor(rgb, cv2.COLOR_RGB2YCrCb)
@@ -522,7 +544,19 @@ def main(argv=None, models=None, on_clean=None):
                             net.to(device)
                         y = clean(torch, net, x, tile, 32)
                     y = y.clamp_(0, 1)
+                specks = None
+                if t and t.get("specks") and not args.half_size and min(x.shape[2:]) >= 128:
+                    small = torch.nn.functional.interpolate(x, scale_factor=0.5, mode="area")
+                    with torch.no_grad():
+                        if net_half is not None:
+                            specks = run_tiled(torch, net_half, small.half().contiguous(memory_format=layout), tile, 32).float()
+                        if specks is None or not torch.isfinite(specks).all():
+                            net.to(device)
+                            specks = run_tiled(torch, net, small, tile, 32)
+                    specks = specks.clamp(0, 1).squeeze(0).permute(1, 2, 0).float().cpu().numpy()
                 y = y.squeeze(0).permute(1, 2, 0).float().cpu().numpy()
+                if specks is not None:
+                    y = calm_specks(np, cv2, y / even, specks / even, t["specks"]) * even
                 if even > 1:            # lamps that were cut off there come from the frame itself
                     lamp = np.clip((rgb.max(axis=2, keepdims=True) * even - 0.9) / 0.1, 0, 1)
                     y = y / even * (1 - lamp) + rgb * lamp

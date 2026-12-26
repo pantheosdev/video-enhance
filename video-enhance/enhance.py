@@ -543,6 +543,48 @@ def film_cadence(src, video_map, start, dur, vs):
     return True
 
 
+def uneven_rhythm(src, video_map, start, dur, vs):
+    """20, 24 or 25 pictures a second stored at 30 by showing every second, fourth or fifth one twice: the movement stops
+    for a moment again and again. How many stored pictures make one round (3, 5 or 6), or 0. The whole video has to be like
+    that, since one picture of every round is left out. Nothing is said by scenes that hardly move, nor by drawings that
+    stand still for several pictures."""
+    np = np_mod()
+
+    def rounds(at, length):
+        w, h = 160, 96
+        cmd = ["ffmpeg", "-v", "error", *apple_decoder(vs), *seek_to(at), "-i", str(src), "-t", f"{length:.3f}", "-map", video_map,
+               "-vf", f"scale={w}:{h}:flags=area,format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+        change, prev = [], None
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            while len(raw := proc.stdout.read(w * h)) == w * h:
+                cur = np.frombuffer(raw, np.uint8).astype(np.int16)
+                if prev is not None:
+                    change.append(float(np.abs(cur - prev).mean()))
+                prev = cur
+        change = np.array(change)
+        for every in (3, 5, 6):
+            whole = change[:len(change) // every * every].reshape(-1, every)
+            low = np.sort(whole, axis=1)
+            moves = low[:, 1] > 0.15                # everything else in this round is a new picture
+            if moves.sum() < max(8, 0.2 * len(whole)):
+                continue
+            trace = low[:, 0] / np.maximum(low[:, 1], 0.01)      # strong compression changes a copy a little too
+            at_place = whole.argmin(1)
+            steady = np.append(at_place[1:] == at_place[:-1], True) | np.append(True, at_place[1:] == at_place[:-1])
+            wrong = moves & ~((trace < 0.6) & steady)
+            if np.median(trace[moves]) < 0.25 and wrong.sum() <= max(1, 0.03 * len(wrong)) and not (wrong[1:] & wrong[:-1]).any():
+                return every
+        return 0
+    rate = frac(vs.get("r_frame_rate"), "0")
+    if not Fraction(29) < rate < Fraction(31) or dur < 1.2:
+        return 0
+    if dur > 20:                                    # a short look first: nearly every video ends here
+        looks = {rounds(start + dur * f, 5.0) for f in (.15, .5, .8)} - {0}
+        if len(looks) != 1:
+            return 0
+    return rounds(start, dur)
+
+
 FILM_VF = "fieldmatch=order={parity}:combmatch=full,yadif=deint=interlaced,decimate"
 
 
@@ -727,6 +769,9 @@ def analyse_video(src, info, vs, window, args):
     else:
         rate = snap_rate(rate)
     a["src_fps"] = str(rate)
+    # "keep" promises the file's own rate, an evidence copy every stored picture
+    a["pulled"] = (uneven_rhythm(src, video_map, start, dur, vs)
+                   if not (interlaced or a["vfr"] or args.evidence or args.fps == "keep") else 0)
 
     # Colour matrix of the source
     cs = (vs.get("color_space") or "").lower()
@@ -958,14 +1003,14 @@ def dark_zone_share(a, tone=None):
     return a.get("zone_share") or 0.0
 
 
-def lifted_grain(a, phases=None):
+def lifted_grain(a, phases=None, least=GRAIN_DARK, by=1.8):
     """Whether a dark video, or a dark part of it, has grain that brightening would turn into plain noise. In the dark
     it measures small; after the lift it is two to seven times stronger. phases: see light_phases."""
-    if a.get("dark_grain", 0.0) < GRAIN_DARK:
+    if a.get("dark_grain", 0.0) < least:
         return False
     for part in [dict(a, **{k: ph[k] for k in LIGHT_LEVELS if k in ph}) for ph in phases or []] or [a]:
         lift = tone_plan(part, auto_grain=False)
-        if lift and lift["mid_after"] >= 1.8 * lift["mid_before"]:
+        if lift and lift["mid_after"] >= by * lift["mid_before"]:
             return True
     return False
 
@@ -1094,6 +1139,8 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     if cleaned:
         if a.get("dark_grain", 0.0) >= GRAIN_DARK and mid_after >= 1.8 * mid:
             t["clean_at"] = round(min(2.0, max(1.0, 0.9 / white)), 3)
+        if a.get("dark_grain", 0.0) >= GRAIN_DARK / 2 and mid_after >= 1.5 * mid:
+            t["specks"] = round(max(1.0, 1.25 / white), 3)      # see calm_specks in restore.py
     # Restrict extra grain cleanup to steep lifts of genuinely dark, noisy footage.
     # Ramp the strength so adjacent lighting phases do not get radically different treatment.
     noise = a.get("noise", 0.0)
@@ -1230,7 +1277,7 @@ def setting_suggestions(plan, args):
             hints.append(f"Automatic noise removal selects {level.capitalize()}. {reason}")
         else:
             hints.append(f"{verb} {level.capitalize()} for noise removal. {reason}")
-    if plan.get("interp") and not plan.get("slow"):
+    if plan.get("interp") and not plan.get("slow") and not plan["analysis"].get("pulled"):
         hints.append(f"Choose Keep original at {fmt_rate(frac(plan['base_fps']))} fps to skip frame-rate conversion "
                      "if you do not need a higher frame rate.")
     return hints[:3]
@@ -1443,6 +1490,9 @@ def build_plan(src, info, args, window):
     if a.get("film"):
         base = src_fps * 4 / 5
         notes.append(f"film stored as interlaced video → its {fmt_rate(base)} real pictures a second")
+    elif a.get("pulled"):
+        base = src_fps * (a["pulled"] - 1) / a["pulled"]
+        notes.append(f"every {a['pulled']}{'rd' if a['pulled'] == 3 else 'th'} picture is only a copy → its {fmt_rate(base)} real pictures a second")
     elif a["interlaced"]:
         # Each field becomes a frame: true, smooth motion straight from the source.
         bwdif_mode = ("send_frame" if want in ("25", "30", "keep") and getattr(args, "slow", 1) == 1 else "send_field")
@@ -1562,11 +1612,12 @@ def build_plan(src, info, args, window):
         if args.cleanup == "auto":
             strength, clean_level = (0.6, "light") if plan["rough"] else (None, "off")
     # Soft video: undo its blur first, by as much as it measures, then the full clean-up, which also takes away the
-    # compression marks this brings out. Grainy video is left alone: its clean-up sharpens by itself
+    # compression marks this brings out. Grainy video is left alone: its clean-up sharpens by itself. So is dark video with
+    # any grain that gets brightened: compression smears it until the video reads as soft, and sharpened it became white specks on everything dark
     soft = a.get("soft")
     plan["unblur"] = None
     if (soft and soft >= SOFT and args.cleanup == "auto" and args.sharpen == 0.3 and args.model in ("auto", "real", "video") and model != "rebuild"
-            and a.get("grain", 0.0) < GRAIN_LIGHT and (args.no_color or a["l_mid"] >= NIGHT) and have_filter("convolution")):
+            and a.get("grain", 0.0) < GRAIN_LIGHT and (args.no_color or a["l_mid"] >= NIGHT and not lifted_grain(a, phases, 0.15, 1.5)) and have_filter("convolution")):
         plan["unblur"] = round(math.sqrt(min(soft, 2.0) ** 2 - SHARP ** 2), 2)
         strength, clean_level = 1.0, "full"
     # The fixed sharpening helps where the clean-up leaves grainy video soft. Sharp video came up to 1.1 dB closer without it
@@ -1645,6 +1696,10 @@ def build_plan(src, info, args, window):
     # A preview is cut out of the middle: count frame slots from the cut point, so a camera
     # that only sends a picture every few slots doesn't make the preview start late
     fps_vf = f"fps={base}" + (f":start_time={window.get('v_lead', 0.0):.6f}" if window["limited"] else "")
+    if a.get("pulled"):
+        # Every stored picture in its slot, so that a gap in the times can't shift the rounds, then the copies out.
+        # (The usual step after that would lose the very last picture.)
+        fps_vf = f"{fps_vf.replace(f'fps={base}', f'fps={src_fps}')},decimate=cycle={a['pulled']}"
     pre.append(fps_vf)
     pre.append("setpts=N/FRAME_RATE/TB")
     # What decides which picture lands in each frame slot, to find frames the camera dropped
@@ -5429,6 +5484,8 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         done.append("deinterlaced")
     if a.get("film"):
         done.append("film pictures taken back out of interlaced video")
+    if a.get("pulled"):
+        done.append("copies left out that made the movement uneven")
     if plan.get("stab_detect") or "deshake=" in plan["pre_filters"]:
         done.append("stabilized")
     if not plan["ai_model"] and plan["src_size"] != plan["out_size"]:
