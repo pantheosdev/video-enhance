@@ -1140,6 +1140,10 @@ def automatic_cleanup(a, w, h, lifted=True, phases=None):
         return 1.0, "full"
     if clean_night(a, w, h):
         return 0.6, "light"
+    # Noisier than that and brightened, 720p and up: the light one left specks and blotches on skin and hair. Small
+    # video gained next to nothing, and one small sunset then came out far too bright (the full one allows more light)
+    if lifted and dark and not small and a["noise"] >= 1.2 and a.get("dark_grain", 0.0) >= GRAIN_DARK and tone_plan(a, auto_grain=False):
+        return 1.0, "full"
     # A low bit rate alone isn't damage: a still, clean scene needs very few bits
     if ((starved and (damage or small or dark)) or blk >= 2.2 or a["noise"] >= 3.5
             or (dark and ebpp is not None and ebpp < 0.12) or (small and ebpp is not None and ebpp < 0.10)):

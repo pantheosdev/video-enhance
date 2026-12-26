@@ -463,3 +463,7 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.40.0 build 59, 25 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.41.0 build 60, 25 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.

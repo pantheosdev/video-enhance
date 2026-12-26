@@ -74,6 +74,17 @@ class Noise(unittest.TestCase):
     def test_dark_grain_stays_light_when_nothing_is_brightened(self):
         self.assertEqual(self.level("night_kept", self.dark(5000, 8), crf=16, extra=("--no-color",)), "light")
 
+    def test_dim_noisy_video_that_is_brightened_a_little(self):
+        """The light clean-up left blotches on skin and hair."""
+        rule = lambda lifted=True, size=(1280, 720), **k: E.automatic_cleanup({"l_lo": .01, "l_mid": .27, "l_p90": .5, "l_hi": .6, "noise": 1.3, "dark_grain": 1.0, "grain": 0.0, "block": 1.0, "bpp": .3, "codec": "h264", **k}, *size, lifted)[1]
+        self.assertEqual(rule(), "full")
+        self.assertEqual(rule(noise=0.9), "light")                  # clean night video keeps its grass and hair
+        self.assertEqual(rule(dark_grain=0.3), "light")             # noise that is hardly there in the dark
+        self.assertEqual(rule(lifted=False), "light")
+        self.assertEqual(rule(size=(1920, 1080)), "full")
+        self.assertEqual(rule(size=(640, 360)), "light")            # gained nothing, and a sunset came out too bright
+        self.assertNotEqual(rule(l_mid=0.5, l_p90=0.8), "full")
+
     def test_a_clean_video_is_not_scrubbed(self):
         self.assertNotEqual(self.level("clean", lambda p: p, crf=6), "full")
 
