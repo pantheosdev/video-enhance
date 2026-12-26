@@ -2106,7 +2106,7 @@ class SteadyStopped(Exception):
     """Apple's noise filter gave up; the frames can still be combined without it."""
 
 
-def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0, area=None, calm=False):
+def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, steady=False, grain=0.0, area=None, calm=False, dark=False):
     """Combine frames: the lossless copy again, each frame averaged with its neighbours (combine.py).
     steady: then through Apple's noise filter, which takes out more of the flicker.
     area: (x, y, w, h) of the picture between black bars. Only that is combined: what is usual in a frame is read from
@@ -2157,7 +2157,7 @@ def combine_frames(prep, dest, size, fps, matrix_range, n_frames, repeats, stead
                 yield planes
         done = 0
         try:
-            for planes in combine.stream(frames(), repeats, grain, calm):
+            for planes in combine.stream(frames(), repeats, grain, calm, dark):
                 if inner:
                     mixed, planes = planes, whole.popleft()
                     for p, i, m in zip(planes, inner, mixed):
@@ -2995,6 +2995,12 @@ def png_size(path):
 
 
 MOTION_PIXELS = 1280 * 720 * 0.95   # below this RIFE was more accurate
+MOTION_RATE = 20      # up to this many pictures a second things move so far in between that Apple's way tears titles apart
+
+
+def quick_motion(args, base):
+    """Whether Faster makes the in-between frames Apple's way."""
+    return bool(getattr(args, "faster", False) and MOTION_BIN.exists() and float(base) > MOTION_RATE)
 RIFE_STEP = 64  # RIFE makes striped garbage when the width isn't a multiple of 32
 
 
@@ -3769,7 +3775,7 @@ def show_estimates(plan, window, base, out_fps, args, parent):
         # Measured: 0.48 s against 0.89 s for a 720p frame
         rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
         seconds -= UNITS_SAVE * rate * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
-    if getattr(args, "faster", False) and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS:
+    if quick_motion(args, base) and math.prod(plan["out_size"]) >= MOTION_PIXELS:
         n_out = float(out_fps) * duration * plan.get("slow", 1)
         seconds -= estimate_motion(plan, *plan["out_size"], n_out) - estimate_motion(plan, *plan["out_size"], n_out, True)
     if plan["faces"]:
@@ -4460,8 +4466,8 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         hints = setting_suggestions(plan, args)
         if getattr(args, "combine", False) and not plan.get("combine"):
             hints = [f"Combine frames has no effect here: {combine_problem(plan)}."] + hints[:2]
-        quick_motion = plan["interp"] and MOTION_BIN.exists() and math.prod(plan["out_size"]) >= MOTION_PIXELS
-        if (getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not quick_motion
+        brisk_motion = plan["interp"] and quick_motion(args, base) and math.prod(plan["out_size"]) >= MOTION_PIXELS
+        if (getattr(args, "faster", False) and not quick_clean(plan, args) and not plan["faces"] and not brisk_motion
                 and not light_upscale(plan, args)
                 and faster_problem(plan, args, True, both=quick_upscale(plan, args)) is not None):
             hints = ["Faster has no effect here: it needs noise removal, Repair faces, in-between frames"
@@ -4587,12 +4593,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                     # Not on dark video that is combined by itself: the filter smears dark things that move past each other
                     dim = plan.get("combine_grain") and not hasattr(args, "combine") and (plan.get("tone") or plan.get("tone_phases"))
                     state["steady"] = not state["done"] and not dim and can_steady(plan["src_size"])
+                if "dark_grain" not in state:        # as does one from before 1.43
+                    state["dark_grain"] = bool(not state["done"] and not plan.get("clean_night") and plan["cleanup"]["strength"]
+                                               and (plan.get("tone") or plan.get("tone_phases")))
                 try:
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, state["steady"], plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, state["steady"], plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")), dark=state["dark_grain"])
                 except SteadyStopped:
                     say("      The extra step against flicker stopped working, combining without it.")
                     state["steady"] = False
-                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, grain=plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")))
+                    combine_frames(prep, frames_from, plan["src_size"], base, a["range"], n_frames, state.get("combine_repeats") or repeats, grain=plan.get("combine_grain", 0.0), area=area, calm=bool(plan.get("clean_night")), dark=state["dark_grain"])
             except BaseException:
                 frames_from.unlink(missing_ok=True)
                 raise
@@ -4712,7 +4721,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         state["both_chips"] = bool(getattr(args, "faster", False) and state["units"] and not state["done"])
     # Apple's in-between frames. Saved once too: RIFE's look a little different.
     if "apple_motion" not in state:
-        state["apple_motion"] = bool(getattr(args, "faster", False) and not state["done"] and MOTION_BIN.exists())
+        state["apple_motion"] = quick_motion(args, base) and not state["done"]
     FALLBACK["apple_motion"] = state["apple_motion"]
     # RIFE 4.25 made these frames in 1.18 and 1.19, and a job begun then goes on with it. It loses small things that move
     # over a plain background, where 4.6 doesn't, so now it is only used on trial.

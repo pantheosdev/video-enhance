@@ -136,6 +136,13 @@ class AppleMotion(unittest.TestCase):
 
 
 class Estimate(unittest.TestCase):
+    def test_slow_video_keeps_rife(self):
+        """At 10 to 15 pictures a second Apple's way tore a still title apart and arms shone through clothes."""
+        from types import SimpleNamespace
+        ask = lambda rate, faster=True: enhance.quick_motion(SimpleNamespace(faster=faster), rate)
+        self.assertEqual([ask(r) for r in (7.5, 10, 15, 20, 23.976, 25, 30)], [False] * 4 + [True] * 3)
+        self.assertFalse(ask(30, False))
+
     def test_estimate_allows_for_it(self):
         # Measured with exports of 92 frames made 186: 6.7 s at 1080p; 4K, 50 frames: 3.6 s
         plan = {"interp": True}
@@ -157,11 +164,11 @@ class Export(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             src = root / "a.mp4"
-            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=15:d=4", "-c:v", "libx264",
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=4", "-c:v", "libx264",
                             "-crf", "18", "-pix_fmt", "yuv420p", str(src)], check=True)
 
             def export(out, stop=None):
-                p = subprocess.Popen([sys.executable, enhance.__file__, "--faster", "--fps", "30", "--res", "720", "--cleanup", "off",
+                p = subprocess.Popen([sys.executable, enhance.__file__, "--faster", "--fps", "50", "--res", "720", "--cleanup", "off",
                                       "--model", "lanczos", "--chunk-seconds", "1", "--out", str(root / out), str(src)],
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ)
                 text = ""
@@ -170,7 +177,7 @@ class Export(unittest.TestCase):
                     if stop and stop in line:
                         p.send_signal(2)
                 return p.wait(), text
-            dry = subprocess.run([sys.executable, enhance.__file__, "--dry-run", "--faster", "--fps", "30", "--res", "720",
+            dry = subprocess.run([sys.executable, enhance.__file__, "--dry-run", "--faster", "--fps", "50", "--res", "720",
                                   "--cleanup", "off", str(src)], capture_output=True, text=True).stdout
             self.assertIn("in-between frames", dry)
             self.assertNotIn("no effect", dry)

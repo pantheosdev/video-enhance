@@ -89,6 +89,39 @@ class Frames(unittest.TestCase):
         self.assertEqual([on(24, 12, 1920, 1080), on(24, 12, 2560, 1440), on(16, 10, 1920, 1080), on(8, 8, 1920, 1080), on(8, 8, 640, 360)],
                          [3, 2, 2, 1, 2])
 
+    def test_grainier_shadows_are_smoothed_where_things_move(self):
+        """The grain of the whole picture was too low for its shadows: dark specks on a cheek, light ones in black hair."""
+        rng = np.random.default_rng(5)
+        truth = np.full((360, 640), 90, np.float32)
+        truth[:, :320] = 40
+        amount = np.where(truth < 60, 5, 2)
+        left = np.full(truth.shape, 0.45, np.float32)
+        left[100:200, 60:200] = left[100:200, 400:540] = 1
+        five = [(truth + rng.normal(0, 1, truth.shape) * amount).astype(np.float32) for _ in range(5)]
+        own, mixed = five[0], np.where(left == 1, five[0], np.mean(five, 0)).astype(np.float32)
+        shade, light, calm = np.s_[110:190, 70:190], np.s_[110:190, 410:530], np.s_[220:340, 40:300]
+        before, after = combine.even_grain(own, mixed, left), combine.even_grain(own, mixed, left, True)
+        self.assertGreater(float((before - truth)[shade].std()), 3)
+        self.assertLess(float((after - truth)[shade].std()), 1.05 * float((after - truth)[calm].std()))
+        self.assertLess(float((after - truth)[light].std()), 1.2)
+        self.assertLess(error(after[calm], mixed[calm]), 0.01)       # what could be blended stays as it was
+
+    def test_dark_video_keeps_its_colour_planes(self):
+        """Smoothed, colour grain came out of the clean-up as blue and green stains in black hair."""
+        rng = np.random.default_rng(6)
+        frames = []
+        for i in range(5):
+            y = cv2.GaussianBlur(scene(1, w=640, h=360), (0, 0), 1)
+            y[100:200, 60 + 90 * i:160 + 90 * i] = 150         # too fast to be followed
+            u = np.full((180, 320), 128, np.float32)
+            u[50:100, 30 + 45 * i:80 + 45 * i] = 160
+            frames.append([p + rng.normal(0, 4, p.shape).astype(np.float32) for p in (y, u, u)])
+        with mock.patch.object(combine, "even_grain", wraps=combine.even_grain) as smooth:
+            list(combine.stream(iter(frames), grain=4.0, dark=True))
+            self.assertEqual({c.args[0].shape for c in smooth.call_args_list}, {(360, 640)})
+            list(combine.stream(iter(frames), grain=4.0))
+            self.assertEqual({c.args[0].shape for c in smooth.call_args_list}, {(360, 640), (180, 320)})
+
     def test_a_broken_frame_stops_it(self):
         with mock.patch.object(combine.Combiner, "combine", side_effect=ValueError("broken")), self.assertRaisesRegex(ValueError, "broken"):
             list(combine.stream(iter([noisy(scene(4)) for _ in range(6)])))

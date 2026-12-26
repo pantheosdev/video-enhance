@@ -22,6 +22,8 @@ BLUR = 1.5          # frames are compared slightly blurred, or the noise would h
 QUIET, NOISY = 1.0, 2.0     # below the first noise level frames stay untouched, above the second they combine fully
 REGION, SURE = 21, (0.3, 0.6)      # a pixel is blended if enough of what surrounds it can be
 EVEN, SMOOTH = 1.5, 3               # even_grain: what counts as grain rather than an edge, and how far it smooths
+EVEN_DARK, SMOOTH_DARK = 5.0, 5     # the same for video that is brightened after
+EVEN_FLAT, SMOOTH_FLAT = 3.0, 10    # and there for flat places, like sky
 STILL = 0.3         # calm: how many pixels of movement still count as none
 FAINT = 1.0         # calm: and this many levels of difference as flicker
 AREA = 4.0          # and once more over an area this wide
@@ -54,11 +56,13 @@ class Frame:
 class Combiner:
     """grain: the video's grain in 8-bit levels, as enhance.py measured it between frames. noise_level hardly sees
     grain that a camera, tape or codec has smeared, and without it such frames looked unrelated and were left alone.
+    dark: for video that is cleaned and then brightened (see even_grain).
     calm: for large night video, whose shadows flicker once they are brightened. Blends freely where nothing moves and
     strictly elsewhere. Apple's noise filter calms more, but blurred whatever moved fast (0.2 dB)."""
 
-    def __init__(self, grain=0.0, calm=False):
+    def __init__(self, grain=0.0, calm=False, dark=False):
         self.grain = grain
+        self.dark = dark
         self.calm = calm
         self.own = local()          # neighbours are lined up side by side, each thread with its own flow
         self.pool = ThreadPoolExecutor(2 * RADIUS * TOGETHER)
@@ -159,33 +163,64 @@ class Combiner:
                 squares[i] += t * t
         out = [t / w for t, w in zip(total, weights)]
         if self.grain and near:
-            out = [even_grain(p, o, np.sqrt(s) / w) for p, o, s, w in zip(here.planes, out, squares, weights)]
+            # In the dark only the brightness: smoothed colour grain stayed as faint blue and green stains in black hair
+            out = [o if self.dark and i else even_grain(p, o, np.sqrt(s) / w, self.dark)
+                   for i, (p, o, s, w) in enumerate(zip(here.planes, out, squares, weights))]
         return out
 
 
-def even_grain(own, mixed, left):
+def even_grain(own, mixed, left, dark=False):
     """left: how much of the grain is left at each point. Where nothing could be blended all of it is, in a picture that
     is otherwise nearly clean, and the clean-up takes it for texture: it drew cracks on a plain ribbon that swept past.
-    Those places are smoothed, except at edges, until they are as grainy as the rest."""
+    Those places are smoothed, except at edges, until they are as grainy as the rest.
+    dark: a camera's shadows are up to 1.5 times as grainy as its middle tones, and brightening shows it. With one grain
+    for the whole picture too much was left there: dark specks on a cheek that moved, light ones in black hair. So the
+    grain is read by brightness, and smoothed more. In daylight that only cost detail (0.1 dB)."""
     usual = float(np.median(left))
     if usual > 0.9:
         return mixed
     done = left <= usual * 1.05
     grain = 1.4826 * float(np.median(np.abs(own - mixed)[done])) / math.sqrt(max(1 - usual ** 2, 0.05))
-    r = (2 * SMOOTH + 1,) * 2
+    if dark:
+        grain = grain_by_light(own, mixed, done, usual, grain)
+    even, wide = (EVEN_DARK, SMOOTH_DARK) if dark else (EVEN, SMOOTH)
+    r = (2 * wide + 1,) * 2
     mean = cv2.boxFilter(mixed, -1, r)
     spread = np.maximum(cv2.boxFilter(mixed * mixed, -1, r) - mean * mean, 0)
     own_grain = (left * grain) ** 2
-    keep = np.maximum(spread - EVEN * own_grain, 0) / np.maximum(spread, 1e-3)     # an edge varies more than its grain
+    keep = np.maximum(spread - even * own_grain, 0) / np.maximum(spread, 1e-3)     # an edge varies more than its grain
     smooth = cv2.boxFilter(keep, -1, r) * mixed + cv2.boxFilter((1 - keep) * mean, -1, r)
+    if dark:        # what a small reach leaves in a flat sky looked like cracks to the clean-up
+        far = (2 * SMOOTH_FLAT + 1,) * 2
+        level = cv2.boxFilter(mixed, -1, far)
+        vary = np.maximum(cv2.boxFilter(mixed * mixed, -1, far) - level * level, 0)
+        some = np.maximum(vary - EVEN_FLAT * own_grain, 0) / np.maximum(vary, 1e-3)
+        some = cv2.boxFilter(np.minimum(2 * some, 1), -1, far)
+        smooth = some * smooth + cv2.boxFilter((1 - some) * level, -1, r)
     share = np.clip(1 - usual / left, 0, 1)
     return mixed + (smooth - mixed) * cv2.blur(share, (5, 5))
 
 
-def stream(frames, repeats=None, grain=0.0, calm=False):
+def grain_by_light(own, mixed, done, usual, grain):
+    """The grain at each point, from how grainy the blended places of the same brightness were."""
+    base = cv2.blur(mixed, (9, 9))
+    some = np.s_[::3, ::3]          # every ninth point says as much
+    seen = done[some]
+    shade, off = base[some][seen], np.abs(own[some] - mixed[some])[seen]
+    if len(shade) < 1000:
+        return grain
+    order = np.argsort(shade)
+    parts = np.array_split(order, 12)
+    light = [float(shade[p].mean()) for p in parts]
+    found = [1.4826 * float(np.median(off[p])) / math.sqrt(max(1 - usual ** 2, 0.05)) for p in parts]
+    table = np.interp(np.arange(256), light, found).astype(np.float32)
+    return table[np.clip(base + 0.5, 0, 255).astype(np.uint8)]
+
+
+def stream(frames, repeats=None, grain=0.0, calm=False, dark=False):
     """frames: an iterator of plane lists. repeats: '1' where a frame only repeats the one before it.
     Yields the combined planes in the same order. Repeats get the same result as the frame they repeat."""
-    work = Combiner(grain, calm)
+    work = Combiner(grain, calm, dark)
 
     def distinct():
         last = None
