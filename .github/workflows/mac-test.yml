@@ -20,14 +20,6 @@ jobs:
       - name: Nearly full disk, external drive, folder names and damaged sources
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: ENHANCE_TOOLS=~/video-enhance/tools ~/video-enhance/venv/bin/python tests/recovery_checks.py
-      - name: Slow processor, Faster clean-up and Combine frames
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: |
-          failed=""
-          for t in large_clean combine_frames stored_doubled uneven_rhythm dark_specks quick_clean face_source face_half faster_mode old_formats scene_changes apple_motion steady_frames scrolling matrix_units slow_motion prores light_noise second_review rebuild_mode black_bars quick_start newer_rife near_repeats more_tracks lighting seldom_used noise_level clean_edges worn_faces blend_grain weak_light colour_tags face_colour own_shapes softer_colours keep_texture combine_bars rebuild_mix wide_bars night_detail five_faces soft_video frozen_frames even_light lost_path; do
-            echo "== $t"; ENHANCE_TOOLS=~/video-enhance/tools ~/video-enhance/venv/bin/python tests/$t.py || failed="$failed $t"
-          done
-          if [ -n "$failed" ]; then echo "Failed:$failed"; exit 1; fi
       - name: Network drive, storage, source safety and the smaller checks
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: |
@@ -214,6 +206,23 @@ jobs:
           cd "$RUNNER_TEMP/t"; PY=~/video-enhance/venv/bin/python
           $PY "$GITHUB_WORKSPACE/tests/sheet.py" night 0.66 clean_a/0006.png "night cam.mp4" "night cam_enhanced.mp4" "night stab.mp4"
           $PY "$GITHUB_WORKSPACE/tests/sheet.py" day 0.66 clean_a/0006.png "day cam.mp4" "day cam_enhanced.mp4"
+  engine:
+    # On its own: together with the job above it can take longer than GitHub allows on a slow day
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install (same command the user runs)
+        id: install
+        run: bash video-enhance/install.sh < /dev/null
+      - name: Slow processor, Faster clean-up and Combine frames
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          failed=""
+          for t in large_clean combine_frames stored_doubled uneven_rhythm dark_specks quick_clean face_source face_half faster_mode old_formats scene_changes apple_motion steady_frames scrolling matrix_units slow_motion prores light_noise second_review rebuild_mode black_bars quick_start newer_rife near_repeats more_tracks lighting seldom_used noise_level clean_edges worn_faces blend_grain weak_light colour_tags face_colour own_shapes softer_colours keep_texture combine_bars rebuild_mix wide_bars night_detail five_faces soft_video frozen_frames even_light lost_path jumping; do
+            echo "== $t"; ENHANCE_TOOLS=~/video-enhance/tools ~/video-enhance/venv/bin/python tests/$t.py || failed="$failed $t"
+          done
+          if [ -n "$failed" ]; then echo "Failed:$failed"; exit 1; fi
   app:
     # The app needs macOS 26 or later
     runs-on: macos-26

@@ -499,3 +499,7 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.49.0 build 68, 26 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.50.0 build 69, 26 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.

@@ -83,5 +83,37 @@ class Night(unittest.TestCase):
         self.assertLess(abs(got["auto"][1] - got["full"][1]), 2)
 
 
+    def test_no_specks_where_it_is_plain(self):
+        """Squeezing hides the noise of dim video from the measurement. The light clean-up left it, and brightening showed it."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        d, rng, dark = Path(folder.name), np.random.default_rng(4), []
+        a, b, c, e = (read(CLIPS / f"{n}.mov", 640, 360, t, 30) for n, t in (("Newscast", 5), ("News", 6), ("PhotoAlbum", 4), ("Travel", 5)))
+        real = np.concatenate([np.concatenate([a, b], 2), np.concatenate([c, e], 2)], 1)
+        real = real.copy()
+        real[:, :, :640] = [cv2.GaussianBlur(f, (0, 0), 14)[:, :640] for f in real]          # plain on the left, detail on the right
+        for f in real:
+            x = ((f / 255.0) ** 2.2 * .07).astype(np.float32)
+            x += rng.normal(0, 1, x.shape).astype(np.float32) * np.sqrt(.0036 ** 2 + .0009 * x)
+            dark.append((np.clip(x, 0, 1) ** (1 / 2.2) * 255 + .5).astype(np.uint8))
+        src = d / "dim.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "1280x720", "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "26",
+                        "-pix_fmt", "yuv420p", str(src)], input=b"".join(f.tobytes() for f in dark), check=True)
+        rough = lambda p: np.sqrt(np.maximum(cv2.blur((p - cv2.GaussianBlur(p, (0, 0), 2.5)) ** 2, (16, 16)), 0))
+        got = {}
+        for name, options in (("auto", []), ("light", ["--cleanup", "light", "--combine"])):
+            out = d / f"{name}.mp4"
+            r = subprocess.run([sys.executable, "-W", "ignore", str(ROOT / "enhance.py"), "--overwrite", "--res", "720", "--fps", "keep", "--faster", *options,
+                                "--out", str(out), str(src)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout[-800:] + r.stderr[-800:])
+            left = []
+            for x in read(out, 1280, 720).astype(np.float32):
+                left.append(rough(x[..., 1])[40:320, 40:600].mean())
+            got[name] = float(np.mean(left))
+            self.assertIn("(light", r.stdout)               # it is this kind of dark video
+        print("specks in plain places: light %.2f, automatic %.2f" % (got["light"], got["auto"]), end=" ")
+        self.assertLess(got["auto"], got["light"] * .8)
+
+
 if __name__ == "__main__":
     unittest.main()

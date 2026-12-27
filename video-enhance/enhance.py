@@ -1036,6 +1036,7 @@ def faces_from_source(plan):
 
 
 EVEN_WHITE, EVEN_MID, EVEN_MOST = 0.09, 0.42, 0.55      # weak but even light: see tone_plan
+WEAK_EVEN = 0.38, 0.48       # how bright its white is in weak light: below it the middle tones need no lift of their own
 WEAK_TOP, WEAK_WHITE = (0.66, 0.76), 0.96      # nothing in the video is brighter than this; where its white then goes
 GLOW = 0.12, 0.20      # colour of the brightest tenth: below it something is white, above it nothing is
 
@@ -1059,10 +1060,11 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     # their originals; real night scenes have lamps or no white, and pictures without any grain are drawings.
     grain = a.get("dark_grain", 0.0)
     grainy = max(grain / 0.3, a.get("grain") or 0.0)
-    weak = (min(max((WEAK_TOP[1] - brightest) / (WEAK_TOP[1] - WEAK_TOP[0]), 0.0), 1.0) * white_seen
+    short = (min(max((WEAK_TOP[1] - brightest) / (WEAK_TOP[1] - WEAK_TOP[0]), 0.0), 1.0)
             * min(max(2 * grainy - 1, 0.0), 1.0)
             # Of a video in parts, only those about as light as the lightest: a lamp switched off stays seen
             * (min(max((hi / max(brightest, 1e-3) - 0.70) / 0.15, 0.0), 1.0) if a.get("parts") else 1.0))
+    weak = short * white_seen
     if (mid >= 0.35 or p90 >= LIT_P90[1]) and not weak:
         return None                          # not dark, or a lit scene with dark things in it
     # Only haze has no real black. Taking a little off where the blacks were fine left dark hair and clothes at three
@@ -1106,6 +1108,11 @@ def tone_plan(a, cleaned=False, auto_grain=True, washed=False):
     allow = target if mid < 0.18 else max(target, 0.42)
     allow += max(EVEN_MOST - allow, 0.0) * even * white_seen      # the most is for white things that came out grey
     allow += (1.0 - allow) * weak
+    # Weak light took the same share from everything, so white back at white puts the rest right as well. Lifted on top of
+    # that, middle tones came out up to 40% too bright. 260 such cases came 1.8 dB closer, 4 of them lost 1 to 4 and stay good.
+    # The same without anything white in it (sunsets, coloured walls): 133 cases 4.8 dB closer, 3 lost 1 to 4
+    # Up to this white only: cameras that darken the shadows themselves need the lift, and they leave white brighter
+    target -= max(target - m * top, 0.0) * short * min(max((WEAK_EVEN[1] - hi) / (WEAK_EVEN[1] - WEAK_EVEN[0]), 0.0), 1.0)
     if m * top >= target:                    # stretching alone is enough: no extra curve
         k = 0.0
         if m * top > allow:                  # too bright: lower the top instead of over-brightening
@@ -1988,6 +1995,11 @@ def build_plan(src, info, args, window):
             and (a.get("bpp") or 0) >= TEXTURE_BITS and a["noise"] >= TEXTURE_EVEN * a.get("grain", 0.0)
             and not (plan.get("tone") or plan.get("tone_phases") or plan.get("zones") or plan.get("shadow_grain"))):
         plan["texture"] = TEXTURE
+    # Dark video without much noise: squeezing hides its noise from the measurement, and the brightening then showed it as
+    # specks on skin and walls. The full clean-up where the picture is plain, the light one where it has texture: 40%
+    # fewer specks, and up to 0.3 dB closer in dim clips, at most 0.1 further in finely detailed ones (the full one: 0.4)
+    if plan["clean_night"] and math.prod(plan["src_size"]) < HALF_CLEAN_PIXELS:
+        plan["texture"], plan["night_texture"] = TEXTURE, True
     # Grainy video is combined without asking: 0.2 to 0.5 dB closer to the real picture. Since 1.30 with Faster too: leaving
     # it out was what cost Faster its quality there (0.6 to 1.0 dB), and it is still done in half the time
     if getattr(args, "combine", plan.get("rough") or plan["worn"] or plan["blend_only"] or plan["clean_night"]) and combine_problem(plan) is None:
@@ -3091,11 +3103,11 @@ def restore(indir, outdir, plan, tones=None, images=None, up=None, half=False, q
     c = plan["cleanup"]
     args = [RESTORE_SCRIPT, indir, outdir]
     if c["strength"]:
-        args += ["--weights", SCUNET_WEIGHTS, "--strength", f"{c['strength']:.2f}"]
+        args += ["--weights", SCUNET_WEIGHTS, "--strength", f"{1.0 if plan.get('night_texture') and not half else c['strength']:.2f}"]
         if half:
             args.append("--half-size")
         elif plan.get("texture"):
-            args += ["--texture", f"{plan['texture']:.2f}"]
+            args += ["--texture", f"{plan['texture']:.2f}"] + (["--night"] if plan.get("night_texture") else [])
         if quick:
             args.append("--quick")
             if one_pass:
@@ -5221,7 +5233,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 return True
             first, last = min(min([k0, *w]) for w, k0, *_ in stretches), max(s[2] for s in stretches)
             only = {"slots": [i - start for *_, lo, hi in stretches for i in range(lo, hi)], "own": own}
-        light = dict(plan, cleanup={"strength": 0.6, "level": "light"}, texture=None, rough=True, feed=mix_feed(plan))
+        light = dict(plan, cleanup={"strength": 0.6, "level": "light"}, texture=None, night_texture=None, rough=True, feed=mix_feed(plan))
         slots = range(first, last + 1)
         extract(frames_from, first, len(slots), base, a["matrix"], a["range"], tmp / "mix_in", window=state["window"] and state["window"][0],
                 deep=a.get("bits", 8) > 8 or frames_from != prep)

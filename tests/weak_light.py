@@ -26,7 +26,17 @@ class Curve(unittest.TestCase):
         for mid in (0.07, 0.10, 0.16):
             white, t = self.white(light(l_mid=mid))
             self.assertGreater(white, 0.8, mid)
-            self.assertTrue(0.36 <= t["mid_after"] <= max(0.45, 0.97 * mid / 0.24), t)
+            self.assertAlmostEqual(t["mid_after"], mid / 0.24 * 0.96, delta=0.03)
+
+    def test_middle_tones_come_back_with_the_white(self):
+        """They got a lift of their own on top and came out up to 40% brighter than in the original (260 dimmed scenes)."""
+        after = lambda **k: E.tone_plan(light(**k), cleaned=True)["mid_after"]
+        self.assertAlmostEqual(after(l_mid=0.094, l_p90=0.24, l_hi=0.289), 0.094 / 0.289 * 0.96, delta=0.02)      # it was 0.42
+        self.assertAlmostEqual(after(l_mid=0.094, l_p90=0.24, l_hi=0.289, l_glow=0.4), 0.094 / 0.289 * 0.92, delta=0.03)      # nothing white in it
+        self.assertGreater(after(l_mid=0.17, l_p90=0.38, l_hi=0.54), 0.36)        # a camera that darkens the shadows itself: still lifted
+        self.assertGreater(after(l_mid=0.094, l_p90=0.24, l_hi=0.289, l_top=0.9), 0.30)       # lamps in the night: as before
+        steps = [after(l_mid=0.12, l_p90=float(h) * .85, l_hi=float(h)) for h in np.linspace(0.30, 0.56, 105)]
+        self.assertLess(np.abs(np.diff(steps)).max(), 0.02)
 
     def test_only_weak_light_goes_all_the_way(self):
         """Dimmed copies of 209 scenes stayed too dark: the middle was held at 0.55, and from 0.35 nothing was done at all."""
@@ -97,7 +107,7 @@ class Curve(unittest.TestCase):
                 t = E.tone_plan(light(dark_grain=grain, l_top=0.74, parts=True), cleaned=cleaned, washed=True)
                 self.assertLessEqual(t["mid_after"], 0.321)
                 t = E.tone_plan(light(dark_grain=grain, l_top=0.26, parts=True), cleaned=cleaned, washed=True)
-                self.assertGreater(t["mid_after"], 0.36)            # dark all through: every part gets the fuller range
+                self.assertGreater(t["mid_after"], 0.34)            # dark all through: every part gets the fuller range
 
     def test_a_camera_that_smooths_its_grain_away(self):
         """Such video of weak, even light measures 0.1 to 0.5 and stayed dim, with grey for white."""
@@ -107,7 +117,7 @@ class Curve(unittest.TestCase):
                     a = light(dark_grain=grain)
                     t = E.tone_plan(a, cleaned=cleaned, washed=True)
                     self.assertGreater(float(restore.tone_lum(np, np.float32([a["l_hi"]]), t)[0]), 0.8)
-                    self.assertTrue(0.36 <= t["mid_after"] <= 0.56, t)
+                    self.assertTrue(0.34 <= t["mid_after"] <= 0.56, t)
 
     def test_no_jumps_with_little_grain(self):
         for cleaned in (True, False):

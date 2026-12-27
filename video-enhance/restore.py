@@ -121,17 +121,20 @@ def guided(cv2, I, p, r, eps):
     return cv2.boxFilter(a, -1, k) * I + cv2.boxFilter(b, -1, k)
 
 
-def keep_texture(np, cv2, noisy, clean, part):
+def keep_texture(np, cv2, noisy, clean, part, start=0.15, reach=0.4):
     """The full clean-up where the cleaned picture is smooth; where it has texture, `part` of what was taken away comes back.
-    The network wipes fine detail along with even grain, and grain hides in texture."""
+    The network wipes fine detail along with even grain, and grain hides in texture. start, reach: from how much texture, compared with the noise, and over what range."""
     size = max(noisy.shape[0] / 360, 0.5)
     light = np.array([0.2126, 0.7152, 0.0722], np.float32)
     seen, gone = clean @ light, (noisy - clean) @ light
     fine = seen - cv2.GaussianBlur(seen, (0, 0), 1.5 * size)
     texture = np.sqrt(cv2.GaussianBlur(fine * fine, (0, 0), 3 * size))
     noise = float(np.sqrt(np.percentile(cv2.GaussianBlur(gone * gone, (0, 0), 3 * size), 40)))
-    much = np.clip((texture / max(noise, 1e-5) - 0.15) / 0.4, 0, 1)
+    much = np.clip((texture / max(noise, 1e-5) - start) / reach, 0, 1)
     return clean + (noisy - clean) * (part * much)[..., None]
+
+
+NIGHT_TEXTURE = 0.5, 0.8        # keep_texture's start and reach for dark video
 
 
 def calm_specks(np, cv2, full, half, lift=1.0):
@@ -357,6 +360,7 @@ def main(argv=None, models=None, on_clean=None):
     ap.add_argument("outdir")
     ap.add_argument("--weights", help="SCUNet weights; leave out to skip AI clean-up")
     ap.add_argument("--strength", type=float, default=1.0, help="0-1, how much of the AI clean-up to use")
+    ap.add_argument("--night", action="store_true", help="with --texture: only what is clearly texture, dark video shows specks in faint one")
     ap.add_argument("--texture", type=float, default=0.0, help="0-1, with the full strength: how much stays where there is texture")
     ap.add_argument("--tone", help="JSON brightness curve worked out by enhance.py")
     ap.add_argument("--zones", help='JSON: lift dark zones, e.g. {"target":0.4,"amount":0.6,"max":3}')
@@ -585,7 +589,7 @@ def main(argv=None, models=None, on_clean=None):
                     lamp = np.clip((rgb.max(axis=2, keepdims=True) * even - 0.9) / 0.1, 0, 1)
                     y = y / even * (1 - lamp) + rgb * lamp
                 if args.texture > 0 and s >= 0.999:
-                    y = keep_texture(np, cv2, rgb, y, min(args.texture, 1.0))
+                    y = keep_texture(np, cv2, rgb, y, min(args.texture, 1.0), *(NIGHT_TEXTURE if args.night else ()))
                 rgb = y * s + rgb * (1.0 - s) if s < 0.999 else y
             if pending is not None:
                 pending.result()
