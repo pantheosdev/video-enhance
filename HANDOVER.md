@@ -759,3 +759,20 @@ Found by running the same six clips through 12 versions since the first one. Qua
   - Tested by itself it worked; in a whole export at 1080p it stopped with an error (the picture isn't a whole number of cells) and every lost frame quietly went the older way. Compare whole exports with the same settings, and read the job's log.
 - Looked at and left: soft daylight video takes twice as long since 1.39.0 because its blur is undone. Against sharp originals that is 0.9 to 2.3 dB closer, and without the clean-up behind it 0.6 to 2 dB of that is lost. The first comparison had an original that was soft itself, which rewards doing nothing.
 - The long tests run in a job of their own on GitHub (`engine`); together with the rest they passed the five hours on a slow machine.
+
+## 1.51.0 build 70, 28 December: a small model of its own does the clean-up and enlarging in one step
+
+Faster (on by default) hands noisy dark, soft and compressed video, the kinds that took longest, to one network trained for this program (`own.py`, 14.9 million weights) in place of the separate clean-up, unblurring and enlarging. All other video comes out as in 1.50.0. 14 of 41 test clips use it.
+
+- **What it does.** Five frames in, the middle one out, cleaned and at twice the size. Trained on REDS (CC BY 4.0, credited in THIRD-PARTY-NOTICES.md) with noise, squeezing, blur and changing ways of storing colour put on. Weights: `tools/own/own80.pth`, checked against `DIGEST` in own.py. They are NOT in this repository and nothing downloads them: an install without them uses the Faster of 1.50.0 (`own_export.py`, Fallback).
+- **What keeps the older Faster**, decided in `own_network`:
+  - clean video. The network sharpened things filmed out of focus (one clip 40.4 to 37.5 dB) and saved no time there.
+  - dim video with little noise (`clean_night`). It left more specks in plain places (0.90, limit of night_detail.py 0.81, older Faster 0.78, of 255; not visible, but the limit stands), and dark areas changed colour the most there.
+  - strong grain in good light, below 640x360, above 1920x1088, 10 bit, Rebuild mixed in, `--cleanup full` or `off`, an `--ai-mix` other than 1, under 16 GB of memory, Intel. The same if the model fails halfway; such an export doesn't begin combining frames when it is resumed.
+- **Speed** (exports by themselves, nothing else running): a dark, noisy 720p clip 137 to 34 s (4.0x), a soft 720p clip 85 to 29 s (2.9x), 1080p night market 101 to 42 s (2.4x), 1080p street at night with lost frames 143 to 90 s (1.6x; filling the frames takes the same time).
+- **Quality** against 1.50.0: 8 unseen scenes of these kinds, against the best quality of 1.50.0: 31.24 to 31.47 dB, structure 86.9 to 88.2 of 100, better in all 8; noisy ones level. Four clips with a known answer, against its Faster: soft 0.5 dB closer, three dark and noisy ones 0.15 to 0.3 dB further, structure 0.1 to 0.4 lower.
+- **Weak spots**: in the noisiest dark clips faces come out slightly smoother than with the older Faster, with a little more flicker. Large areas can still change colour a little (at most 6 of 255 in the two real clips that use it, older Faster 2).
+- **Half of the model's time went into evening out the brightness of its layers** (`Even`), more than into the convolutions: 52 of 118 ms a frame at 720p. A small Metal kernel does the same sums (`quick_even`): 72 ms, picture at most 0.25 of 255 different. It checks itself against the plain way when it starts and falls back to it.
+- 1080p that stays 1080p no longer becomes a 4K picture first (`own_size`): 269 to 175 ms a frame together with the kernel. Short videos go in about four parts, so saving one overlaps with working on the next.
+- Tests: own_net.py (no weights needed), own_export.py (whole exports; skipped without the weights).
+- Tried and left out: calming plain places after the network, so that dim video could use it too. Saving the video adds about 0.25 to what the test measures (the real picture itself: 0.74), and even the strongest setting stayed at 0.82.

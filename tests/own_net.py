@@ -1,0 +1,254 @@
+"""Faster's own network, without its weights: who gets it, what it sees, its quicker sums and its colours.
+
+A small network with chance weights stands in for the real one, so this also runs where the weights aren't installed.
+Whole exports are in own_export.py.
+"""
+import argparse
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE if (HERE / "enhance.py").exists() else HERE / "video-enhance"))
+import enhance
+import own
+import restore
+
+GPU = torch.backends.mps.is_available()
+
+
+def small(seed=1, half=True):
+    torch.manual_seed(seed)
+    net = own.network(16, (1, 1, 1)).eval()
+    with torch.no_grad():
+        net.o[1].weight.mul_(0.2)           # close to the video, as the real one is
+    return net.half().to("mps") if half else net
+
+
+def picture(h, w, seed):
+    rng = np.random.default_rng(seed)
+    x = cv2.GaussianBlur(rng.uniform(0, 255, (h, w, 3)).astype(np.float32), (0, 0), 3)
+    return np.clip((x - 127) * 6 + 110, 0, 255).round().astype(np.uint8)
+
+
+class Suitable(unittest.TestCase):
+    ARGS = dict(faster=True, evidence=False, ai_4x=False, ai_free=False, ai_mix=1, cleanup="auto", denoise="auto")
+
+    def setUp(self):
+        for target, name, value in ((enhance, "digest", lambda p: own.DIGEST), (enhance.platform, "machine", lambda: "arm64"),
+                                    (enhance.sys, "platform", "darwin"),
+                                    (enhance.subprocess, "check_output", lambda *a, **k: str(self.memory * 1024**3).encode())):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.memory = 16
+
+    def gets_it(self, args={}, **plan):
+        full = dict(src_size=[1280, 720], out_size=[2560, 1440], ai_model="realesrgan-x2plus", cleanup={"strength": 1.0}, analysis={"bits": 8})
+        return enhance.own_network({**full, **plan}, argparse.Namespace(**{**self.ARGS, **args}))
+
+    def test_who_gets_it(self):
+        for plan in ({}, dict(src_size=[640, 360]), dict(src_size=[1080, 1920]), dict(src_size=[1920, 1088]),
+                     dict(ai_model=None), dict(ai_model="realesrgan-x4plus"), dict(cleanup={"strength": 0.6}), dict(cleanup={"strength": None, "level": "light", "left": True}),
+                     dict(worn=True, tone={"k": 1})):
+            self.assertTrue(self.gets_it(**plan), plan)
+
+    def test_who_does_not(self):
+        for args in (dict(faster=False), dict(evidence=True), dict(ai_4x=True), dict(ai_free=True), dict(ai_mix=0.5),
+                     dict(cleanup="off"), dict(cleanup="full"), dict(combine=True), dict(denoise="strong")):
+            self.assertFalse(self.gets_it(args), args)
+        for plan in (dict(src_size=[320, 240]), dict(src_size=[3840, 2160]), dict(analysis={"bits": 10}), dict(mix=0.3), dict(worn=True),
+                     dict(ai_model="relayvsr"), dict(ai_model="realbasicvsr"), dict(cleanup={"strength": 0}), dict(cleanup={"strength": None}), dict(cleanup={"strength": 0.6}, clean_night=True),
+                     dict(ai_model=None, cleanup={"strength": 0})):
+            self.assertFalse(self.gets_it(**plan), plan)
+
+    def test_other_macs_and_files(self):
+        self.memory = 8
+        self.assertFalse(self.gets_it())
+        self.memory = 16
+        with mock.patch.object(enhance.platform, "machine", lambda: "x86_64"):
+            self.assertFalse(self.gets_it())
+        with mock.patch.object(enhance, "digest", lambda p: "something else"):
+            self.assertFalse(self.gets_it())
+        with mock.patch.object(enhance, "digest", mock.Mock(side_effect=FileNotFoundError)):       # weights not installed
+            self.assertFalse(self.gets_it())
+        with mock.patch.dict(sys.modules, {"own": None}):
+            self.assertFalse(self.gets_it())
+
+
+class Seen(unittest.TestCase):
+    def test_five_frames_inside_the_shot(self):
+        self.assertEqual(own.neighbours(5, -2, 11, []), [3, 4, 5, 6, 7])
+        self.assertEqual(own.neighbours(0, 0, 11, []), [0, 0, 0, 1, 2])
+        self.assertEqual(own.neighbours(0, -2, 11, []), [-2, -1, 0, 1, 2])
+        self.assertEqual(own.neighbours(4, 0, 11, [5]), [2, 3, 4, 4, 4])
+        self.assertEqual(own.neighbours(5, 0, 11, [5]), [5, 5, 5, 6, 7])
+        self.assertEqual(own.neighbours(0, -2, 3, [0]), [0, 0, 0, 1, 2])
+        self.assertEqual(own.neighbours(3, -2, 5, [4]), [1, 2, 3, 3, 3])
+
+    def test_light(self):
+        day = np.full((40, 60, 3), 240, np.uint8)
+        whole, dark = own.light_of([day])
+        self.assertEqual(whole, dark)
+        night = np.full((40, 60, 3), 20, np.uint8)
+        night[:4, :4] = 255
+        whole, dark = own.light_of([night])
+        self.assertGreater(whole, 0.95)
+        self.assertLess(dark, 0.2)
+        self.assertGreaterEqual(min(own.light_of([np.zeros((40, 60, 3), np.uint8)])), 0.05)
+
+
+class Sums(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(own.even_kernel.cache_clear)
+
+    @unittest.skipUnless(GPU, "needs the graphics chip")
+    def test_kernel_is_as_exact_as_the_usual_way(self):
+        kernel = own.even_kernel()
+        self.assertIsNotNone(kernel)
+        torch.manual_seed(5)
+        for c, h, w in ((80, 45, 83), (160, 1, 5), (320, 16, 16)):
+            for strength in (0.01, 1, 300):
+                x, k = (torch.randn(1, c, h, w) * strength).half(), torch.rand(1, c, 1, 1).half() + 0.5
+                exact = x.double() * torch.rsqrt(x.double().square().mean(1, keepdim=True) + 1e-3) * k.double()
+                usual = own.usual_even(x.to("mps"), k.to("mps")).cpu().double()
+                ours = own.quick_even(kernel, x.to("mps"), k.to("mps")).cpu().double()
+                self.assertLess(float((ours - exact).abs().max()), 1.05 * float((usual - exact).abs().max()) + 1e-4, (c, strength))
+
+    @unittest.skipUnless(GPU, "needs the graphics chip")
+    def test_parts_of_a_picture_lying_elsewhere_in_memory(self):
+        x = torch.randn(1, 24, 20, 30, device="mps").half()
+        w = torch.ones(1, 24, 1, 1, device="mps").half()
+        for v in (x[:, :, 3:17, 5:22], x.transpose(2, 3), x.to(memory_format=torch.channels_last)):
+            off = own.quick_even(own.even_kernel(), v, w).float() - own.usual_even(v, w).float()
+            self.assertLess(float(off.abs().max()), 0.01)
+
+    @unittest.skipUnless(GPU, "needs the graphics chip")
+    def test_usual_way_when_it_can_not(self):
+        net, x = small(), torch.rand(1, 15, 32, 40, device="mps").half()
+        with torch.inference_mode():
+            quick = net(x).float()
+            for source in ("nonsense", own._EVEN_SOURCE.replace("1e-3f", "1.0f")):      # can't be built, or other numbers
+                own.even_kernel.cache_clear()
+                with mock.patch.object(own, "_EVEN_SOURCE", source):
+                    self.assertIsNone(own.even_kernel())
+                    usual = net(x).float()
+                self.assertGreater(float((quick - usual).abs().max()), 0)
+                self.assertLess(float((quick - usual).abs().max()), 0.02)
+
+    def test_own_size_is_the_large_picture_averaged(self):
+        net = small(half=False)
+        x = torch.rand(1, 15, 48, 40)
+        with torch.no_grad():
+            large, same = net(x), net(x, own_size=True)
+        self.assertEqual(large.shape[2:], (96, 80))
+        self.assertEqual(same.shape[2:], (48, 40))
+        self.assertLess(float((F.avg_pool2d(large, 2) - same).abs().max()), 1e-5)
+
+
+class Colours(unittest.TestCase):
+    def test_large_areas_keep_the_videos_colour(self):
+        now = torch.full((1, 3, 72, 100), 0.3)
+        for times in (1, 2):
+            green = torch.full((1, 3, 72 * times, 100 * times), 0.3) + torch.tensor([-0.02, 0.04, -0.02]).view(1, 3, 1, 1)
+            fixed = green + own.colour_drift(torch, F, now, green)
+            self.assertLess(float((fixed - 0.3).abs().max()), 1e-5)
+            lighter = now.new_full((1, 3, 72 * times, 100 * times), 0.5)          # how light it is stays the network's
+            self.assertLess(float(own.colour_drift(torch, F, now, lighter).abs().max()), 1e-6)
+
+    def test_brightness_curve_is_the_clean_ups(self):
+        rgb = np.random.default_rng(3).uniform(0, 1, (40, 50, 3)).astype(np.float32) ** 2
+        for t in ({"black": 0.02, "white": 0.7, "k": 6.0}, {"black": 0.0, "white": 0.4, "k": 0.0, "sat": 1.1, "top": 0.9},
+                  {"black": 0.03, "white": 0.6, "k": 9.0, "toe": 1.5, "colour": 0.7, "vivid": 0.4, "shadow_grain": 0.5}):
+            ours = own.apply_tone(torch, torch.from_numpy(rgb.copy()).permute(2, 0, 1)[None], t)[0].permute(1, 2, 0).numpy()
+            self.assertLess(float(np.abs(ours - restore.apply_tone(np, rgb.copy(), t)).max()), 2e-3, t)
+
+
+@unittest.skipUnless(GPU, "needs the graphics chip")
+class Part(unittest.TestCase):
+    """One part of a video, as the image worker does it."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.count = 0
+
+    def part(self, frames, around={}, cuts=(), times=2, light=(0.9, 0.9), tone=None, extra=False, net=None, size=None):
+        self.count += 1
+        base = self.root / str(self.count)
+        for name, some in (("in", {f"{i:08d}": f for i, f in enumerate(frames, 1)}), ("around", around)):
+            (base / name).mkdir(parents=True)
+            for k, f in some.items():
+                cv2.imwrite(str(base / name / f"{k}.png"), f)
+        h, w = frames[0].shape[:2]
+        n = len(frames)
+        job = {"in": str(base / "in"), "around": str(base / "around"), "up": str(base / "up"), "clean": str(base / "clean") if extra else None,
+               "plain": str(base / "plain") if extra else None, "out": size or [times * w, times * h], "cuts": list(cuts),
+               "light": [list(light)] * n, "tones": [tone] * n, "zones": None}
+        with contextlib.redirect_stdout(io.StringIO()):
+            own.process([json.dumps(job)], {"own": net or small()})
+        read = lambda d: [cv2.imread(str(p)) for p in sorted((base / d).glob("*.png"))]
+        self.assertFalse(list(base.rglob("*.part")))
+        return (read("up"), read("clean"), read("plain")) if extra else read("up")
+
+    def test_sizes(self):
+        frames = [picture(74, 98, i) for i in range(3)]         # not in eights
+        for times in (1, 2):
+            up, clean, plain = self.part(frames, times=times, extra=True)
+            self.assertEqual([f.shape for f in up], [(74 * times, 98 * times, 3)] * 3)
+            for a, b, c in zip(up, clean, plain):
+                self.assertEqual(b.shape, frames[0].shape)
+                self.assertLess(np.abs(cv2.resize(a, (98, 74), interpolation=cv2.INTER_AREA).astype(int) - b).max(), 2)
+            for a, b in zip(plain, frames):
+                self.assertLess(np.abs(a.astype(int) - b).max(), 2)
+        self.assertEqual(self.part(frames, size=[148, 111])[0].shape, (111, 148, 3))
+        self.assertEqual(self.part(frames, size=[49, 37])[0].shape, (37, 49, 3))
+
+    def test_nothing_crosses_a_cut(self):
+        frames = [picture(64, 80, i) for i in range(9)]
+        others = [picture(64, 80, 100 + i) for i in range(5)] + frames[5:]
+        a, b = self.part(frames, cuts=[5]), self.part(others, cuts=[5])
+        for x, y in zip(a[5:], b[5:]):
+            np.testing.assert_array_equal(x, y)
+        without = self.part(frames), self.part(others)
+        self.assertTrue((without[0][5] != without[1][5]).any())         # and the test would notice
+
+    def test_parts_join_without_a_seam(self):
+        frames = [picture(64, 80, i) for i in range(9)]
+        whole = self.part(frames)
+        first = self.part(frames[:4], {"a1": frames[4], "a2": frames[5]})
+        second = self.part(frames[4:], {"b1": frames[3], "b2": frames[2]})
+        for x, y in zip(whole, first + second):
+            np.testing.assert_array_equal(x, y)
+
+    def test_lamps_at_night_get_a_second_look(self):
+        frames = [np.full((64, 96, 3), 20, np.uint8) for _ in range(3)]
+        for f in frames:
+            f[20:44, 30:60] = 250
+        for times in (1, 2):
+            out = self.part(frames, light=(1.0, 0.12), times=times)[1]
+            self.assertGreater(out[32 * times, 45 * times].min(), 225)      # one look would cut it off at 1.3 x 0.12
+            self.assertLess(out[5 * times, 5 * times].max(), 45)
+
+    def test_broken_numbers_are_not_saved(self):
+        net = small()
+        with torch.no_grad():
+            net.i.weight.fill_(float("nan"))
+        with self.assertRaises(RuntimeError):
+            self.part([picture(64, 80, 1)], net=net)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

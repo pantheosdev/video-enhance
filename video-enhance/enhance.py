@@ -16,6 +16,7 @@ import unicodedata
 import json
 import math
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -1902,6 +1903,7 @@ def build_plan(src, info, args, window):
             fix = (f"format=yuv444p10le,split[whole][part];[part]crop={cw}:{ch}:{x}:{y},{fix},format=yuv444p10le[clear];"
                    f"[whole][clear]overlay={x}:{y}:format=yuv444p10")
         pre.append(fix)
+        plan["unblur_filter"] = fix
     pre.append("format=yuv420p10le" if a.get("bits", 8) > 8 else "format=yuv420p")
     plan["pre_filters"] = ",".join(pre)
 
@@ -2813,7 +2815,9 @@ def bars_are_black(prep, size, window, rng):
     return good and p.returncode == 0 and seen > 0
 
 
-def extract(prep, start, count, fps, matrix, rng, outdir, deep=False, window=None):
+def extract(prep, start, count, fps, matrix, rng, outdir, deep=False, window=None, simple=False):
+    """simple: colours converted the plain way, as in the own network's training. It takes its cues from there: from
+    the finer conversion it brought back a third less detail."""
     outdir.mkdir(parents=True, exist_ok=True)
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-y"]
     if start > 0:
@@ -2822,7 +2826,7 @@ def extract(prep, start, count, fps, matrix, rng, outdir, deep=False, window=Non
     # first picture, so every part after the first started with a repeated frame
     cmd += ["-i", prep, "-frames:v", str(count), "-fps_mode", "passthrough", "-vf",
             ("crop={2}:{3}:{0}:{1}:exact=1,".format(*window) if window else "") +
-            f"scale=in_color_matrix={matrix}:in_range={rng}:flags=lanczos+accurate_rnd+full_chroma_int,format={'rgb48be' if deep else 'rgb24'}",
+            f"scale=in_color_matrix={matrix}:in_range={rng}:flags={'bicubic' if simple else 'lanczos+accurate_rnd+full_chroma_int'},format={'rgb48be' if deep else 'rgb24'}",
             "-compression_level", "1", "-start_number", "1", frame_path(outdir)]
     run(cmd, "Taking frames out of the video")
     got = count_files(outdir)
@@ -2866,6 +2870,9 @@ def image_worker_main():
         if stage == "faster":
             import faster
             faster.process(argv, restore, models)
+        elif stage == "own":
+            import own
+            own.process(argv, models)
         elif stage == "rebuild":
             import rebuild
             rebuild.process(argv, models)
@@ -3931,6 +3938,7 @@ EST_CLEANUP, EST_X2, EST_X4, EST_ENCODE = 1.0, 1.05, 4.6, 0.012
 EST_COMBINE = 0.2
 EST_REBUILD = 0.3      # per million pixels of its own 4x picture
 FASTER_HALF, FASTER_CLEAN = 0.88, 0.6   # share of the clean-up time Faster saves
+EST_OWN = 0.13          # Faster's own network, cleaning and enlarging together
 EST_LIGHT = 0.25        # Faster's lighter upscaler, for 2x and 4x: 0.18 to 0.21 s for a 720p frame
 UNITS_SAVE = 0.45       # share of the upscaling time the matrix units save
 
@@ -4164,6 +4172,9 @@ def new_plan(src, info, args, window):
         spare_silhouettes(plan, src, window)
     if much_lifted(plan) and not args.dry_run:
         ease_colours(plan, src, args, window)
+    if plan.get("unblur") and own_network(plan, args):
+        plan["pre_filters"] = plan["pre_filters"].replace(plan.pop("unblur_filter") + ",", "")
+        plan["unblur"] = None
     if not plan.get("unblur") and leave_noise(plan, args):
         plan["cleanup"] = {"strength": None, "level": plan["cleanup"]["level"], "left": True}
     return plan
@@ -4172,6 +4183,81 @@ def new_plan(src, info, args, window):
 def quick_clean(plan, args):
     """Faster mode: quicker noise removal, for any size."""
     return bool(getattr(args, "faster", False) and (plan.get("cleanup") or {}).get("strength"))
+
+
+def own_network(plan, args):
+    """Faster mode: this app's own network cleans and enlarges in one go (1.51), for the video whose clean-up took longest:
+    noisy dark, soft or squeezed. On 8 scenes of these kinds it had never seen it kept more of the real structure than the
+    standard way (88.2 of 100 against 86.9) and came 0.2 dB closer, at most 0.1 further. Clean video, dim video with little noise, strong
+    grain in good light (old film, tape), small and 10-bit video, and AI detail turned down keep the way they had."""
+    if (not getattr(args, "faster", False) or args.evidence or args.ai_4x or args.ai_free or args.ai_mix != 1 or args.cleanup in ("off", "full")
+            or plan.get("ai_model") not in ("realesrgan-x2plus", "realesrgan-x4plus", None) or hasattr(args, "combine") and args.combine
+            or not any((plan.get("cleanup") or {}).get(k) for k in ("strength", "left"))       # nothing to clean: it sharpened what was filmed out of focus, and saves no time
+            or plan.get("clean_night")      # dim and squeezed: up to a fifth more specks in plain places, and dark areas changed colour
+            or plan.get("worn") and not (plan.get("tone") or plan.get("tone_phases"))      # strong grain in good light: twice the flicker
+            or plan.get("mix") or plan["analysis"].get("bits", 8) > 8 or args.denoise not in ("auto", "off")):
+        return False
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return False
+    try:
+        import own
+        if not own.LEAST <= math.prod(plan["src_size"]) <= own.MOST or digest(own.WEIGHTS) != own.DIGEST:
+            return False
+        return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >= 16 * 1024**3
+    except (ImportError, OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def shot_lights(prep, size, n_frames, fps, cuts, color_range, area=None):
+    """How light each shot is, for the own network: [first frame, [whole, dark part]]. One value for a whole shot, so nothing pumps."""
+    import own
+    crop = "crop={2}:{3}:{0}:{1}:exact=1,".format(*area) if area else ""       # without black bars
+    w, h = area[2:] if area else size
+    small = min(1.0, 180 / min(w, h))
+    w, h = even(w * small), even(h * small)
+    starts, found = [0] + [c for c in cuts if 0 < c < n_frames], []
+    for a, b in zip(starts, starts[1:] + [n_frames]):
+        n = max(3, min(12, int((b - a) / float(fps))))
+        times = [(a + (b - a) * (k + 0.5) / n) / float(fps) for k in range(n)]
+        seen = []
+        for t in times:
+            p = subprocess.run(["ffmpeg", "-v", "error", *seek_to(t), "-i", str(prep), "-frames:v", "1", "-vf",
+                                f"{crop}scale={w}:{h}:in_range={color_range}:flags=area,format=rgb24", "-f", "rawvideo", "-"], capture_output=True)
+            if len(p.stdout) == w * h * 3:
+                seen.append(np_mod().frombuffer(p.stdout, np_mod().uint8).reshape(h, w, 3))
+        found.append([a, own.light_of(seen) if seen else [1.0, 1.0]])
+    return found
+
+
+def own_part(tmp, plan, state, ch, count, pos, head, tail, tones, faces, images):
+    """One part through the own network: frames in tmp/in, the result in tmp/up, already at the final size. The first
+    `head` and last `tail` frames only show it what comes before and after. False if it couldn't."""
+    files, around = frame_files(tmp / "in"), tmp / "around"
+    around.mkdir()
+    for i, f in enumerate(reversed(files[:head]), 1):
+        f.rename(around / f"b{i}.png")
+    for i, f in enumerate(files[len(files) - tail:] if tail else [], 1):
+        f.rename(around / f"a{i}.png")
+    for i, f in enumerate(files[head:len(files) - tail], 1):
+        f.rename(tmp / "in" / f"{i:08d}.png")
+    if pos is not None:
+        compact_frames(tmp / "in", pos)
+    slots = pos if pos is not None else list(range(count))
+    cuts = [next((i for i, q in enumerate(slots) if q >= c), len(slots)) for c in ch["cuts"]]
+    lights = [next(v for a, v in reversed(state["own_light"]) if a <= ch["start"] + q) for q in slots]
+    clean = tmp / ("clean" if faces else "none")
+    job = {"in": str(tmp / "in"), "around": str(around), "up": str(tmp / "up"), "clean": str(clean) if faces else None,
+           "plain": str(tmp / "plain") if faces else None, "out": list(plan["out_size"]), "cuts": cuts,
+           "light": lights, "tones": tones, "zones": plan.get("zones")}
+    log(f"\nown network: {len(slots)} frames, light {sorted(set(map(tuple, lights)))}, cuts {cuts}, around {head} and {tail}")
+    with open(LOG, "a") as lf:
+        done = images.run("own", [json.dumps(job)], lf, tmp / "up", len(slots))
+    remove_tree(around)
+    if not done:
+        for d in ("up", "clean", "plain"):
+            if (tmp / d).exists():
+                remove_tree(tmp / d)
+    return done
 
 
 def combine_problem(plan):
@@ -4202,7 +4288,16 @@ def show_estimates(plan, window, base, out_fps, args, parent):
     seconds = estimate_seconds(plan, window, *plan["out_size"], base, out_fps)
     if plan["ai_model"] == "relayvsr":
         args = argparse.Namespace(**{**vars(args), "faster": False})     # its own networks, Faster has nothing to change
-    if half_clean(plan, args):
+    if own_network(plan, args):
+        rate = {None: 0, "realesrgan-x4plus": EST_X4}.get(plan["ai_model"], EST_X2)
+        mp = math.prod(plan["src_size"]) / 1e6 * float(base) * duration
+        strong = bool((plan.get("cleanup") or {}).get("strength"))
+        seconds -= ((EST_CLEANUP if strong else 0) + (EST_COMBINE if plan.get("combine") else 0)
+                    + rate - EST_OWN) * mp
+        args = argparse.Namespace(**{**vars(args), "faster": False, "own": True})
+    if getattr(args, "own", False):
+        pass
+    elif half_clean(plan, args):
         # Measured with whole half-size frames: 33 s against 180 s of clean-up, then 30% less in one
         # pass and 24% less by windows
         seconds -= FASTER_HALF * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
@@ -4210,7 +4305,9 @@ def show_estimates(plan, window, base, out_fps, args, parent):
         # Measured: 1.24 s against 1.78 s for a 1080p frame, 0.59 s against 0.81 s at 720p, then 30%
         # less in one pass and 24% less by windows
         seconds -= FASTER_CLEAN * EST_CLEANUP * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
-    if light_upscale(plan, args):
+    if getattr(args, "own", False):
+        pass
+    elif light_upscale(plan, args):
         rate = EST_X4 if plan["ai_scale"] == 4 else EST_X2
         seconds -= (rate - EST_LIGHT) * math.prod(plan["src_size"]) / 1e6 * float(base) * duration
     elif getattr(args, "faster", False) and not half_clean(plan, args) and faster_problem(plan, args, True, both=quick_upscale(plan, args)) is None:
@@ -4846,11 +4943,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     cl = plan.get("cleanup") or {}
     bpp = a.get("bpp")
     squeeze = f", {bpp:.3f} bits per pixel" if bpp else ""
-    if plan.get("combine"):
+    if plan.get("combine") and not own_network(plan, args):
         step("each frame is combined with its neighbours first")
     if plan.get("unblur"):
         step(f"soft picture (blurred by about {plan['unblur']:.1f} pixels) → the blur is undone first")
-    if cl.get("strength"):
+    if own_network(plan, args) and not plan["ai_model"]:
+        step(f"Faster: its own network cleans the picture (noise {max(a['noise'], a.get('grain', 0.0)):.1f}{squeeze}), from five frames at a time")
+    elif own_network(plan, args):
+        step(f"Faster: one network cleans (noise {max(a['noise'], a.get('grain', 0.0)):.1f}{squeeze}) and enlarges in one go, from five frames at a time")
+    elif cl.get("strength"):
         step(f"AI clean-up of compression and noise: {cl['level']} (noise {max(a['noise'], a.get('grain', 0.0)):.1f}{squeeze})")
     elif cl.get("left"):
         step(f"light noise ({a['noise']:.1f}{squeeze}) → left to Faster's upscaler, which smooths it by itself")
@@ -4875,8 +4976,9 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         step("fixing " + ", ".join(plan["color"]))
     if plan["ai_model"]:
         kind = "video AI upscale, uses neighbouring frames" if plan["ai_model"] == "realbasicvsr" else "Rebuild" if plan["ai_model"] == "relayvsr" else "AI upscale"
-        step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({LIGHT_WEIGHTS.stem if light_upscale(plan, args) else plan['ai_model']})"
+        step(f"{kind} {plan['src_size'][0]}×{plan['src_size'][1]} → {W}×{H} ({'its own network' if own_network(plan, args) else LIGHT_WEIGHTS.stem if light_upscale(plan, args) else plan['ai_model']})"
              + ("; new detail over the video's own colours" if plan["ai_model"] == "relayvsr" else
+                "" if own_network(plan, args) else
                 "; AI draws freely (--ai-free)" if args.ai_free else "; partly kept to the video's own shapes and detail" if plan.get("ai_share") else
                 "; kept to the video's own shapes and detail"))
         if plan.get("mix"):
@@ -5036,6 +5138,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
     motion = bool(plan["interp"] or (plan.get("fill_gaps") and gaps))
     state["filled_gaps"] = bool(motion and gaps)
     frames_from = prep
+    if "own" not in state:
+        state["own"] = "chunks" not in state and not state["done"] and own_network(plan, args)
+    if state["own"] or "own_light" in state:        # also after it stopped working: no other look halfway
+        plan["combine"] = False         # it looks at the frames around each one itself
+    if state["own"]:
+        if "own_light" not in state:
+            state["light_cuts"] = scene_cuts(prep, base, n_frames)
+            state["own_light"] = shot_lights(prep, plan["src_size"], n_frames, base, state["light_cuts"], a["range"], a.get("area"))
+            save_state()
     if (plan.get("combine") and not hasattr(args, "combine") and not state["done"] and not state.get("combined_sha256")
             and combined_space(plan, base, window["dur"]) > free_or_endless(out.parent)):
         # Nobody asked for it, so a full disk doesn't stop the export
@@ -5076,11 +5187,13 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
             save_state()
     if "chunks" not in state:
         rebuilding = plan["ai_model"] == "relayvsr" or bool(plan.get("mix"))
-        needed = motion or plan["faces"] or rebuilding
+        needed = motion or plan["faces"] or rebuilding or state["own"]
         cuts = state["light_cuts"] if "light_cuts" in state else scene_cuts(prep, base, n_frames) if needed else []
-        if rebuilding:
+        if rebuilding or state["own"]:
             state["cuts"] = cuts
-        state["chunks"] = chunk_list(n_frames, base, ratio, cuts if needed else [], args.chunk_seconds, repeats)
+        # Its parts join without a seam. A short video in four of them is saved while the next one is made
+        seconds = min(args.chunk_seconds, max(2, n_frames / float(base) / 4)) if state["own"] else args.chunk_seconds
+        state["chunks"] = chunk_list(n_frames, base, ratio, cuts if needed else [], seconds, repeats)
         state["n_frames"] = n_frames
         save_state()
     chunks = state["chunks"]
@@ -5126,7 +5239,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         say("      Black bars: only the picture between them ({}×{}) is worked on.".format(*plan["src_size"]))
 
     # 2. Per-chunk AI work
-    say(f"\n  Step 2 of 4: processing {len(chunks)} part(s) of about {args.chunk_seconds} s each…")
+    say(f"\n  Step 2 of 4: processing {len(chunks)} part(s) of about {max(c['end'] - c['start'] for c in chunks) / float(base):.0f} s each…")
     remaining = pending_frames(chunks, state["done"])
     processing_time = 0.0
     processed = 0
@@ -5204,13 +5317,15 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
         # The first time at each size macOS needs about 20 seconds. Let that pass during the clean-up.
         subprocess.Popen([str(MOTION_BIN), "prepare", str(W), str(H)], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if half:
+    if state["own"]:
+        say(f"      Faster mode: one network cleans{' and enlarges' if plan['ai_model'] else ''}, from five frames at a time.")
+    elif half:
         say("      Faster mode: cleaning at half size, then putting fine detail back.")
     elif brisk:
         say("      Faster mode: quicker noise removal.")
     free = 1.0 if args.ai_free else ai_freedom(plan)
     # 4K leaves no memory for both networks at once
-    quick = (getattr(args, "faster", False) and plan["ai_model"] != "relayvsr" and not (half and pixels >= HALF_CLEAN_PIXELS)
+    quick = (getattr(args, "faster", False) and not state["own"] and plan["ai_model"] != "relayvsr" and not (half and pixels >= HALF_CLEAN_PIXELS)
              and not state.get("faster_failed"))
     if quick:
         shared = both_networks if state["both_chips"] else images
@@ -5291,12 +5406,18 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 import rebuild
                 first, last, stretches = rebuild.schedule(ch["start"], ch["start"] + count, state["cuts"], n_frames)
                 head, tail = ch["start"] - first, last + 1 - (ch["start"] + count)
+            elif state["own"]:
+                import own
+                shots, upto = [0, *state["cuts"], n_frames], ch["start"] + count
+                head = min(own.AROUND, ch["start"] - max(c for c in shots if c <= ch["start"]))
+                tail = min(own.AROUND, min(c for c in shots if c >= upto) - upto)
             need_restore = bool((plan.get("cleanup") or {}).get("strength") or plan.get("tone") or plan.get("zones"))
             # Face repair starts from the frames before AI clean-up, with the same brightness changes
             from_source = bool(plan["faces"] and state["face_source"] and plan["ai_model"]
                                and plan["ai_model"] not in VIDEO_MODELS and (plan.get("cleanup") or {}).get("strength"))
             extract(frames_from, ch["start"] - head, count + head + tail, base, a["matrix"], a["range"], tmp / "in", window=state["window"] and state["window"][0],
-                    deep=need_restore and (a.get("bits", 8) > 8 or frames_from != prep))   # only restore.py reads 16-bit frames
+                    deep=not state["own"] and need_restore and (a.get("bits", 8) > 8 or frames_from != prep),   # only restore.py reads 16-bit frames
+                    simple=state["own"])
             cur = tmp / "in"
             # Frames the camera only repeated: left out of the AI work (they'd cost time and
             # come out the same), and rebuilt at the end
@@ -5305,10 +5426,29 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 pos = [i for i in range(count) if i == 0 or repeats[ch["start"] + i] == "0"]
                 if len(pos) == count:
                     pos = None
-                else:
+                elif not state["own"]:
                     compact_frames(cur, pos)
+            if state["own"]:
+                tk = time.monotonic()
+                slots = [ch["start"] + q for q in (pos if pos is not None else range(count))]
+                ok = own_part(tmp, plan, state, ch, count, pos, head, tail, phase_tones(plan, slots, base, window["start"]), plan["faces"] and plan["ai_model"], both_networks)
+                head = tail = 0
+                timer.add("upscale", tk)
+                encoder.collect(wait=False)
+                if ok:
+                    state["own_used"] = True
+                else:
+                    say("      Faster mode had a problem. Using the standard way for the rest of this video…")
+                    state["own"], quick = False, False
+                    state["faster_failed"] = True
+                    save_state()
             real_n = n if pos is None else sum(1 for q in pos if q < n)
-            if need_restore or quick:
+            if state["own"]:
+                shutil.rmtree(tmp / "in", ignore_errors=True)
+                cur = tmp / "clean"
+                if not plan["ai_model"]:        # no enlarging: its picture made small again, already at the final size
+                    (tmp / "up").rename(cur)
+            elif need_restore or quick:
                 tones = shares = None
                 if plan.get("tone_phases"):
                     slots = ([ch["start"] + q for q in pos] if pos is not None
@@ -5347,7 +5487,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                 upscale_rebuild(cur, tmp / "up", plan, first, stretches, both_networks, args.ai_mix)
                 trim_frames(cur, head, tail)            # face repair looks at them too
                 fitted = True       # comes out at the final size
-            elif quick:
+            elif quick or state["own"]:
                 fitted = True       # already done during the clean-up
             elif plan["ai_model"]:
                 # Fit the network output on the CPU while the GPU starts the
@@ -5388,7 +5528,7 @@ def process_job(src, out, args, work, work_existed, worker, images, st, encoder)
                         save_state()
                         say("      Rebuild couldn't run (it needs up to 16 GB of memory). Going on without its part of the detail…")
                     timer.add("upscale", tk)
-            elif (W, H) != tuple(plan["src_size"]):
+            elif (W, H) != tuple(plan["src_size"]) and not state["own"]:
                 resize(cur, tmp / "sized", W, H)
                 shutil.rmtree(cur, ignore_errors=True)
                 cur = tmp / "sized"
@@ -5806,7 +5946,11 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         done.append("blur undone")
     if plan.get("combine"):
         done.append("frames combined with their neighbours")
-    if cl.get("left"):
+    if state.get("own_used"):
+        done.append(("cleaned and enlarged in one go" if plan["ai_model"] else "cleaned") + " by Faster's own network" + (" (partly: it stopped working on the way)" if state.get("faster_failed") else ""))
+    if state.get("own_used") and not state.get("faster_failed"):
+        cl = {}
+    elif cl.get("left"):
         done.append("light noise left to the upscaler, which smooths it by itself (Faster)")
     if cl.get("strength"):
         done.append(f"AI compression and noise clean-up ({cl['level']}{', at half size' if state.get('half_clean') else ', Faster' if state.get('quick_clean') else ''})")
@@ -5814,12 +5958,12 @@ def write_summary(src, out, info, plan, state, loud, window, took, overwrite, ve
         done.append("video AI upscale (RealBasicVSR)")
     elif plan["ai_model"] == "relayvsr":
         done.append("picture rebuilt by AI (RelayVSR), with invented detail")
-    elif plan["ai_model"]:
+    elif plan["ai_model"] and not (state.get("own_used") and not state.get("faster_failed")):
         m = LIGHT_WEIGHTS.stem if state.get("light") else plan["ai_model"]
         done.append("AI upscale (backup upscaler)" if FALLBACK["esr"] else
                     f"AI upscale ({m}, on the processor)" if FALLBACK["esr_cpu"] else
                     f"AI upscale ({ncnn_model(plan['ai_model']) if (m == 'realbasicvsr' or FALLBACK['esr_torch']) else m})")
-    if plan["ai_model"] and plan["ai_model"] != "relayvsr":
+    if plan["ai_model"] and plan["ai_model"] != "relayvsr" and not (state.get("own_used") and not state.get("faster_failed")):
         done[-1] += (", drawn freely" if state["key"]["opts"].get("ai_free")
                      else ", partly kept to the video's own shapes and detail" if plan.get("ai_share")
                      else ", kept to the video's own shapes and detail")
