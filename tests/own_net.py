@@ -303,7 +303,7 @@ class Part(unittest.TestCase):
         self.root = Path(folder.name)
         self.count = 0
 
-    def part(self, frames, around={}, cuts=(), times=2, light=(0.9, 0.9), tone=None, extra=False, net=None, size=None, night=False):
+    def part(self, frames, around={}, cuts=(), times=2, light=(0.9, 0.9), tone=None, extra=False, net=None, size=None, night=False, squares=False):
         self.count += 1
         base = self.root / str(self.count)
         for name, some in (("in", {f"{i:08d}": f for i, f in enumerate(frames, 1)}), ("around", around)):
@@ -314,7 +314,7 @@ class Part(unittest.TestCase):
         n = len(frames)
         job = {"in": str(base / "in"), "around": str(base / "around"), "up": str(base / "up"), "clean": str(base / "clean") if extra else None,
                "plain": str(base / "plain") if extra else None, "out": size or [times * w, times * h], "cuts": list(cuts),
-               "light": [list(light)] * n, "tones": [tone] * n, "zones": None, "night": night, "grid": [0, 0] if night else None}
+               "light": [list(light)] * n, "tones": [tone] * n, "zones": None, "night": night, "squares": squares, "grid": [0, 0] if night or squares else None}
         with contextlib.redirect_stdout(io.StringIO()):
             own.process([json.dumps(job)], {"own_dim" if night else "own": net or small()})
         read = lambda d: [cv2.imread(str(p)) for p in sorted((base / d).glob("*.png"))]
@@ -370,6 +370,39 @@ class Part(unittest.TestCase):
             with mock.patch.object(own, step, lambda torch, F, y, *more: (more[0] if step == "faint_detail" else y) * float("nan")):
                 with self.assertRaises(RuntimeError):
                     self.part([picture(64, 80, 1)], night=True)
+
+    def test_squares_melt_in_squeezed_dark_video_and_lighter_places_stay_to_the_bit(self):
+        rng = np.random.default_rng(6)
+        y = (6 + 3 * np.kron(rng.integers(0, 2, (24, 32)), np.ones((8, 8)))).astype(np.uint8)
+        y[:, 160:] = picture(192, 96, 3)[..., 0] // 2 + 60
+        frame = np.repeat(y[..., None], 3, 2)
+        same = lambda x, own_size: x[:, 6:9]             # a network that changes nothing: the squares come through it
+        before, after = (self.part([frame], times=1, net=same, squares=s)[0].astype(np.float32).mean(2) for s in (False, True))
+        self.assertGreater(before[:, :140].std(), 1.2)
+        self.assertLess(after[16:-16, 16:140].std(), 0.45 * before[16:-16, 16:140].std())
+        self.assertTrue(np.array_equal(before[:, 160:], after[:, 160:]))
+
+    def test_squares_that_come_and_go_do_not_flicker(self):
+        rng = np.random.default_rng(8)
+        frames = []
+        for _ in range(8):          # a step more or less in some squares, another choice in every frame
+            y = (7 + np.kron(rng.random((24, 32)) < 0.15, np.ones((8, 8)))).astype(np.uint8)
+            y[:, 160:] = rng.integers(60, 200, (192, 96))
+            frames.append(np.repeat(y[..., None], 3, 2))
+        same = lambda x, own_size: x[:, 6:9]
+        shown = lambda s: np.stack(self.part(frames, times=1, net=same, squares=s, tone=dict(black=0.0, white=0.7, k=9.0))).astype(np.float32).mean(3)
+        before, after = shown(False), shown(True)
+        with mock.patch.object(own, "settle", lambda torch, F, y, last: y):
+            loose = shown(True)
+        moves = lambda v: np.abs(np.diff(v[2:, 16:-16, 16:140], axis=0)).mean()
+        self.assertLess(moves(after), 0.6 * moves(loose))
+        self.assertTrue(np.array_equal(before[:, :, 160:], after[:, :, 160:]))
+
+    def test_which_dark_video_has_squares(self):
+        dark = dict(l_mid=0.02, block=2.4, bpp=0.016, codec="h264")
+        self.assertTrue(enhance.black_squares(dark))
+        for other in (dict(l_mid=0.35), dict(block=1.8), dict(bpp=0.2)):         # light, no blocks, well fed: as before
+            self.assertFalse(enhance.black_squares({**dark, **other}))
 
     def test_dim_video_goes_through_at_both_sizes(self):
         frames = [picture(74, 98, i) // 8 for i in range(4)]

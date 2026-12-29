@@ -807,3 +807,15 @@ Weak spots of 1.52.0 in dim video with little noise (`clean_night`): a faint fen
 - **Still weaker than the older Faster**: faint things in dim video with a moving camera (33.4 against 33.8 dB), and the very faintest slats where the video itself holds only squares.
 - Not changed, found on the way: dark video squeezed so hard that it isn't `clean_night` goes through the network without melt_steps, and a made-up night sky showed squares there which the older Faster didn't have.
 - Tests: own_net.py (Dim: fence, squares, enlarged, texture, noise, lamp, where squares begin; Part: broken numbers after the network, dim video at both sizes).
+
+## 1.53.1 build 73, 29 December: no more squares in the night sky of hard-squeezed video
+
+Found while making 1.53.0, on a made-up night sky; then checked on nine real night clips, each squeezed hard in four ways. It showed in one of them, clearly: a city at night with a nearly black sky, squares of green steps where the older Faster was smooth. There since 1.51.0.
+
+- **Cause**: dark video whose block score is 2.2 or more isn't `clean_night`, so it went through the network as any squeezed video, without `melt_steps`. The network keeps the flat squares such a sky is stored as, and brightening shows them.
+- **Fix**: `black_squares` in enhance.py (middle light below 0.30 and block score from 2.2) sets `plan["squares"]`; own.py then runs `settle` and `melt_steps`, both in the nearly black places only. Same weights: the dim ones melted no better here and kept less grass. Everything lighter comes out of the network's result to the bit.
+- **Results**, older Faster / 1.53.0 / 1.53.1. Squares in the real clip's dark places, worst spot (of 255): 0.92 / 1.91 / 1.46, 0.95 / 1.94 / 1.60, 1.00 / 1.35 / 1.15; most of what is left is the real fence. Made-up skies, plain sky only: 0.71 / 2.93 / 0.87. Flicker in the dark: 0.231 / 0.249 / 0.187, 0.167 / 0.184 / 0.153, 0.114 / 0.150 / 0.117. Without `settle` it had gone up by a fifth. Known-answer scenes: 25.45 / 25.52 / 25.44 dB, texture that is right 25.5 / 32.2 / 32.3 of 100.
+- **All other video is untouched**: 33 other hard-squeezed exports (dim, small, lighter, HEVC) and 13 clips with a moving camera came out identical to 1.53.0 in every frame.
+- **Speed**, only for this kind of video: 80 to 84 s for 7 seconds at 1080p (the older Faster about 115).
+- **Still weak**: fences and leaves one step lighter than such a sky come out soft and a little lumpy: the video itself holds only squares there. Street lights are a little more colourful than with the older Faster (also in 1.53.0).
+- Tests: own_net.py (squares melt, lighter places to the bit, no flicker, which video), own_export.py (NightSky: a whole export; steps of 12 with 1.53.0, 3 now).

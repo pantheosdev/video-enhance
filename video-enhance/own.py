@@ -303,7 +303,7 @@ def drawn(torch, F, lum, grid):
 
 
 def melt_steps(torch, F, y, times=1, grid=None):
-    """Dim, squeezed video holds its darkest places in a handful of brightness steps, stored as flat squares. The network keeps
+    """Dark, squeezed video holds its darkest places in a handful of brightness steps, stored as flat squares. The network keeps
     them, and lifting the light shows them as blocks in a night sky. Where it is nearly black, differences of a step or two over
     about 25 pixels of the video are smoothed away; anything stronger, and everything lighter, stays as it is. The last few steps
     above black go down softly: their colour is only rounding, and noise can't go below black, which had left them too light.
@@ -354,7 +354,7 @@ def settle(torch, F, y, before):
 def process(argv, models):
     """One part. job: in, around (folder with b1, b2 before and a1, a2 after; or None), clean, up, plain (or None), out size,
     cuts (frames of this part where a shot starts), light and tones (one per frame), zones, night (dim video with little noise),
-    grid (with night: see drawn)."""
+    squares (dark video squeezed into squares, too blocky for night), grid (with either: see drawn)."""
     import cv2
     import numpy as np
     import torch
@@ -435,7 +435,12 @@ def process(argv, models):
             if job.get("night"):
                 y = faint_detail(torch, F, [held[q] for q in places], y).clamp(0, 1)
                 calm = settle(torch, F, y, None if k in (job.get("cuts") or []) else calm)
-                y = melt_steps(torch, F, calm, times, job.get("grid"))
+                y = calm
+            elif job.get("squares"):        # only the nearly black places: the rest stays as in any squeezed video
+                calm = settle(torch, F, y, None if k in (job.get("cuts") or []) else calm)
+                y = torch.lerp(y, calm, nearly_black(y.mean(1, keepdim=True)))
+            if job.get("night") or job.get("squares"):
+                y = melt_steps(torch, F, y, times, job.get("grid"))
                 if not torch.isfinite(y).all().item():
                     raise RuntimeError("The steps after the network returned broken numbers")
             send("up", path.name, y, t, (W, H))

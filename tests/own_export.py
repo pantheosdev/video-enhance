@@ -137,6 +137,32 @@ class OwnSize(Base):
         self.near(src, self.root / "a_enhanced.mp4")
 
 
+class NightSky(Base):
+    def test_no_squares_in_the_sky_of_hard_squeezed_video(self):
+        """A street at night under a nearly black sky, squeezed until the sky is a handful of flat squares."""
+        w, h, rng = 1280, 720, np.random.default_rng(2)
+        y, x = np.mgrid[0:h, 0:w].astype(np.float32)
+        real = 1.2 + 5.5 * np.exp(-((x / w - 0.25) / 0.35) ** 2) * np.clip(y / h / 0.5, 0, 1) ** 1.5
+        street = scene(5, w, h)[..., 1] * 0.25
+        real[420:] = street[420:]
+        for i in range(6):
+            real[440:452, 90 + 200 * i:104 + 200 * i] = 235
+        src = self.root / "a.mp4"
+        p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}", "-r", "15", "-i", "-",
+                              "-vf", "format=yuv420p", "-c:v", "libx264", "-crf", "27", str(src)], stdin=subprocess.PIPE)
+        for _ in range(12):
+            p.stdin.write(np.clip(real + rng.normal(0, 0.6, (h, w)), 0, 255).round().astype(np.uint8).tobytes())
+        p.stdin.close()
+        self.assertEqual(p.wait(), 0)
+        text = self.export("--faster", "--res", "720", "--fps", "keep", src)
+        self.assertIn("Faster's own network", text)
+        self.assertIn("brightness lifted", text)
+        out = self.frames(self.root / "a_enhanced.mp4")[6].astype(np.float32)[8:400]
+        self.assertGreater(np.quantile(out, 0.9) - np.quantile(out, 0.1), 3, "the glow over the street is gone")
+        steps = max(np.quantile(np.abs(np.diff(out, axis=a)), 0.999) for a in (0, 1))
+        self.assertLess(steps, 5, "squares stand in the sky")
+
+
 class StopAndGoOn(Base):
     def test_same_result_after_a_stop(self):
         src = clip(self.root / "a.mp4", 36, cuts=(20,))

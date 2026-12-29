@@ -1209,6 +1209,12 @@ def clean_night(a, w, h):
     return a["l_mid"] < 0.30 and block_score(a) < 2.2 and (a["noise"] < 1.2 or texture)
 
 
+def black_squares(a):
+    """Dark video squeezed so hard that its nearly black places are flat squares. Too blocky for clean_night, so the own
+    network treats it as any squeezed video, and it keeps the squares: brightening showed them in night skies (since 1.51)."""
+    return a["l_mid"] < 0.30 and block_score(a) >= 2.2
+
+
 def automatic_cleanup(a, w, h, lifted=True, phases=None):
     """The automatic setting shared by processing and estimate guidance."""
     bpp = a.get("bpp")
@@ -1723,6 +1729,7 @@ def build_plan(src, info, args, window):
     # smaller video nothing certain: it was 0.3 dB closer in one scene and 0.6 further off in another
     plan["blend_only"] = bool(args.cleanup == "auto" and not strength and model != "rebuild" and max(plan["src_size"]) > 1000 and a.get("grain", 0.0) >= GRAIN_SEEN)
     plan["clean_night"] = bool(args.cleanup == "auto" and strength == 0.6 and model != "rebuild" and clean_night(a, w, h))
+    plan["squares"] = black_squares(a) and not plan["clean_night"]
     # The full clean-up leaves nothing for the extra care with dark, grainy shadows to do. That only took their colour:
     # without it 19 of 19 very dark, noisy clips came closer to the real scene (1 dB, 4 dB in the colours of dark places)
     thorough = strength == 1.0 and model != "rebuild"
@@ -4256,7 +4263,7 @@ def own_part(tmp, plan, state, ch, count, pos, head, tail, tones, faces, images)
     clean = tmp / ("clean" if faces else "none")
     job = {"in": str(tmp / "in"), "around": str(around), "up": str(tmp / "up"), "clean": str(clean) if faces else None,
            "plain": str(tmp / "plain") if faces else None, "out": list(plan["out_size"]), "cuts": cuts,
-           "light": lights, "tones": tones, "zones": plan.get("zones"), "night": bool(plan.get("clean_night")), "grid": stored_grid(plan, state["window"])}
+           "light": lights, "tones": tones, "zones": plan.get("zones"), "night": bool(plan.get("clean_night")), "squares": bool(plan.get("squares")), "grid": stored_grid(plan, state["window"])}
     log(f"\nown network: {len(slots)} frames, light {sorted(set(map(tuple, lights)))}, cuts {cuts}, around {head} and {tail}")
     with open(LOG, "a") as lf:
         done = images.run("own", [json.dumps(job)], lf, tmp / "up", len(slots))
