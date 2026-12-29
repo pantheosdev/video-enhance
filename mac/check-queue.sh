@@ -119,7 +119,9 @@ func interrupt(_ name:String) -> PendingExport {
     idle.output = folder.appendingPathComponent(name)
     idle.run()
     let began = Date().addingTimeInterval(20)
-    while hidden().count < idle.unfinished.count && idle.running && Date() < began { RunLoop.current.run(until:Date().addingTimeInterval(0.05)) }
+    // Not before the job wrote its first state: until then there is nothing to keep, and the engine takes its folder away
+    let begun = { hidden().filter { FileManager.default.fileExists(atPath:folder.appendingPathComponent($0 + "/state.json").path) }.count }
+    while begun() < idle.unfinished.count && idle.running && Date() < began { RunLoop.current.run(until:Date().addingTimeInterval(0.05)) }
     idle.stop()
     while idle.running { RunLoop.current.run(until:Date().addingTimeInterval(0.05)) }
     return PendingExport(idle)!

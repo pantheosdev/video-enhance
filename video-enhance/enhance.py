@@ -4229,6 +4229,14 @@ def shot_lights(prep, size, n_frames, fps, cuts, color_range, area=None):
     return found
 
 
+def stored_grid(plan, window):
+    """Where the squares of the stored video begin in the frames the own network gets: columns and rows cut off before them,
+    or None if the video was steadied or stretched first, and its squares no longer lie on every eighth line."""
+    if any(f in plan["pre_filters"] for f in ("scale=", "deshake=", "vidstabtransform=", "unsharp=", "perspective=")):
+        return None
+    return [int(v) % 8 for v in window[0][:2]] if window else [0, 0]
+
+
 def own_part(tmp, plan, state, ch, count, pos, head, tail, tones, faces, images):
     """One part through the own network: frames in tmp/in, the result in tmp/up, already at the final size. The first
     `head` and last `tail` frames only show it what comes before and after. False if it couldn't."""
@@ -4248,7 +4256,7 @@ def own_part(tmp, plan, state, ch, count, pos, head, tail, tones, faces, images)
     clean = tmp / ("clean" if faces else "none")
     job = {"in": str(tmp / "in"), "around": str(around), "up": str(tmp / "up"), "clean": str(clean) if faces else None,
            "plain": str(tmp / "plain") if faces else None, "out": list(plan["out_size"]), "cuts": cuts,
-           "light": lights, "tones": tones, "zones": plan.get("zones"), "night": bool(plan.get("clean_night"))}
+           "light": lights, "tones": tones, "zones": plan.get("zones"), "night": bool(plan.get("clean_night")), "grid": stored_grid(plan, state["window"])}
     log(f"\nown network: {len(slots)} frames, light {sorted(set(map(tuple, lights)))}, cuts {cuts}, around {head} and {tail}")
     with open(LOG, "a") as lf:
         done = images.run("own", [json.dumps(job)], lf, tmp / "up", len(slots))

@@ -790,3 +790,20 @@ Dim video with little noise (`clean_night`), squeezed hard or not, kept the olde
 - **Clean video still keeps the older way**: also the new weights sharpen what was filmed out of focus (face_good 40.4 to 39.7 dB), and there is no time to save.
 - The colour drift reported for 1.51.0 was measured against the app's own best quality. Against real pictures the network is as true as the older way; on black-and-white video it is the truer one.
 - Tests: own_net.py (Dim: steps, lamps, black, movers, fades; which weights), night_detail.py (limit unchanged; it accepts the network's own line in the plan).
+
+## 1.53.0 build 72, 29 December: faint things and grass in dim video come back
+
+Weak spots of 1.52.0 in dim video with little noise (`clean_night`): a faint fence at night and low-contrast grass came out weaker than with the older Faster. Same weights; only the steps after the network changed (own.py). All other video is untouched (six clips of other kinds compared with 1.52.0, every frame identical).
+
+- **Cause of the first**: `melt_steps`, which smooths stored squares in black skies, took a fence one to three steps lighter than the night for such squares, and dark grass too. Without it the network was better than the older way in everything but the sky.
+- **drawn**: squares have their edges on every eighth row and column of the stored video, real things anywhere. Only where edges lie between those lines, and not far fewer than on them, is something real drawn: there it stays, and slats are smoothed along their length only. `stored_grid` in enhance.py says where the squares begin (black bars cut off), or None after steadying or stretching: then melt_steps works as in 1.52.0. Made-up slats of ten sizes keep 66 to 99% of their contrast (25 to 30% before). Slats lying exactly on those lines can't be told from squares and stay weak.
+- **faint_detail**: a lawn's low-contrast texture was taken for noise. Where nothing moves, the average of the five input frames shows it with little noise; 40% of the difference goes back, not in plain places. In moving parts there was nothing to gain (measured), and nothing is added.
+- **settle** holds a little more (0.85, was 0.8; "still" up to 2 of 255, was 1.6): the texture that came back flickered. Flicker is now level with 1.52.0 or lower on most clips.
+- melt_steps' width follows the enlarging: at twice the size soft squares had stayed in the sky, also in 1.52.0.
+- After these steps broken numbers stop the part too (the root of a sum a hair below 0 had blackened half a picture while this was written; only the network's result was checked).
+- **Quality**, clips with a known answer, older Faster / 1.52.0 / 1.53.0. The three of 1.52.0: 30.77 / 30.42 / 30.62, 29.62 / 29.41 / 29.57, 31.65 / 31.37 / 31.57 dB. Scenes kept aside until the end, still camera: dim 30.44 / 30.60 / 30.82, very dark 26.14 / 26.14 / 26.80; moving camera: 28.56 / 28.55 / 28.55, 25.13 / 25.22 / 25.45. Faint things in nearly black places, still camera: 35.51 / 34.28 / 35.34 and 29.49 / 28.59 / 29.94. Lawn of a real security camera, faint texture that is right: 92.9 / 84.8 / 90.5 of 100.
+- Specks 0.78 (limit 0.81, unchanged; 1.52.0: 0.79).
+- **Speed**: 5 to 9% slower than 1.52.0: 720p made 1440p 44 to 48 s, 1080p security camera 46 to 49 s, short 1080p street 20 to 21 s. Still about 3 times as fast as 1.51.0.
+- **Still weaker than the older Faster**: faint things in dim video with a moving camera (33.4 against 33.8 dB), and the very faintest slats where the video itself holds only squares.
+- Not changed, found on the way: dark video squeezed so hard that it isn't `clean_night` goes through the network without melt_steps, and a made-up night sky showed squares there which the older Faster didn't have.
+- Tests: own_net.py (Dim: fence, squares, enlarged, texture, noise, lamp, where squares begin; Part: broken numbers after the network, dim video at both sizes).

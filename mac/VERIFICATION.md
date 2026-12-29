@@ -511,3 +511,10 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.52.0 build 71, 28 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.53.0 build 72, 29 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.
+The queue check pressed Stop as soon as an export's hidden folder appeared. Now and then that was before the export had
+stored anything, and the engine rightly removed the empty folder, which the check took for a fault. It now waits until
+the export has really begun (25 of 25 runs).

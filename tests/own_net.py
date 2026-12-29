@@ -136,6 +136,64 @@ class Dim(unittest.TestCase):
     def test_lighter_places_stay_to_the_bit(self):
         y = torch.rand(1, 3, 96, 128) * 0.5 + 0.2
         self.assertTrue(torch.equal(own.melt_steps(torch, F, y), y))
+        self.assertTrue(torch.equal(own.melt_steps(torch, F, y, 1, [0, 0]), y))
+
+    def night(self, shift=0):
+        """A nearly black sky stored in squares of eight, two steps apart, and beside it a fence of slats 19 pixels apart. Slats that
+        lie exactly on the squares' edges can't be told from them; these don't."""
+        rng = np.random.default_rng(6)
+        y = 8 + 2 * np.kron(rng.integers(0, 2, (25, 41)), np.ones((8, 8)))[:192, shift:320 + shift].astype(np.float32)
+        slats = 7 + 3 * ((np.arange(130) % 19) < 7).astype(np.float32)
+        y[:, 190:] = cv2.GaussianBlur(np.tile(slats, (192, 1)), (0, 0), .6)
+        return y
+
+    def test_a_faint_fence_stays_where_squares_melt(self):
+        contrast = lambda p: float(p.std())
+        fence, sky = np.s_[40:150, 215:300], np.s_[40:150, 30:140]
+        for shift in (0, 4):            # 4: a black bar of that width was cut off
+            y = self.night(shift)
+            out = own.melt_steps(torch, F, self.flat(y), 1, [shift, 0])[0, 0].numpy() * 255
+            self.assertGreater(contrast(out[fence]), 0.7 * contrast(y[fence]))
+            self.assertLess(contrast(out[sky]), 0.45 * contrast(y[sky]))
+        unknown = own.melt_steps(torch, F, self.flat(y), 1, None)[0, 0].numpy() * 255          # where the squares lie isn't known
+        self.assertLess(contrast(unknown[sky]), 0.45 * contrast(y[sky]))
+        self.assertLess(contrast(unknown[fence]), 0.4 * contrast(y[fence]))          # and the test would notice
+
+    def test_squares_melt_in_the_enlarged_picture_too(self):
+        y = self.night()
+        large = F.interpolate(self.flat(y), scale_factor=2, mode="bilinear")
+        out = F.avg_pool2d(own.melt_steps(torch, F, large, 2, [0, 0]), 2)[0, 0].numpy() * 255
+        self.assertLess(out[40:150, 30:140].std(), 0.45 * y[40:150, 30:140].std())
+        self.assertGreater(out[40:150, 215:300].std(), 0.65 * y[40:150, 215:300].std())
+
+    def test_faint_texture_comes_back_only_where_nothing_moves(self):
+        rng = np.random.default_rng(8)
+        lawn = 60 + 1.5 * cv2.GaussianBlur(rng.normal(0, 1, (160, 400)).astype(np.float32), (0, 0), 1.2) / .23
+        for times in (1, 2):
+            made = self.flat(60 + 0.5 * (lawn[:, :240] - 60))                   # half of it taken for noise
+            made = made if times == 1 else F.interpolate(made, scale_factor=2, mode="bilinear")
+            still = [self.flat(lawn[:, :240] + rng.normal(0, .8, (160, 240)).astype(np.float32)) for _ in range(5)]
+            moving = [self.flat(lawn[:, 9 * i:240 + 9 * i]) for i in range(5)]
+            left = lambda y: float(((y if times == 1 else F.avg_pool2d(y, 2))[0, 0, 20:140, 20:220].numpy() * 255 - lawn[20:140, 20:220]).std())
+            self.assertLess(left(own.faint_detail(torch, F, still, made)), 0.8 * left(made))
+            self.assertLess(float((own.faint_detail(torch, F, moving, made) - made).abs().mean()) * 255, 0.1)
+
+    def test_no_texture_is_made_of_noise_and_no_ring_around_a_lamp(self):
+        rng = np.random.default_rng(9)
+        plain = [self.flat(30 + rng.normal(0, 1, (120, 160)).astype(np.float32)) for _ in range(5)]
+        y = self.flat(np.full((120, 160), 30, np.float32))
+        self.assertLess(float((own.faint_detail(torch, F, plain, y) - y).abs().max()) * 255, 0.05)
+        seen, made = np.full((120, 160), 6, np.float32), np.full((120, 160), 6, np.float32)
+        seen[56:64, 76:84], made[56:64, 76:84] = 240, 40            # the network shows less light than there is
+        out = own.faint_detail(torch, F, [self.flat(seen)] * 5, self.flat(made))[0, 0].numpy() * 255
+        self.assertLess(np.abs(out - made).max(), 0.2)
+
+    def test_squares_that_moved_are_not_looked_for(self):
+        plan = dict(pre_filters="fps=30,setpts=N/FRAME_RATE/TB,format=yuv420p")
+        self.assertEqual(enhance.stored_grid(plan, None), [0, 0])
+        self.assertEqual(enhance.stored_grid(plan, [(140, 0, 1640, 1080), 1]), [4, 0])
+        for f in ("deshake=rx=32", "vidstabtransform=input=shake.trf", "scale=w='trunc(iw*sar/2)*2'"):
+            self.assertIsNone(enhance.stored_grid(dict(pre_filters=f"{f},format=yuv420p"), None))
 
     def test_black_goes_down_softly(self):
         y = self.flat(np.repeat(np.arange(0, 12, dtype=np.float32), 20)[None].repeat(96, 0))
@@ -245,7 +303,7 @@ class Part(unittest.TestCase):
         self.root = Path(folder.name)
         self.count = 0
 
-    def part(self, frames, around={}, cuts=(), times=2, light=(0.9, 0.9), tone=None, extra=False, net=None, size=None):
+    def part(self, frames, around={}, cuts=(), times=2, light=(0.9, 0.9), tone=None, extra=False, net=None, size=None, night=False):
         self.count += 1
         base = self.root / str(self.count)
         for name, some in (("in", {f"{i:08d}": f for i, f in enumerate(frames, 1)}), ("around", around)):
@@ -256,9 +314,9 @@ class Part(unittest.TestCase):
         n = len(frames)
         job = {"in": str(base / "in"), "around": str(base / "around"), "up": str(base / "up"), "clean": str(base / "clean") if extra else None,
                "plain": str(base / "plain") if extra else None, "out": size or [times * w, times * h], "cuts": list(cuts),
-               "light": [list(light)] * n, "tones": [tone] * n, "zones": None}
+               "light": [list(light)] * n, "tones": [tone] * n, "zones": None, "night": night, "grid": [0, 0] if night else None}
         with contextlib.redirect_stdout(io.StringIO()):
-            own.process([json.dumps(job)], {"own": net or small()})
+            own.process([json.dumps(job)], {"own_dim" if night else "own": net or small()})
         read = lambda d: [cv2.imread(str(p)) for p in sorted((base / d).glob("*.png"))]
         self.assertFalse(list(base.rglob("*.part")))
         return (read("up"), read("clean"), read("plain")) if extra else read("up")
@@ -308,6 +366,15 @@ class Part(unittest.TestCase):
             net.i.weight.fill_(float("nan"))
         with self.assertRaises(RuntimeError):
             self.part([picture(64, 80, 1)], net=net)
+        for step in ("faint_detail", "melt_steps"):         # nor when a step after the network makes them
+            with mock.patch.object(own, step, lambda torch, F, y, *more: (more[0] if step == "faint_detail" else y) * float("nan")):
+                with self.assertRaises(RuntimeError):
+                    self.part([picture(64, 80, 1)], night=True)
+
+    def test_dim_video_goes_through_at_both_sizes(self):
+        frames = [picture(74, 98, i) // 8 for i in range(4)]
+        for times in (1, 2):
+            self.assertEqual([f.shape for f in self.part(frames, times=times, night=True, light=(0.12, 0.12))], [(74 * times, 98 * times, 3)] * 4)
 
 
 if __name__ == "__main__":

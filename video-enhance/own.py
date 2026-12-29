@@ -3,7 +3,7 @@
 Trained for this app on the REDS videos (Nah et al., CC BY 4.0) with weak light, camera noise and compression laid
 over them. Called by enhance.py through the image worker, a part at a time. It looks at two frames before and after each
 one, never across a cut. The part's numbered frames are in job["in"], and the frames around the part in job["around"].
-Dim video with little noise has weights of its own (1.52), and two small steps after them: melt_steps and settle.
+Dim video with little noise has weights of its own (1.52), and three small steps after them: faint_detail, settle, melt_steps.
 
 Every place in the picture is brought to the same strength inside each block (Even). Earlier designs without it could
 feed themselves: patches of coloured garbage in 3% of the frames of a hard test. Done by the framework, that alone took
@@ -28,7 +28,9 @@ LEAST, MOST = 640 * 360, 1920 * 1088        # picture sizes it was tested on
 SHOWN, NIGHT = 0.6, 0.4         # night with lamps is shown to it brighter: see light_of
 DARKEST = 0.12
 STEP, DEEP, BLACK = 2.2 / 255, (14 / 255, 26 / 255), 4 / 255        # see melt_steps
-HOLD, STILL, SLIGHT = 0.8, 1.6 / 255, 0.35 / 255        # see settle
+DRAWN = 0.04 / 255, 0.12 / 255          # see drawn
+BACK, FAINT, TEXTURE = 0.4, 8 / 255, (0.12 / 255, 0.35 / 255)           # see faint_detail
+HOLD, STILL, SLIGHT = 0.85, 2 / 255, 0.35 / 255         # see settle
 WRITERS = 4
 
 _EVEN_SOURCE = """
@@ -234,26 +236,104 @@ def colour_drift(torch, F, now, y):
     return d[..., :y.shape[2], :y.shape[3]]
 
 
-def melt_steps(torch, F, y):
+def around_each(F, v, down, across=None):
+    """The mean over `down` rows and `across` columns on each side of every pixel."""
+    across = down if across is None else across
+    return F.avg_pool2d(F.pad(v, (across, across, down, down), "replicate"), (2 * down + 1, 2 * across + 1), 1)
+
+
+def cells(F, v, down, across=None):
+    """Every `down` rows and `across` columns averaged to one: what is wide and soft anyway is worked out on these."""
+    across = down if across is None else across
+    return F.avg_pool2d(F.pad(v, (0, -v.shape[3] % across, 0, -v.shape[2] % down), "replicate"), (down, across))
+
+
+def spread(F, v, like, down, across=None):
+    """Back from cells to the size of `like`, softly."""
+    v = F.interpolate(v, scale_factor=(down, down if across is None else across), mode="bilinear", align_corners=False)
+    return v[..., :like.shape[2], :like.shape[3]]
+
+
+def nearly_black(lum):
+    return ((DEEP[1] - lum) / (DEEP[1] - DEEP[0])).clamp(0, 1)
+
+
+def faint_detail(torch, F, five, y):
+    """Dim video: low-contrast texture (a lawn, bricks) that the network took for noise. Where nothing moves, the average of
+    the five frames it looked at shows it with much less noise, and a good part of what is missing goes back. Not where the
+    picture is plain: there the difference is noise and squares. five: oldest first, y is the middle one's result."""
+    five = torch.cat(five)
+    small = cells(F, five, 4)
+    apart = F.max_pool2d((small - small[2:3]).abs().amax(1, keepdim=True), 3, 1, 1)
+    same = torch.exp(-(apart / STILL) ** 2)             # 1 for the frame itself
+    still = same.mean(0, keepdim=True)
+    seen = (five.mean(1, keepdim=True) * spread(F, same, five, 4)).mean(0, keepdim=True) / spread(F, still, five, 4)
+    times = y.shape[2] // five.shape[2]
+    lum = (y if times == 1 else F.avg_pool2d(y, times)).mean(1, keepdim=True)
+    gone = seen - lum
+    gone = gone * (2 - gone.abs() / FAINT).clamp(0, 1)          # a lamp is no faint detail: it left a dark ring around it
+    gone = gone - spread(F, around_each(F, cells(F, gone, 4), 2), gone, 4)         # fine things only: light and colour of an area stay
+    fine = lum - around_each(F, around_each(F, lum, 2), 2)
+    texture = around_each(F, around_each(F, cells(F, fine * fine, 4), 2), 2).clamp(min=0).sqrt()        # the chip's sums can end a hair below 0
+    texture = ((texture - TEXTURE[0]) / (TEXTURE[1] - TEXTURE[0])).clamp(0, 1)
+    back = gone * spread(F, BACK * still ** 2 * texture, gone, 4)
+    return y + (back if times == 1 else F.interpolate(back, scale_factor=times, mode="bilinear", align_corners=False))
+
+
+def drawn(torch, F, lum, grid):
+    """Where something real is drawn in the nearly black places, 0 to 1, in cells of four: with edges that stand (slats,
+    trunks), and with edges that lie. Squeezing leaves squares whose edges lie on every eighth row and column of the video;
+    real things have edges anywhere. So only edges between those lines count, and only where they aren't far fewer than the
+    ones on the lines. lum: at the video's own size; grid: how many columns and rows were cut off before the first ones."""
+    dark, found = nearly_black(lum), []
+    for way, at in ((3, grid[0]), (2, grid[1])):
+        stands, long = way == 3, lum.shape[way]
+        soft = around_each(F, lum, 1, 0) if stands else around_each(F, lum, 0, 1)
+        edge = (soft.narrow(way, 1, long - 1) - soft.narrow(way, 0, long - 1)).abs().clamp(max=3 / 255)
+        edge = F.pad(edge, (1, 0, 0, 0) if stands else (0, 0, 1, 0)) * dark
+        place = (torch.arange(long, device=lum.device) + at) % 8           # 0: the first column or row of a square
+
+        def mean(where):
+            here = where.to(lum.dtype).view((1, 1, 1, -1) if stands else (1, 1, -1, 1))
+            wide = lambda v: around_each(F, cells(F, v * here, 4), *((6, 3) if stands else (3, 6)))
+            return wide(edge) / wide(dark).clamp(min=0.02)
+        between, on = mean((place >= 3) & (place <= 5)), mean((place <= 1) | (place == 7))
+        found.append(((between - DRAWN[0]) / (DRAWN[1] - DRAWN[0])).clamp(0, 1) * ((between / on.clamp(min=1e-5) - 0.3) / 0.3).clamp(0, 1))
+    return found
+
+
+def melt_steps(torch, F, y, times=1, grid=None):
     """Dim, squeezed video holds its darkest places in a handful of brightness steps, stored as flat squares. The network keeps
-    them, and lifting the light shows them as blocks in a night sky. Where it is nearly black, differences of a step or two
-    over about 25 pixels are smoothed away; anything stronger, and everything lighter, stays as it is. The last few steps
-    above black go down softly: their colour is only rounding, and noise can't go below black, which had left them too light."""
+    them, and lifting the light shows them as blocks in a night sky. Where it is nearly black, differences of a step or two over
+    about 25 pixels of the video are smoothed away; anything stronger, and everything lighter, stays as it is. The last few steps
+    above black go down softly: their colour is only rounding, and noise can't go below black, which had left them too light.
+    Real faint things (a fence at night, dark grass) are spared, and slats are smoothed along their length only. times: how
+    much larger y is than the video. grid: see drawn; None where the video's squares can't be told from real things."""
     lum = y.mean(1, keepdim=True)
-    dark = ((DEEP[1] - lum) / (DEEP[1] - DEEP[0])).clamp(0, 1)
+    dark = nearly_black(lum)
     if dark.amax().item() == 0:
         return y
-    n = 12 * max(1, round(min(y.shape[2:]) / 1080))
-    def mean(v):
-        return F.avg_pool2d(F.pad(v, (n, n, n, n), "replicate"), 2 * n + 1, 1)
-    share = mean(dark).clamp(min=1e-3)              # lamps and lit things don't count, or each would get a ring
-    def near(v):
-        return mean(v * dark) / share
-    m = near(lum)
-    var = (near(lum * lum) - m * m).clamp(min=0)
-    keep = near(var / (var + STEP ** 2))            # 1 where something real is drawn
-    y = y + (near(near(y)) - y) * (1 - keep) * dark
-    return y * (y.mean(1, keepdim=True) / BLACK).clamp(0, 1)
+    n = 4 * times
+    share = cells(F, dark, n)           # lamps and lit things don't count, or each would get a ring
+    total = around_each(F, share, 3).clamp(min=1e-3)
+    near = lambda v: around_each(F, v, 3) / total
+    m = near(cells(F, lum * dark, n))
+    var = (near(cells(F, lum * lum * dark, n)) - m * m).clamp(min=0)
+    melt = 1 - near(var / (var + STEP ** 2) * share)            # 0 where something strong is drawn
+    calm = spread(F, near(near(cells(F, y * dark, n)) * share), y, n)
+    if grid is None:
+        y = torch.lerp(y, calm, spread(F, melt, y, n) * dark)
+        return y * (y.mean(1, keepdim=True) / BLACK).clamp(0, 1)
+    stands, lies = drawn(torch, F, lum if times == 1 else F.avg_pool2d(lum, times), grid)
+    parts = torch.cat([melt * (1 - stands) * (1 - lies), melt * stands * (1 - lies), melt * lies * (1 - stands), torch.maximum(stands, lies)], 1)
+    plain, down, across, real = spread(F, parts, y, n).split(1, 1)
+
+    def along(a, b):            # over 12 pixels of the video on each side, in one direction
+        wide = lambda v: around_each(F, cells(F, v, n if a else 1, n if b else 1), a, b)
+        return spread(F, wide(y * dark) / wide(dark).clamp(min=1e-3), y, n if a else 1, n if b else 1)
+    y = y * (1 - dark * (plain + down + across)) + dark * (plain * calm + down * along(3, 0) + across * along(0, 3))
+    toe = (y.mean(1, keepdim=True) / BLACK).clamp(0, 1)
+    return y * (toe + (1 - toe) * real)
 
 
 def settle(torch, F, y, before):
@@ -266,17 +346,15 @@ def settle(torch, F, y, before):
     d = F.avg_pool2d(F.pad(y - before, (3, 3, 3, 3), "replicate"), 7, 1).abs().amax(1, keepdim=True)
     d = F.max_pool2d(d, 7, 1, 3)
     still = torch.exp(-(d / STILL) ** 2)
-
-    def mean(v):
-        return F.avg_pool2d(F.pad(v, (32, 32, 32, 32), "replicate"), 65, 1)
-    wide = mean((y - before) * still) / mean(still).clamp(min=1e-3)
+    wide = around_each(F, (y - before) * still, 32) / around_each(F, still, 32).clamp(min=1e-3)
     wide = wide - wide.clamp(-SLIGHT, SLIGHT)
     return y + (before + wide - y) * HOLD * still
 
 
 def process(argv, models):
     """One part. job: in, around (folder with b1, b2 before and a1, a2 after; or None), clean, up, plain (or None), out size,
-    cuts (frames of this part where a shot starts), light and tones (one per frame), zones, night (dim video with little noise)."""
+    cuts (frames of this part where a shot starts), light and tones (one per frame), zones, night (dim video with little noise),
+    grid (with night: see drawn)."""
     import cv2
     import numpy as np
     import torch
@@ -355,8 +433,11 @@ def process(argv, models):
             y = y.clamp(0, 1)
             y = (y + colour_drift(torch, F, now, y)).clamp(0, 1)
             if job.get("night"):
+                y = faint_detail(torch, F, [held[q] for q in places], y).clamp(0, 1)
                 calm = settle(torch, F, y, None if k in (job.get("cuts") or []) else calm)
-                y = melt_steps(torch, F, calm)
+                y = melt_steps(torch, F, calm, times, job.get("grid"))
+                if not torch.isfinite(y).all().item():
+                    raise RuntimeError("The steps after the network returned broken numbers")
             send("up", path.name, y, t, (W, H))
             if "clean" in folders:
                 send("clean", path.name, y if same else F.avg_pool2d(y, 2), t)
