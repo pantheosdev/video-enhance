@@ -3,6 +3,7 @@
 Trained for this app on the REDS videos (Nah et al., CC BY 4.0) with weak light, camera noise and compression laid
 over them. Called by enhance.py through the image worker, a part at a time. It looks at two frames before and after each
 one, never across a cut. The part's numbered frames are in job["in"], and the frames around the part in job["around"].
+Dim video with little noise has weights of its own (1.52), and two small steps after them: melt_steps and settle.
 
 Every place in the picture is brought to the same strength inside each block (Even). Earlier designs without it could
 feed themselves: patches of coloured garbage in 3% of the frames of a hard test. Done by the framework, that alone took
@@ -20,10 +21,14 @@ from pathlib import Path
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", Path(__file__).resolve().parent / "tools"))
 WEIGHTS = TOOLS / "own" / "own80.pth"
 DIGEST = "70c2bb7b395247eddc9b2b9a37697687cd0f124dc2615d63d31620576b93bf07"
+DIM_WEIGHTS = TOOLS / "own" / "own80_dim.pth"        # trained on for dim video with little noise (1.52)
+DIM_DIGEST = "b36ef14857100ecbee334d0014e00cbf8fb367c0cd79d9446cd3e8d433d78102"
 AROUND = 2              # frames it looks at on each side
 LEAST, MOST = 640 * 360, 1920 * 1088        # picture sizes it was tested on
 SHOWN, NIGHT = 0.6, 0.4         # night with lamps is shown to it brighter: see light_of
 DARKEST = 0.12
+STEP, DEEP, BLACK = 2.2 / 255, (14 / 255, 26 / 255), 4 / 255        # see melt_steps
+HOLD, STILL, SLIGHT = 0.8, 1.6 / 255, 0.35 / 255        # see settle
 WRITERS = 4
 
 _EVEN_SOURCE = """
@@ -197,14 +202,15 @@ def write(cv2, target, bgr):
     os.replace(partial, target)
 
 
-def load(models):
+def load(models, night=False):
     import torch
-    if "own" not in models:
-        state = torch.load(WEIGHTS, map_location="cpu", weights_only=True)
+    name = "own_dim" if night else "own"
+    if name not in models:
+        state = torch.load(DIM_WEIGHTS if night else WEIGHTS, map_location="cpu", weights_only=True)
         net = network()
         net.load_state_dict(state, strict=True)
-        models["own"] = net.half().eval().to("mps")
-    return models["own"]
+        models[name] = net.half().eval().to("mps")
+    return models[name]
 
 
 def neighbours(k, first, last, bounds):
@@ -228,16 +234,56 @@ def colour_drift(torch, F, now, y):
     return d[..., :y.shape[2], :y.shape[3]]
 
 
+def melt_steps(torch, F, y):
+    """Dim, squeezed video holds its darkest places in a handful of brightness steps, stored as flat squares. The network keeps
+    them, and lifting the light shows them as blocks in a night sky. Where it is nearly black, differences of a step or two
+    over about 25 pixels are smoothed away; anything stronger, and everything lighter, stays as it is. The last few steps
+    above black go down softly: their colour is only rounding, and noise can't go below black, which had left them too light."""
+    lum = y.mean(1, keepdim=True)
+    dark = ((DEEP[1] - lum) / (DEEP[1] - DEEP[0])).clamp(0, 1)
+    if dark.amax().item() == 0:
+        return y
+    n = 12 * max(1, round(min(y.shape[2:]) / 1080))
+    def mean(v):
+        return F.avg_pool2d(F.pad(v, (n, n, n, n), "replicate"), 2 * n + 1, 1)
+    share = mean(dark).clamp(min=1e-3)              # lamps and lit things don't count, or each would get a ring
+    def near(v):
+        return mean(v * dark) / share
+    m = near(lum)
+    var = (near(lum * lum) - m * m).clamp(min=0)
+    keep = near(var / (var + STEP ** 2))            # 1 where something real is drawn
+    y = y + (near(near(y)) - y) * (1 - keep) * dark
+    return y * (y.mean(1, keepdim=True) / BLACK).clamp(0, 1)
+
+
+def settle(torch, F, y, before):
+    """Dim video: what stands still keeps most of the frame before, so that brightening doesn't show it flicker. before: the
+    last result of the same shot, or None. Where even a faint thing moves (a step or two) the new frame counts, and light
+    that changes over a larger area (about 65 pixels) comes through at once, but for a third of a step: in a slow fade
+    nothing visibly lags, or jumps between parts."""
+    if before is None:
+        return y
+    d = F.avg_pool2d(F.pad(y - before, (3, 3, 3, 3), "replicate"), 7, 1).abs().amax(1, keepdim=True)
+    d = F.max_pool2d(d, 7, 1, 3)
+    still = torch.exp(-(d / STILL) ** 2)
+
+    def mean(v):
+        return F.avg_pool2d(F.pad(v, (32, 32, 32, 32), "replicate"), 65, 1)
+    wide = mean((y - before) * still) / mean(still).clamp(min=1e-3)
+    wide = wide - wide.clamp(-SLIGHT, SLIGHT)
+    return y + (before + wide - y) * HOLD * still
+
+
 def process(argv, models):
     """One part. job: in, around (folder with b1, b2 before and a1, a2 after; or None), clean, up, plain (or None), out size,
-    cuts (frames of this part where a shot starts), light and tones (one per frame), zones."""
+    cuts (frames of this part where a shot starts), light and tones (one per frame), zones, night (dim video with little noise)."""
     import cv2
     import numpy as np
     import torch
     import torch.nn.functional as F
     from restore import WHITE_16, lift_dark_zones
     job = json.loads(argv[0])
-    net, (W, H) = load(models), job["out"]
+    net, (W, H) = load(models, bool(job.get("night"))), job["out"]
     names = sorted(p for p in Path(job["in"]).glob("[!.]*.png"))
     around = Path(job["around"]) if job.get("around") else None
     side = lambda s: [p for p in (around / f"{s}{i}.png" for i in range(1, AROUND + 1)) if p.exists()] if around else []
@@ -275,7 +321,7 @@ def process(argv, models):
         saving.append(writers.submit(store, folder, name, x, size))
 
     with ThreadPoolExecutor(max_workers=2) as reader, ThreadPoolExecutor(max_workers=WRITERS) as writers, torch.inference_mode():
-        coming = {}
+        coming, calm = {}, None
         for k, path in enumerate(names):
             places = neighbours(k, first, last, job.get("cuts") or [])
             for q in range(k - AROUND, min(k + AROUND + 3, last + 1)):          # read ahead
@@ -308,6 +354,9 @@ def process(argv, models):
                     y = y * (1 - lamp) + look(whole) * lamp
             y = y.clamp(0, 1)
             y = (y + colour_drift(torch, F, now, y)).clamp(0, 1)
+            if job.get("night"):
+                calm = settle(torch, F, y, None if k in (job.get("cuts") or []) else calm)
+                y = melt_steps(torch, F, calm)
             send("up", path.name, y, t, (W, H))
             if "clean" in folders:
                 send("clean", path.name, y if same else F.avg_pool2d(y, 2), t)

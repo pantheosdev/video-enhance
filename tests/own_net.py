@@ -46,7 +46,7 @@ class Suitable(unittest.TestCase):
     ARGS = dict(faster=True, evidence=False, ai_4x=False, ai_free=False, ai_mix=1, cleanup="auto", denoise="auto")
 
     def setUp(self):
-        for target, name, value in ((enhance, "digest", lambda p: own.DIGEST), (enhance.platform, "machine", lambda: "arm64"),
+        for target, name, value in ((enhance, "digest", lambda p: own.DIM_DIGEST if p == own.DIM_WEIGHTS else own.DIGEST), (enhance.platform, "machine", lambda: "arm64"),
                                     (enhance.sys, "platform", "darwin"),
                                     (enhance.subprocess, "check_output", lambda *a, **k: str(self.memory * 1024**3).encode())):
             p = mock.patch.object(target, name, value)
@@ -61,15 +61,24 @@ class Suitable(unittest.TestCase):
     def test_who_gets_it(self):
         for plan in ({}, dict(src_size=[640, 360]), dict(src_size=[1080, 1920]), dict(src_size=[1920, 1088]),
                      dict(ai_model=None), dict(ai_model="realesrgan-x4plus"), dict(cleanup={"strength": 0.6}), dict(cleanup={"strength": None, "level": "light", "left": True}),
-                     dict(worn=True, tone={"k": 1})):
+                     dict(worn=True, tone={"k": 1}), dict(cleanup={"strength": 0.6}, clean_night=True)):
             self.assertTrue(self.gets_it(**plan), plan)
+
+    def test_dim_video_has_weights_of_its_own(self):
+        dim = dict(cleanup={"strength": 0.6}, clean_night=True)
+        with mock.patch.object(enhance, "digest", lambda p: {own.WEIGHTS: own.DIGEST}.get(p, "missing")):
+            self.assertTrue(self.gets_it())
+            self.assertFalse(self.gets_it(**dim))       # never the other weights: they left specks there
+        with mock.patch.object(enhance, "digest", lambda p: {own.DIM_WEIGHTS: own.DIM_DIGEST}.get(p, "missing")):
+            self.assertTrue(self.gets_it(**dim))
+            self.assertFalse(self.gets_it())
 
     def test_who_does_not(self):
         for args in (dict(faster=False), dict(evidence=True), dict(ai_4x=True), dict(ai_free=True), dict(ai_mix=0.5),
                      dict(cleanup="off"), dict(cleanup="full"), dict(combine=True), dict(denoise="strong")):
             self.assertFalse(self.gets_it(args), args)
         for plan in (dict(src_size=[320, 240]), dict(src_size=[3840, 2160]), dict(analysis={"bits": 10}), dict(mix=0.3), dict(worn=True),
-                     dict(ai_model="relayvsr"), dict(ai_model="realbasicvsr"), dict(cleanup={"strength": 0}), dict(cleanup={"strength": None}), dict(cleanup={"strength": 0.6}, clean_night=True),
+                     dict(ai_model="relayvsr"), dict(ai_model="realbasicvsr"), dict(cleanup={"strength": 0}), dict(cleanup={"strength": None}),
                      dict(ai_model=None, cleanup={"strength": 0})):
             self.assertFalse(self.gets_it(**plan), plan)
 
@@ -107,6 +116,57 @@ class Seen(unittest.TestCase):
         self.assertGreater(whole, 0.95)
         self.assertLess(dark, 0.2)
         self.assertGreaterEqual(min(own.light_of([np.zeros((40, 60, 3), np.uint8)])), 0.05)
+
+
+class Dim(unittest.TestCase):
+    """What only dim video goes through after the network: faint steps in the dark, and flicker."""
+    def flat(self, levels):
+        return torch.from_numpy(np.asarray(levels, np.float32))[None, None].repeat(1, 3, 1, 1) / 255
+
+    def test_faint_squares_melt_and_real_things_stay(self):
+        y = np.full((192, 320), 8, np.float32)
+        y[:, 160:] = 10                             # a stored step of two
+        y[60:130, 40:44] = 60                       # a lit post in the dark
+        out = own.melt_steps(torch, F, self.flat(y))[0, 0].numpy() * 255
+        self.assertLess(np.abs(np.diff(out[20], axis=0))[150:170].max(), 0.8)
+        self.assertGreater(out[95, 42], 58)
+        ring = out[80:110, 46:60]                   # nothing dark or light around it
+        self.assertLess(np.abs(ring - 8).max(), 1)
+
+    def test_lighter_places_stay_to_the_bit(self):
+        y = torch.rand(1, 3, 96, 128) * 0.5 + 0.2
+        self.assertTrue(torch.equal(own.melt_steps(torch, F, y), y))
+
+    def test_black_goes_down_softly(self):
+        y = self.flat(np.repeat(np.arange(0, 12, dtype=np.float32), 20)[None].repeat(96, 0))
+        out = own.melt_steps(torch, F, y)[0, 0, 48].numpy() * 255
+        self.assertGreaterEqual(np.diff(out).min(), -0.01)          # still in order
+        self.assertLess(out[25], 1)
+
+    def test_still_places_settle_and_faint_movers_leave_no_trail(self):
+        rng, before, clean, noisy, out = np.random.default_rng(3), None, [], [], []
+        for i in range(12):
+            y = np.full((180, 320), 24, np.float32)
+            y[60:120, 40 + 3 * i:64 + 3 * i] += 3
+            clean.append(cv2.GaussianBlur(y, (0, 0), 1))
+            noisy.append(clean[-1] + cv2.GaussianBlur(rng.normal(0, 1.2, y.shape), (0, 0), .8).astype(np.float32))
+            before = own.settle(torch, F, self.flat(noisy[-1]), before)
+            out.append(before[0, 0].numpy() * 255)
+        off = lambda film, part: float(np.sqrt(np.mean([(film[i][part(i)] - clean[i][part(i)]) ** 2 for i in range(4, 12)])))
+        mover, still = lambda i: np.s_[55:125, 20 + 3 * i:84 + 3 * i], lambda i: np.s_[:, 220:]
+        self.assertLess(off(out, mover), off(noisy, mover) * 0.95)
+        self.assertLess(off(out, still), off(noisy, still) * 0.6)
+
+    def test_a_slow_fade_neither_lags_nor_jumps_between_parts(self):
+        before = None
+        for i in range(30):
+            y = self.flat(np.full((96, 128), 10 + 0.4 * i, np.float32))
+            before = own.settle(torch, F, y, before)
+            self.assertLess(float((before - y).abs().max()) * 255, 0.3)        # a new part starts from y itself
+
+    def test_first_frame_of_a_shot_is_its_own(self):
+        y = torch.rand(1, 3, 32, 32)
+        self.assertIs(own.settle(torch, F, y, None), y)
 
 
 class Sums(unittest.TestCase):

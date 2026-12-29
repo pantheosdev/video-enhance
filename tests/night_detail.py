@@ -110,7 +110,8 @@ class Night(unittest.TestCase):
             for x in read(out, 1280, 720).astype(np.float32):
                 left.append(rough(x[..., 1])[40:320, 40:600].mean())
             got[name] = float(np.mean(left))
-            self.assertIn("(light", r.stdout)               # it is this kind of dark video
+            if name == "light" or "own network" not in r.stdout:
+                self.assertIn("(light", r.stdout)           # it is this kind of dark video
         print("specks in plain places: light %.2f, automatic %.2f" % (got["light"], got["auto"]), end=" ")
         self.assertLess(got["auto"], got["light"] * .8)
 

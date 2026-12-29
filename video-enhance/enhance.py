@@ -4187,13 +4187,12 @@ def quick_clean(plan, args):
 
 def own_network(plan, args):
     """Faster mode: this app's own network cleans and enlarges in one go (1.51), for the video whose clean-up took longest:
-    noisy dark, soft or squeezed. On 8 scenes of these kinds it had never seen it kept more of the real structure than the
-    standard way (88.2 of 100 against 86.9) and came 0.2 dB closer, at most 0.1 further. Clean video, dim video with little noise, strong
+    noisy dark, dim (since 1.52, with weights of its own), soft or squeezed. On 8 scenes of these kinds it had never seen it kept more of the real structure than the
+    standard way (88.2 of 100 against 86.9) and came 0.2 dB closer, at most 0.1 further. Clean video, strong
     grain in good light (old film, tape), small and 10-bit video, and AI detail turned down keep the way they had."""
     if (not getattr(args, "faster", False) or args.evidence or args.ai_4x or args.ai_free or args.ai_mix != 1 or args.cleanup in ("off", "full")
             or plan.get("ai_model") not in ("realesrgan-x2plus", "realesrgan-x4plus", None) or hasattr(args, "combine") and args.combine
             or not any((plan.get("cleanup") or {}).get(k) for k in ("strength", "left"))       # nothing to clean: it sharpened what was filmed out of focus, and saves no time
-            or plan.get("clean_night")      # dim and squeezed: up to a fifth more specks in plain places, and dark areas changed colour
             or plan.get("worn") and not (plan.get("tone") or plan.get("tone_phases"))      # strong grain in good light: twice the flicker
             or plan.get("mix") or plan["analysis"].get("bits", 8) > 8 or args.denoise not in ("auto", "off")):
         return False
@@ -4201,7 +4200,8 @@ def own_network(plan, args):
         return False
     try:
         import own
-        if not own.LEAST <= math.prod(plan["src_size"]) <= own.MOST or digest(own.WEIGHTS) != own.DIGEST:
+        weights, wanted = (own.DIM_WEIGHTS, own.DIM_DIGEST) if plan.get("clean_night") else (own.WEIGHTS, own.DIGEST)
+        if not own.LEAST <= math.prod(plan["src_size"]) <= own.MOST or digest(weights) != wanted:
             return False
         return int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >= 16 * 1024**3
     except (ImportError, OSError, ValueError, subprocess.SubprocessError):
@@ -4248,7 +4248,7 @@ def own_part(tmp, plan, state, ch, count, pos, head, tail, tones, faces, images)
     clean = tmp / ("clean" if faces else "none")
     job = {"in": str(tmp / "in"), "around": str(around), "up": str(tmp / "up"), "clean": str(clean) if faces else None,
            "plain": str(tmp / "plain") if faces else None, "out": list(plan["out_size"]), "cuts": cuts,
-           "light": lights, "tones": tones, "zones": plan.get("zones")}
+           "light": lights, "tones": tones, "zones": plan.get("zones"), "night": bool(plan.get("clean_night"))}
     log(f"\nown network: {len(slots)} frames, light {sorted(set(map(tuple, lights)))}, cuts {cuts}, around {head} and {tail}")
     with open(LOG, "a") as lf:
         done = images.run("own", [json.dumps(job)], lf, tmp / "up", len(slots))
