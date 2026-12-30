@@ -819,3 +819,17 @@ Found while making 1.53.0, on a made-up night sky; then checked on nine real nig
 - **Speed**, only for this kind of video: 80 to 84 s for 7 seconds at 1080p (the older Faster about 115).
 - **Still weak**: fences and leaves one step lighter than such a sky come out soft and a little lumpy: the video itself holds only squares there. Street lights are a little more colourful than with the older Faster (also in 1.53.0).
 - Tests: own_net.py (squares melt, lighter places to the bit, no flicker, which video), own_export.py (NightSky: a whole export; steps of 12 with 1.53.0, 3 now).
+
+## 1.54.0 build 74, 30 December: dim video keeps more fine texture
+
+Only the weights for dim video with little noise (`clean_night`) are new: `tools/own/own80_dim.pth`, `DIM_DIGEST` in own.py. Same network, same steps after it, same speed. All other video uses `own80.pth` as before.
+
+- **Why**: 1.53.1 wiped fine regular texture (knitted cloth, leather, ground) smooth in dim video. Its practice clips were bright ones made dark; the network had never seen what a real camera does in the dark.
+- **Training**: on from the old dim weights for 90,350 steps, a third of them on 591 pieces of BVI-RLV (University of Bristol, CC BY 4.0): real low light with a bright partner of the same scene. The partners differ in hue as well as light, so they get the dark picture's hues first; without that the network would learn colour drift. Pieces where the two are shifted or nearly black are left out. Eight kinds of scene were held back for judging.
+- **Real low light, held-back scenes, whole exports** (ten clips), 1.53.1 / 1.54.0: 31.96 / 33.03 dB, structure 84.4 / 87.2, texture that is right 75.2 / 78.6 of 100. Seven of the ten count as `clean_night`: six came closer (0.2 to 3.1 dB), one is level. The other three are squeezed into blocks (`black_squares`), so they keep `own80.pth` and come out as before. With the new weights they would score 0.05, 0.9 and 1.6 dB higher; not done, as the squares in night skies would have to be judged again.
+- **Nine real night clips**: hardly any difference, also where the two differ most. The ground in the security camera clip keeps more texture; some edges are a touch softer.
+- **Level**: dim clips with a known answer (within 0.1 dB; faint things with a still camera 0.2 further off), older held-back scenes, stored squares, specks 0.79 (limit 0.81), no garbage in 320 frames. Colour over large areas level, one street clip a little further off (largest difference 10.6 to 12.4 of 255).
+- **Soft video would get worse** with these weights (30.8 to 29.1 dB on one clip), so they must stay away from everything but `clean_night`.
+- **Untouched**: 68 whole exports compared with 1.53.1 (test clips, real night clips, the same squeezed hard, real low light). The 30 that aren't `clean_night` came out identical in every frame.
+- The weights are NOT in this repository and nothing downloads them, as before. With the weights of 1.52.0 to 1.53.1 in place the digest doesn't match, and dim video goes the older Faster way.
+- Tried just before and left out: training on more varied film and faces (VCD2, StEM2). Not clearly better, and worse on soft video.

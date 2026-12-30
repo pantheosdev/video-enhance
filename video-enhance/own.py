@@ -4,6 +4,7 @@ Trained for this app on the REDS videos (Nah et al., CC BY 4.0) with weak light,
 over them. Called by enhance.py through the image worker, a part at a time. It looks at two frames before and after each
 one, never across a cut. The part's numbered frames are in job["in"], and the frames around the part in job["around"].
 Dim video with little noise has weights of its own (1.52), and three small steps after them: faint_detail, settle, melt_steps.
+Those weights also saw real low light (1.54): the BVI-RLV videos (University of Bristol, CC BY 4.0), each with a bright partner.
 
 Every place in the picture is brought to the same strength inside each block (Even). Earlier designs without it could
 feed themselves: patches of coloured garbage in 3% of the frames of a hard test. Done by the framework, that alone took
@@ -21,8 +22,8 @@ from pathlib import Path
 TOOLS = Path(os.environ.get("ENHANCE_TOOLS", Path(__file__).resolve().parent / "tools"))
 WEIGHTS = TOOLS / "own" / "own80.pth"
 DIGEST = "70c2bb7b395247eddc9b2b9a37697687cd0f124dc2615d63d31620576b93bf07"
-DIM_WEIGHTS = TOOLS / "own" / "own80_dim.pth"        # trained on for dim video with little noise (1.52)
-DIM_DIGEST = "b36ef14857100ecbee334d0014e00cbf8fb367c0cd79d9446cd3e8d433d78102"
+DIM_WEIGHTS = TOOLS / "own" / "own80_dim.pth"        # trained on for dim video with little noise (1.52, real low light 1.54)
+DIM_DIGEST = "fc462e5f4c20c6818ec63930499bce6455f0074195dc4b3679e1a5bf340dba25"
 AROUND = 2              # frames it looks at on each side
 LEAST, MOST = 640 * 360, 1920 * 1088        # picture sizes it was tested on
 SHOWN, NIGHT = 0.6, 0.4         # night with lamps is shown to it brighter: see light_of
