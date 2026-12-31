@@ -833,3 +833,16 @@ Only the weights for dim video with little noise (`clean_night`) are new: `tools
 - **Untouched**: 68 whole exports compared with 1.53.1 (test clips, real night clips, the same squeezed hard, real low light). The 30 that aren't `clean_night` came out identical in every frame.
 - The weights are NOT in this repository and nothing downloads them, as before. With the weights of 1.52.0 to 1.53.1 in place the digest doesn't match, and dim video goes the older Faster way.
 - Tried just before and left out: training on more varied film and faces (VCD2, StEM2). Not clearly better, and worse on soft video.
+
+## 1.55.0 build 75, 30 December: soft video gets weights of its own
+
+New: a third set of weights for Faster's own network, `tools/own/own80_soft.pth` (`SOFT_WEIGHTS`, `SOFT_DIGEST` in own.py), used only for soft video: `plan["soft"]`, set in `new_plan` where the network takes the place of `unblur`. Same network, same steps, same speed. Dim video keeps `own80_dim.pth` (also when it is soft), all other video `own80.pth`. Without the new file soft video goes through `own80.pth`, as in 1.54.0.
+
+- **Training**: on from `own80.pth` for 90,200 steps, mostly on 1000 pieces of the REDS scenes made soft: lens blur, out of focus, a small picture enlarged, then squeezed. Motion blur is never undone (that had bent edges before), and places that were filmed out of focus or streaked are in the goal, so they stay.
+- **34 soft clips with a known answer, never trained on, whole exports**, 1.54.0 / 1.55.0: 28.59 / 29.13 dB, structure 81.8 / 83.0, fine detail that is right 52.5 / 57.0 of 100. Closer in 29 of 34. 360p +0.7, 720p +0.55, 1080p +0.4 dB. Easy to see with strong blur, slight otherwise. 32 soft pieces with faces: +0.6 dB, closer in 26.
+- **Really soft footage** (film shots at three sizes, a night market, signs): hardly any difference to the eye. There was almost no naturally soft 720p or 1080p footage to judge with.
+- **Worse in one**: the older clip with a soft face, 30.83 to 30.22 dB. It looks about level.
+- **Level or better**: edges moved 0.60 to 0.50 pixels, real motion blur left alone, no garbage in 320 frames.
+- **Untouched**: 68 whole exports compared with 1.54.0. The 60 that aren't soft came out identical in every frame.
+- The weights are NOT in this repository and nothing downloads them, as before.
+- Tests: `own_net.py` (who gets which weights, with the file missing or changed) and `own_export.py` (whole exports).

@@ -526,3 +526,7 @@ No change in the app itself. The tips, controls, queue and recovery checks pass.
 ## 1.54.0 build 74, 30 December
 
 No change in the app itself. The tips, controls, queue and recovery checks pass.
+
+## 1.55.0 build 75, 30 December
+
+No change in the app itself. The tips, controls, queue and recovery checks pass.

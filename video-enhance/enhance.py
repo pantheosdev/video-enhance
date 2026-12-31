@@ -4182,6 +4182,11 @@ def new_plan(src, info, args, window):
     if plan.get("unblur") and own_network(plan, args):
         plan["pre_filters"] = plan["pre_filters"].replace(plan.pop("unblur_filter") + ",", "")
         plan["unblur"] = None
+        try:
+            import own
+            plan["soft"] = not plan.get("clean_night") and digest(own.SOFT_WEIGHTS) == own.SOFT_DIGEST      # without them the general weights do it, as in 1.54
+        except OSError:
+            plan["soft"] = False
     if not plan.get("unblur") and leave_noise(plan, args):
         plan["cleanup"] = {"strength": None, "level": plan["cleanup"]["level"], "left": True}
     return plan
@@ -4194,7 +4199,7 @@ def quick_clean(plan, args):
 
 def own_network(plan, args):
     """Faster mode: this app's own network cleans and enlarges in one go (1.51), for the video whose clean-up took longest:
-    noisy dark, dim (since 1.52, with weights of its own), soft or squeezed. On 8 scenes of these kinds it had never seen it kept more of the real structure than the
+    noisy dark, dim (since 1.52, with weights of its own), soft (its own since 1.55) or squeezed. On 8 scenes of these kinds it had never seen it kept more of the real structure than the
     standard way (88.2 of 100 against 86.9) and came 0.2 dB closer, at most 0.1 further. Clean video, strong
     grain in good light (old film, tape), small and 10-bit video, and AI detail turned down keep the way they had."""
     if (not getattr(args, "faster", False) or args.evidence or args.ai_4x or args.ai_free or args.ai_mix != 1 or args.cleanup in ("off", "full")
@@ -4263,7 +4268,7 @@ def own_part(tmp, plan, state, ch, count, pos, head, tail, tones, faces, images)
     clean = tmp / ("clean" if faces else "none")
     job = {"in": str(tmp / "in"), "around": str(around), "up": str(tmp / "up"), "clean": str(clean) if faces else None,
            "plain": str(tmp / "plain") if faces else None, "out": list(plan["out_size"]), "cuts": cuts,
-           "light": lights, "tones": tones, "zones": plan.get("zones"), "night": bool(plan.get("clean_night")), "squares": bool(plan.get("squares")), "grid": stored_grid(plan, state["window"])}
+           "light": lights, "tones": tones, "zones": plan.get("zones"), "night": bool(plan.get("clean_night")), "soft": bool(plan.get("soft")), "squares": bool(plan.get("squares")), "grid": stored_grid(plan, state["window"])}
     log(f"\nown network: {len(slots)} frames, light {sorted(set(map(tuple, lights)))}, cuts {cuts}, around {head} and {tail}")
     with open(LOG, "a") as lf:
         done = images.run("own", [json.dumps(job)], lf, tmp / "up", len(slots))

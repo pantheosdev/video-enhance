@@ -24,6 +24,8 @@ WEIGHTS = TOOLS / "own" / "own80.pth"
 DIGEST = "70c2bb7b395247eddc9b2b9a37697687cd0f124dc2615d63d31620576b93bf07"
 DIM_WEIGHTS = TOOLS / "own" / "own80_dim.pth"        # trained on for dim video with little noise (1.52, real low light 1.54)
 DIM_DIGEST = "fc462e5f4c20c6818ec63930499bce6455f0074195dc4b3679e1a5bf340dba25"
+SOFT_WEIGHTS = TOOLS / "own" / "own80_soft.pth"      # trained on for soft video that isn't dim (1.55)
+SOFT_DIGEST = "c6bb4e86d106d5fd984686e6f3f6590bbd0b75abdda49dc64f23d6436f3e5926"
 AROUND = 2              # frames it looks at on each side
 LEAST, MOST = 640 * 360, 1920 * 1088        # picture sizes it was tested on
 SHOWN, NIGHT = 0.6, 0.4         # night with lamps is shown to it brighter: see light_of
@@ -205,11 +207,11 @@ def write(cv2, target, bgr):
     os.replace(partial, target)
 
 
-def load(models, night=False):
+def load(models, night=False, soft=False):
     import torch
-    name = "own_dim" if night else "own"
+    name = "own_dim" if night else "own_soft" if soft else "own"
     if name not in models:
-        state = torch.load(DIM_WEIGHTS if night else WEIGHTS, map_location="cpu", weights_only=True)
+        state = torch.load(DIM_WEIGHTS if night else SOFT_WEIGHTS if soft else WEIGHTS, map_location="cpu", weights_only=True)
         net = network()
         net.load_state_dict(state, strict=True)
         models[name] = net.half().eval().to("mps")
@@ -362,7 +364,7 @@ def process(argv, models):
     import torch.nn.functional as F
     from restore import WHITE_16, lift_dark_zones
     job = json.loads(argv[0])
-    net, (W, H) = load(models, bool(job.get("night"))), job["out"]
+    net, (W, H) = load(models, bool(job.get("night")), bool(job.get("soft"))), job["out"]
     names = sorted(p for p in Path(job["in"]).glob("[!.]*.png"))
     around = Path(job["around"]) if job.get("around") else None
     side = lambda s: [p for p in (around / f"{s}{i}.png" for i in range(1, AROUND + 1)) if p.exists()] if around else []

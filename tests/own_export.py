@@ -21,19 +21,20 @@ import own
 
 enhance.use_full_ffmpeg()
 READY = own.WEIGHTS.is_file() and enhance.digest(own.WEIGHTS) == own.DIGEST and sys.platform == "darwin" and enhance.platform.machine() == "arm64"
+SOFT_READY = READY and own.SOFT_WEIGHTS.is_file() and enhance.digest(own.SOFT_WEIGHTS) == own.SOFT_DIGEST
 BASE = ["--faster", "--res", "720", "--fps", "keep", "--shadows", "off"]
 
 
-def scene(seed, w=1000, h=560):
+def scene(seed, w=1000, h=560, edge=0.8):
     rng = np.random.default_rng(seed)
     x = cv2.resize(rng.uniform(30, 225, (h // 40, w // 40, 3)).astype(np.float32), (w, h), interpolation=cv2.INTER_NEAREST)
     for _ in range(40):
         a, b = rng.integers(0, [w, h]), rng.integers(0, [w, h])
         cv2.line(x, tuple(map(int, a)), tuple(map(int, b)), tuple(map(float, rng.uniform(0, 255, 3))), 2, cv2.LINE_AA)
-    return cv2.GaussianBlur(x, (0, 0), 0.8)
+    return cv2.GaussianBlur(x, (0, 0), edge)
 
 
-def clip(path, frames=30, cuts=(), repeat=(), bars=0, w=640, h=360, fps=15, noise=5):
+def clip(path, frames=30, cuts=(), repeat=(), bars=0, w=640, h=360, fps=15, noise=5, edge=0.8):
     """A picture that moves by 3 pixels a frame, another one after each cut. repeat: frames that show the one before."""
     p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
                           "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", "-c:v", "libx264", "-crf", "24", "-colorspace", "bt709",
@@ -41,7 +42,7 @@ def clip(path, frames=30, cuts=(), repeat=(), bars=0, w=640, h=360, fps=15, nois
     rng, last = np.random.default_rng(9), None
     for i in range(frames):
         if last is None or i not in repeat:
-            big = scene(sum(i >= c for c in cuts), w + 3 * frames, h + 40)
+            big = scene(sum(i >= c for c in cuts), w + 3 * frames, h + 40, edge)
             x = big[20:20 + h, 3 * i:3 * i + w] + rng.normal(0, noise, (h, w, 1)).astype(np.float32)
             if bars:
                 x[:bars] = x[-bars:] = 0
@@ -161,6 +162,26 @@ class NightSky(Base):
         self.assertGreater(np.quantile(out, 0.9) - np.quantile(out, 0.1), 3, "the glow over the street is gone")
         steps = max(np.quantile(np.abs(np.diff(out, axis=a)), 0.999) for a in (0, 1))
         self.assertLess(steps, 5, "squares stand in the sky")
+
+
+class SoftVideo(Base):
+    @unittest.skipUnless(SOFT_READY, "needs the weights for soft video")
+    def test_which_weights_it_uses(self):
+        jobs, run = [], enhance.ImageWorker.run
+
+        def look(worker, stage, args, *a):
+            if stage == "own":
+                jobs.append(json.loads(args[0])["soft"])
+            return run(worker, stage, args, *a)
+        made = {}
+        for name, edge, weights, soft in (("soft", 1.8, own.SOFT_WEIGHTS, True), ("without", 1.8, self.root / "none.pth", False), ("sharp", 0.4, own.SOFT_WEIGHTS, False)):
+            src, jobs[:] = clip(self.root / f"{name}.mp4", 15, w=960, h=540, noise=1 if edge > 1 else 5, edge=edge), []
+            with mock.patch.object(enhance.ImageWorker, "run", look), mock.patch.object(own, "SOFT_WEIGHTS", weights):
+                self.assertIn("Faster's own network", self.export(*BASE, src))
+            self.assertEqual(set(jobs), {soft}, name)
+            self.near(src, self.root / f"{name}_enhanced.mp4")
+            made[name] = self.frames(self.root / f"{name}_enhanced.mp4")
+        self.assertTrue((made["soft"] != made["without"]).any())
 
 
 class StopAndGoOn(Base):

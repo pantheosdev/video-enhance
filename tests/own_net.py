@@ -96,6 +96,57 @@ class Suitable(unittest.TestCase):
             self.assertFalse(self.gets_it())
 
 
+class SoftVideo(unittest.TestCase):
+    """Soft video has weights of its own; every other kind, and soft video without them, goes the way it had."""
+    GOOD = {own.WEIGHTS: own.DIGEST, own.DIM_WEIGHTS: own.DIM_DIGEST, own.SOFT_WEIGHTS: own.SOFT_DIGEST}
+
+    def plan(self, digests=GOOD, suitable=True, **plan):
+        full = dict(unblur=1.2, unblur_filter="undo", pre_filters="fps=30,undo,format=yuv420p", cleanup={"strength": 1.0, "level": "full"}, notes=[])
+
+        def digest(p):
+            if p not in digests:
+                raise FileNotFoundError(p)
+            return digests[p]
+        with mock.patch.object(enhance, "build_plan", lambda *a: {**full, **plan}), mock.patch.object(enhance, "much_lifted", lambda p: False), \
+             mock.patch.object(enhance, "own_network", lambda *a: suitable), mock.patch.object(enhance, "leave_noise", lambda *a: False), \
+             mock.patch.object(enhance, "digest", digest):
+            return enhance.new_plan("a.mp4", {}, argparse.Namespace(shadows="auto", dry_run=False), None)
+
+    def test_soft_video_gets_them_and_no_other_unblur(self):
+        plan = self.plan()
+        self.assertIs(plan["soft"], True)
+        self.assertIsNone(plan["unblur"])
+        self.assertEqual(plan["pre_filters"], "fps=30,format=yuv420p")
+
+    def test_other_video_does_not(self):
+        self.assertFalse(self.plan(clean_night=True)["soft"])               # soft and dim: the dim weights
+        self.assertFalse(self.plan(unblur=None).get("soft"))
+        plan = self.plan(suitable=False)                                    # not for the network: the blur is undone as before
+        self.assertFalse(plan.get("soft"))
+        self.assertEqual((plan["unblur"], plan["pre_filters"]), (1.2, "fps=30,undo,format=yuv420p"))
+
+    def test_without_them_the_general_weights_do_it(self):
+        others = {k: v for k, v in self.GOOD.items() if k != own.SOFT_WEIGHTS}
+        for digests in (others, {**others, own.SOFT_WEIGHTS: "something else"}):
+            plan = self.plan(digests)
+            self.assertIs(plan["soft"], False)
+            self.assertIsNone(plan["unblur"])
+
+    def test_which_file_is_read(self):
+        read = []
+
+        def load(path, **more):
+            read.append(path)
+            raise OSError("enough")
+        with mock.patch.object(torch, "load", load):
+            for kind in (dict(), dict(night=True), dict(soft=True), dict(night=True, soft=True)):
+                with self.assertRaises(OSError):
+                    own.load({}, **kind)
+        self.assertEqual(read, [own.WEIGHTS, own.DIM_WEIGHTS, own.SOFT_WEIGHTS, own.DIM_WEIGHTS])
+        kept = {"own": 1, "own_dim": 2, "own_soft": 3}                      # one doesn't take another's place in the worker
+        self.assertEqual([own.load(kept), own.load(kept, night=True), own.load(kept, soft=True)], [1, 2, 3])
+
+
 class Seen(unittest.TestCase):
     def test_five_frames_inside_the_shot(self):
         self.assertEqual(own.neighbours(5, -2, 11, []), [3, 4, 5, 6, 7])
@@ -303,7 +354,7 @@ class Part(unittest.TestCase):
         self.root = Path(folder.name)
         self.count = 0
 
-    def part(self, frames, around={}, cuts=(), times=2, light=(0.9, 0.9), tone=None, extra=False, net=None, size=None, night=False, squares=False):
+    def part(self, frames, around={}, cuts=(), times=2, light=(0.9, 0.9), tone=None, extra=False, net=None, size=None, night=False, squares=False, soft=False):
         self.count += 1
         base = self.root / str(self.count)
         for name, some in (("in", {f"{i:08d}": f for i, f in enumerate(frames, 1)}), ("around", around)):
@@ -314,9 +365,9 @@ class Part(unittest.TestCase):
         n = len(frames)
         job = {"in": str(base / "in"), "around": str(base / "around"), "up": str(base / "up"), "clean": str(base / "clean") if extra else None,
                "plain": str(base / "plain") if extra else None, "out": size or [times * w, times * h], "cuts": list(cuts),
-               "light": [list(light)] * n, "tones": [tone] * n, "zones": None, "night": night, "squares": squares, "grid": [0, 0] if night or squares else None}
+               "light": [list(light)] * n, "tones": [tone] * n, "zones": None, "night": night, "soft": soft, "squares": squares, "grid": [0, 0] if night or squares else None}
         with contextlib.redirect_stdout(io.StringIO()):
-            own.process([json.dumps(job)], {"own_dim" if night else "own": net or small()})
+            own.process([json.dumps(job)], {"own_dim" if night else "own_soft" if soft else "own": net or small()})
         read = lambda d: [cv2.imread(str(p)) for p in sorted((base / d).glob("*.png"))]
         self.assertFalse(list(base.rglob("*.part")))
         return (read("up"), read("clean"), read("plain")) if extra else read("up")
@@ -403,6 +454,13 @@ class Part(unittest.TestCase):
         self.assertTrue(enhance.black_squares(dark))
         for other in (dict(l_mid=0.35), dict(block=1.8), dict(bpp=0.2)):         # light, no blocks, well fed: as before
             self.assertFalse(enhance.black_squares({**dark, **other}))
+
+    def test_soft_video_goes_through_with_its_own(self):
+        frames = [cv2.GaussianBlur(picture(64, 80, i), (0, 0), 1.5) for i in range(3)]
+        with mock.patch.object(torch, "load", mock.Mock(side_effect=AssertionError("other weights were read"))):
+            soft, usual = self.part(frames, soft=True, net=small(2)), self.part(frames, net=small(2))
+        for a, b in zip(soft, usual):               # only the weights differ, no step after them
+            np.testing.assert_array_equal(a, b)
 
     def test_dim_video_goes_through_at_both_sizes(self):
         frames = [picture(74, 98, i) // 8 for i in range(4)]
